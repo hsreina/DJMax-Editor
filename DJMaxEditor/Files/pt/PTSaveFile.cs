@@ -1,6 +1,7 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
+using System.Text;
 using System.Windows.Forms;
 using DJMaxEditor.DJMax;
 
@@ -8,6 +9,14 @@ namespace DJMaxEditor.Files.pt
 {
     internal class PTSaveFile : PTFile, ISaveFile
     {
+        private bool _encryptFile;
+
+        internal bool EncryptFile
+        {
+            get => _encryptFile;
+            set => _encryptFile = value;
+        }
+
         public string GetName()
         {
             return "DJMax pattern";
@@ -25,230 +34,298 @@ namespace DJMaxEditor.Files.pt
 
         public Form GetSettingsForm()
         {
-            return m_settingsDialog;
+            var dialog = new SaveSettingsDialog
+            {
+                EncryptFile = _encryptFile
+            };
+            dialog.FormClosed += (sender, args) =>
+            {
+                if (dialog.DialogResult == DialogResult.OK)
+                {
+                    _encryptFile = dialog.EncryptFile;
+                }
+            };
+            return dialog;
         }
 
         public bool Save(string filename, PlayerData playerData)
         {
-            ByteArrayStream stream = new ByteArrayStream();
-            stream.WriteString("PTFF", 4);
+            if (playerData == null || string.IsNullOrWhiteSpace(filename))
+            {
+                return false;
+            }
 
             byte version = playerData.Version;
 
-            stream.WriteByte(version);
-
-            stream.WriteByte(0); // ??
-
-            stream.WriteUShort(playerData.TickPerMinute);
-            stream.WriteFloat(playerData.Tempo);
-
-            UInt16 trackCount = playerData.Tracks.Count;
-            stream.WriteUShort(trackCount);
-            stream.writeUInt(playerData.HeaderEndTick);
-            stream.WriteFloat(playerData.TrackDuration);
-
-            ushort insCount = (ushort)(playerData.Instruments.Count - 1);
-
-            stream.WriteUShort(insCount);
-
-            for (int i = 0, l = playerData.Instruments.Count; i < l; i++)
+            var writableInstruments = new List<InstrumentData>();
+            if (playerData.Instruments != null)
             {
-
-                InstrumentData ins = playerData.Instruments[i];
-                if (ins != null && ins.InsNum != 0)
+                for (int i = 0; i < playerData.Instruments.Count; i++)
                 {
-                    if (version == 1)
+                    InstrumentData ins = playerData.Instruments[i];
+                    if (ins == null || ins.InsNum == 0)
                     {
-                        stream.WriteUShort(ins.InsNum);
-                        stream.WriteUShort(0);
+                        continue;
                     }
-                    else
+                    if (version != 1 && ins.InsNum > byte.MaxValue)
                     {
-                        stream.WriteByte((byte)ins.InsNum);
-                        stream.WriteByte(0);
+                        Logs.Write("Cannot save PT v0: instrument ID {0} exceeds 255", ins.InsNum);
+                        return false;
                     }
-
-                    stream.WriteString(ins.Name, 0x40);
+                    writableInstruments.Add(ins);
                 }
+            }
 
+            if (writableInstruments.Count > ushort.MaxValue)
+            {
+                Logs.Write("Cannot save PT: too many instruments ({0})", writableInstruments.Count);
+                return false;
             }
 
             int eventSize = version == 1 ? 0x10 : 0x0B;
+            byte[] ptffData;
 
-            foreach (TrackData track in playerData.Tracks)
+            using (var ms = new MemoryStream(4096))
+            using (var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true))
             {
-                stream.writeUInt(EZTR);
+                WriteFixedAscii(bw, "PTFF", 4);
+                bw.Write(version);
+                bw.Write((byte)0);
+                bw.Write(playerData.TickPerMinute);
+                bw.Write(playerData.Tempo);
+                bw.Write(playerData.Tracks.Count);
+                bw.Write(playerData.HeaderEndTick);
+                bw.Write(playerData.TrackDuration);
+                bw.Write((ushort)writableInstruments.Count);
 
-                int eventsCount = track.Events.Count();
-                int endTick = 0;
-                if (eventsCount > 0)
+                for (int i = 0; i < writableInstruments.Count; i++)
                 {
-                    endTick = track.Events.Max(evnt => evnt.Tick);
-                }
-
-                uint blockSize = (uint)(eventsCount * eventSize);
-
-                stream.WriteString("", 0x02); // unknown
-
-                stream.WriteString(track.TrackName, 0x40);
-
-                stream.writeInt(endTick);
-                stream.writeUInt(blockSize);
-
-                if (version == 1)
-                {
-                    stream.WriteUShort(0); // Unknown
-                }
-
-                foreach (EventData evnt in track.Events)
-                {
-
-                    stream.writeInt(evnt.Tick);
-                    stream.WriteByte((byte)evnt.EventType);
-
-                    switch (evnt.EventType)
+                    InstrumentData ins = writableInstruments[i];
+                    if (version == 1)
                     {
-                        case EventType.Volume:
-                            {
+                        bw.Write(ins.InsNum);
+                        bw.Write((ushort)0);
+                    }
+                    else
+                    {
+                        bw.Write((byte)ins.InsNum);
+                        bw.Write((byte)0);
+                    }
+
+                    WriteFixedAscii(bw, ins.Name, 0x40);
+                }
+
+                foreach (TrackData track in playerData.Tracks)
+                {
+                    var writableEvents = new List<EventData>();
+                    int endTick = 0;
+                    foreach (EventData evnt in track.Events)
+                    {
+                        if (evnt == null)
+                        {
+                            continue;
+                        }
+                        if (evnt.EventType != EventType.Note &&
+                            evnt.EventType != EventType.Volume &&
+                            evnt.EventType != EventType.Tempo &&
+                            evnt.EventType != EventType.Beat)
+                        {
+                            continue;
+                        }
+                        if (version != 1 && evnt.EventType == EventType.Note &&
+                            evnt.Instrument != null && evnt.Instrument.InsNum > byte.MaxValue)
+                        {
+                            Logs.Write("Cannot save PT v0: note references instrument ID {0} > 255", evnt.Instrument.InsNum);
+                            return false;
+                        }
+                        writableEvents.Add(evnt);
+                        if (evnt.Tick > endTick)
+                        {
+                            endTick = evnt.Tick;
+                        }
+                    }
+
+                    uint blockSize = checked((uint)(writableEvents.Count * eventSize));
+
+                    bw.Write(EZTR);
+                    bw.Write((ushort)0); // unknown
+                    WriteFixedAscii(bw, track.TrackName, 0x40);
+                    bw.Write(endTick);
+                    bw.Write(blockSize);
+
+                    if (version == 1)
+                    {
+                        bw.Write((ushort)0); // unknown
+                    }
+
+                    for (int i = 0; i < writableEvents.Count; i++)
+                    {
+                        EventData evnt = writableEvents[i];
+                        bw.Write(evnt.Tick);
+                        bw.Write((byte)evnt.EventType);
+
+                        switch (evnt.EventType)
+                        {
+                            case EventType.Volume:
                                 if (version == 1)
                                 {
-                                    stream.WriteByte(0);
-                                    stream.WriteByte(0);
-                                    stream.WriteByte(0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
                                 }
-
-                                stream.WriteByte(evnt.Volume);
-                                stream.WriteByte(0);
-
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-
+                                bw.Write(evnt.Volume);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
                                 if (version == 1)
                                 {
-                                    stream.WriteByte(0);
-                                    stream.WriteByte(0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
                                 }
-                            }
-                            break;
-                        case EventType.Note:
-                            {
+                                break;
 
+                            case EventType.Note:
                                 if (version == 1)
                                 {
-                                    stream.WriteByte(0);
-                                    stream.WriteByte(0);
-                                    stream.WriteByte(0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
                                 }
-
-                                ushort insno = 0;
-
-                                if (evnt.Instrument != null)
-                                {
-                                    insno = evnt.Instrument.InsNum;
-                                }
-
+                                ushort insno = evnt.Instrument != null ? evnt.Instrument.InsNum : (ushort)0;
                                 if (version == 1)
                                 {
-                                    stream.WriteUShort(insno);
+                                    bw.Write(insno);
                                 }
                                 else
                                 {
-                                    stream.WriteByte((byte)insno);
+                                    bw.Write((byte)insno);
                                 }
-
-                                stream.WriteByte(evnt.Vel);
-                                stream.WriteByte(evnt.Pan);
-
-                                stream.WriteByte(evnt.Attribute);
-                                stream.WriteUShort(evnt.Duration);
-
+                                bw.Write(evnt.Vel);
+                                bw.Write(evnt.Pan);
+                                bw.Write(evnt.Attribute);
+                                bw.Write(evnt.Duration);
                                 if (version == 1)
                                 {
-                                    stream.WriteByte(0);
+                                    bw.Write((byte)0);
                                 }
-                            }
-                            break;
-                        case EventType.Tempo:
+                                break;
 
-                            if (version == 1)
-                            {
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                            }
+                            case EventType.Tempo:
+                                if (version == 1)
+                                {
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                }
+                                bw.Write(evnt.Tempo);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                if (version == 1)
+                                {
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                }
+                                break;
 
-                            stream.Write(BitConverter.GetBytes(evnt.Tempo));
-
-                            stream.WriteByte(0);
-                            stream.WriteByte(0);
-
-                            if (version == 1)
-                            {
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                            }
-
-                            break;
-                        case EventType.Beat:
-
-                            if (version == 1)
-                            {
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                            }
-
-                            stream.WriteUShort(evnt.Beat);
-
-                            stream.WriteByte(0);
-                            stream.WriteByte(0);
-
-                            stream.WriteByte(0);
-                            stream.WriteByte(0);
-
-                            if (version == 1)
-                            {
-                                stream.WriteByte(0);
-                                stream.WriteByte(0);
-                            }
-
-                            break;
-                        default:
-                            {
-                            }
-                            break;
+                            case EventType.Beat:
+                                if (version == 1)
+                                {
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                }
+                                bw.Write(evnt.Beat);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                bw.Write((byte)0);
+                                if (version == 1)
+                                {
+                                    bw.Write((byte)0);
+                                    bw.Write((byte)0);
+                                }
+                                break;
+                        }
                     }
                 }
+
+                bw.Flush();
+                ptffData = ms.ToArray();
             }
 
-            byte[] ptffData = stream.GetData();
-
-            int sizeIn = ptffData.Count();
-
-            if (m_settingsDialog.EncryptFile/*playerData.Encrypted*/)
+            if (_encryptFile)
             {
-                ptffData = EncryptDataOnline(ptffData);
-                if (ptffData == null || sizeIn != ptffData.Count())
+                try
                 {
+                    if (ptffData.Length < PtCodec.HeaderSize + 4)
+                    {
+                        Logs.Write("Cannot encrypt PT: payload too short ({0} bytes)", ptffData.Length);
+                        return false;
+                    }
+                    ptffData = PtCodec.Encrypt(ptffData);
+                }
+                catch (Exception ex)
+                {
+                    Logs.Write("Offline PT encryption failed: {0}", ex.Message);
                     return false;
                 }
             }
 
-            File.WriteAllBytes(filename, ptffData);
-
+            WriteBytesAtomically(filename, ptffData);
             return true;
         }
 
-        private byte[] EncryptDataOnline(byte[] data)
+        private static void WriteFixedAscii(BinaryWriter bw, string value, int fixedLength)
         {
-            byte[] result = null;
-            TryDoStuffDataOnline(data, "encrypt", out result);
-            return result;
+            byte[] buffer = new byte[fixedLength];
+            if (!string.IsNullOrEmpty(value))
+            {
+                byte[] encoded = Encoding.ASCII.GetBytes(value);
+                int count = Math.Min(encoded.Length, fixedLength);
+                Buffer.BlockCopy(encoded, 0, buffer, 0, count);
+            }
+            bw.Write(buffer, 0, fixedLength);
         }
 
-        private SaveSettingsDialog m_settingsDialog = new SaveSettingsDialog();
+        private static void WriteBytesAtomically(string filename, byte[] data)
+        {
+            string fullPath = Path.GetFullPath(filename);
+            string directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            string temporary = Path.Combine(
+                string.IsNullOrEmpty(directory) ? "." : directory,
+                "." + Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllBytes(temporary, data);
+                if (File.Exists(fullPath))
+                {
+                    File.Replace(temporary, fullPath, null);
+                }
+                else
+                {
+                    File.Move(temporary, fullPath);
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(temporary))
+                    {
+                        File.Delete(temporary);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 }

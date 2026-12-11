@@ -10,6 +10,7 @@ namespace DJMaxEditor.Undo.Action
         {
             if (null == eventData || null == instrumentData) {
                 Cancel = true;
+                return;
             }
 
             m_eventData = eventData;
@@ -29,7 +30,7 @@ namespace DJMaxEditor.Undo.Action
 
         public override bool CanMerge(UndoRedoAction action) 
         {
-            return action is SetSoundAction && AreItemsTheSame(action);;
+            return action is SetSoundAction && AreItemsTheSame(action);
         }
 
         public override void Merge(UndoRedoAction action) 

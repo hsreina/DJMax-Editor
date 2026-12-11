@@ -98,7 +98,16 @@ namespace DJMaxEditor.UI
                     return;
                 }
                 _editable = value;
-                EnsureEditor();
+                if (_editable)
+                {
+                    EnsureEditor();
+                    _editor.Visible = true;
+                    LayoutEditor();
+                }
+                else if (_editor != null)
+                {
+                    _editor.Visible = false;
+                }
                 Invalidate();
             }
         }
@@ -502,18 +511,29 @@ namespace DJMaxEditor.UI
                     Margin = Padding.Empty,
                     AutoSize = true
                 };
+                int picked = index;
                 if (filter == null)
                 {
                     item.Checked = index == _selectedIndex;
-                    int picked = index;
                     item.Click += delegate
                     {
-                        SelectedIndex = picked;
-                        CloseDropdown();
+                        if (_editable)
+                        {
+                            CommitItem(picked);
+                        }
+                        else
+                        {
+                            SelectedIndex = picked;
+                            CloseDropdown();
+                        }
                     };
                 }
                 else
                 {
+                    item.Click += delegate
+                    {
+                        CommitItem(picked);
+                    };
                     if (position == 0)
                     {
                         item.Select();
@@ -531,6 +551,7 @@ namespace DJMaxEditor.UI
                     _highlightIndex = -1;
                     Invalidate();
                 }
+                ScheduleDropDownDispose(dropDown);
             };
             _popup = dropDown;
             _suggesting = filter != null;
@@ -598,6 +619,50 @@ namespace DJMaxEditor.UI
             _highlightIndex = -1;
             Invalidate();
             dropDown.Close();
+            ScheduleDropDownDispose(dropDown);
+        }
+
+        private void ScheduleDropDownDispose(ToolStripDropDown dropDown)
+        {
+            if (dropDown == null || dropDown.IsDisposed)
+            {
+                return;
+            }
+            if (!IsDisposed && !Disposing && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!dropDown.IsDisposed)
+                        {
+                            dropDown.Dispose();
+                        }
+                    }));
+                    return;
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+            if (!dropDown.IsDisposed)
+            {
+                dropDown.Dispose();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                ToolStripDropDown dropDown = _popup;
+                _popup = null;
+                if (dropDown != null && !dropDown.IsDisposed)
+                {
+                    dropDown.Dispose();
+                }
+            }
+            base.Dispose(disposing);
         }
 
         /// <summary>The dark palette for the popup menu, matching the studio dropdowns it

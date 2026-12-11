@@ -1,6 +1,10 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 
@@ -12,9 +16,72 @@ namespace DJMaxEditor
     static class SingleInstance
     {
         private const string MutexName = @"Local\DJMaxEditor.SingleInstance";
-        private const string PipeName = "DJMaxEditor.SingleInstance.Pipe";
+        private static readonly string PipeName = BuildPerUserSessionPipeName();
         private const int MaxPayloadBytes = 64 * 1024;
         private const int PollIntervalMs = 200;
+        private const int ReadTimeoutMs = 5000;
+
+        private static string BuildPerUserSessionPipeName()
+        {
+            string sid;
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    sid = identity?.User?.Value ?? Environment.UserName ?? "user";
+                }
+            }
+            catch
+            {
+                sid = Environment.UserName ?? "user";
+            }
+
+            int sessionId = 0;
+            try
+            {
+                sessionId = Process.GetCurrentProcess().SessionId;
+            }
+            catch
+            {
+            }
+
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(sid + "|" + sessionId));
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++)
+                {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return "DJMaxEditor.SingleInstance." + sb;
+            }
+        }
+
+        private static PipeSecurity CreateCurrentUserPipeSecurity()
+        {
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    SecurityIdentifier userSid = identity?.User;
+                    if (userSid == null)
+                    {
+                        return null;
+                    }
+
+                    var security = new PipeSecurity();
+                    security.AddAccessRule(new PipeAccessRule(
+                        userSid,
+                        PipeAccessRights.FullControl,
+                        AccessControlType.Allow));
+                    return security;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         // The returned mutex must stay referenced (or undisposed) for the whole process lifetime:
         // the named mutex only exists while at least one handle to it is open.
@@ -93,6 +160,7 @@ namespace DJMaxEditor
         private sealed class PipeServer : IDisposable
         {
             private readonly Action<string[]> _onFiles;
+            private readonly CancellationTokenSource _stopCts = new CancellationTokenSource();
             private volatile bool _stop;
             private Thread _thread;
 
@@ -109,40 +177,51 @@ namespace DJMaxEditor
 
             public void Dispose()
             {
+                if (_stop)
+                {
+                    return;
+                }
                 _stop = true;
+                try { _stopCts.Cancel(); } catch { }
+                try { _stopCts.Dispose(); } catch { }
             }
 
             private void Run()
             {
-                while (!_stop)
+                PipeSecurity security = CreateCurrentUserPipeSecurity();
+                CancellationToken stopToken = _stopCts.Token;
+
+                while (!_stop && !stopToken.IsCancellationRequested)
                 {
                     try
                     {
                         using (var pipe = new NamedPipeServerStream(
                             PipeName,
                             PipeDirection.In,
-                            NamedPipeServerStream.MaxAllowedServerInstances,
+                            1,
                             PipeTransmissionMode.Byte,
-                            PipeOptions.Asynchronous))
+                            PipeOptions.Asynchronous,
+                            4096,
+                            4096,
+                            security))
                         {
-                            var connect = pipe.WaitForConnectionAsync();
-                            while (!connect.IsCompleted)
+                            try
                             {
-                                if (_stop)
-                                {
-                                    return;
-                                }
-                                Thread.Sleep(PollIntervalMs);
+                                pipe.WaitForConnectionAsync(stopToken).GetAwaiter().GetResult();
                             }
-                            if (connect.IsFaulted || connect.IsCanceled)
+                            catch (OperationCanceledException)
+                            {
+                                return;
+                            }
+
+                            if (!TryReadPayload(pipe, stopToken, out string[] paths))
                             {
                                 continue;
                             }
 
-                            string[] paths = ReadPayload(pipe);
                             try
                             {
-                                _onFiles(paths);
+                                _onFiles?.Invoke(paths);
                             }
                             catch (Exception ex)
                             {
@@ -150,33 +229,60 @@ namespace DJMaxEditor
                             }
                         }
                     }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
                     catch (Exception ex)
                     {
-                        Diagnostics.DiagnosticLog.Exception("singleinstance.server", ex);
-                        if (!_stop)
+                        if (_stop || stopToken.IsCancellationRequested)
                         {
-                            Thread.Sleep(PollIntervalMs);
+                            return;
                         }
+                        Diagnostics.DiagnosticLog.Exception("singleinstance.server", ex);
+                        Thread.Sleep(PollIntervalMs);
                     }
                 }
             }
 
-            private static string[] ReadPayload(NamedPipeServerStream pipe)
+            private static bool TryReadPayload(
+                NamedPipeServerStream pipe,
+                CancellationToken stopToken,
+                out string[] paths)
             {
+                paths = null;
+                using (var readCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken))
                 using (var ms = new MemoryStream())
                 {
+                    readCts.CancelAfter(ReadTimeoutMs);
                     var buffer = new byte[4096];
-                    int read;
-                    while ((read = pipe.Read(buffer, 0, buffer.Length)) > 0)
+                    try
                     {
-                        ms.Write(buffer, 0, read);
-                        if (ms.Length > MaxPayloadBytes)
+                        int read;
+                        while ((read = pipe.ReadAsync(buffer, 0, buffer.Length, readCts.Token)
+                            .GetAwaiter().GetResult()) > 0)
                         {
-                            return new string[0];
+                            if (ms.Length + read > MaxPayloadBytes)
+                            {
+                                Diagnostics.DiagnosticLog.Write("singleinstance.drop",
+                                    "Dropped oversized IPC payload.");
+                                return false;
+                            }
+                            ms.Write(buffer, 0, read);
                         }
                     }
+                    catch (OperationCanceledException)
+                    {
+                        return false;
+                    }
+                    catch (IOException)
+                    {
+                        return false;
+                    }
+
                     string payload = Encoding.UTF8.GetString(ms.ToArray());
-                    return payload.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    paths = payload.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    return true;
                 }
             }
         }

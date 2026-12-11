@@ -67,6 +67,7 @@ namespace DJMaxEditor
             _legacySurface = new LegacyEditorSurfaceAdapter(editorControl1);
             _timelineV2Surface = new TimelineV2Control();
             editorControl1.ViewSettingsChanged += EditorControl_ViewSettingsChanged;
+            _timelineV2Surface.ZoomChanged += delegate { ActiveZoomChanged?.Invoke(this, EventArgs.Empty); };
             SyncTimelineV2Settings();
             PrepareSurface(_legacySurface);
             PrepareSurface(_timelineV2Surface);
@@ -93,6 +94,7 @@ namespace DJMaxEditor
 
         public event EventHandler OpenRequested;
         public event EventHandler ActiveSurfaceChanged;
+        public event EventHandler ActiveZoomChanged;
 
         public bool IsLegacySurfaceActive
         {
@@ -258,6 +260,7 @@ namespace DJMaxEditor
         private void EditorControl_ViewSettingsChanged(object sender, EventArgs e)
         {
             SyncTimelineV2Settings();
+            ActiveZoomChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void SyncTimelineV2Settings()

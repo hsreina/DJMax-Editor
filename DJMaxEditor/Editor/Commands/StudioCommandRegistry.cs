@@ -135,6 +135,12 @@ namespace DJMaxEditor.Editor.Commands
             StudioCommandContext activeContext,
             out string disabledExplanation)
         {
+            if (shortcut == Keys.None)
+            {
+                disabledExplanation = string.Empty;
+                return false;
+            }
+
             StudioCommand[] matches = _commands.Values
                 .Where(command =>
                     GetCurrentShortcut(command.Id) == shortcut &&

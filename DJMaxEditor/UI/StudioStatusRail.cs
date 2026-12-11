@@ -49,17 +49,17 @@ namespace DJMaxEditor.UI
             using (var beat = new Pen(StudioDesignSystem.BeatViolet))
             using (var text = new SolidBrush(ForeColor))
             using (var bright = new SolidBrush(StudioDesignSystem.Frost))
+            using (var format = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
             {
                 e.Graphics.DrawLine(line, 0, 0, bounds.Width, 0);
                 int pulseWidth = System.Math.Min(bounds.Width / 5, 280);
                 e.Graphics.DrawLine(beat, 0, 1, pulseWidth, 1);
 
-                var format = new StringFormat
-                {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.EllipsisCharacter
-                };
                 e.Graphics.DrawString(_leftText, Font, bright,
                     new RectangleF(12, 3, bounds.Width * 0.4f, bounds.Height - 3), format);
 

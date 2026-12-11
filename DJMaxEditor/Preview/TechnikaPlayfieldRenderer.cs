@@ -22,7 +22,7 @@ namespace DJMaxEditor.Preview
     /// size or the lane count, so painting them sixty times a second to move one scanline
     /// is cost the port does not pay either.</para>
     /// </summary>
-    internal sealed class TechnikaPlayfieldRenderer
+    internal sealed class TechnikaPlayfieldRenderer : IDisposable
     {
         /// <summary>Opacity of a note that belongs to the next scan and has not been handed over yet.</summary>
         private const double PrepareOpacity = 0.6;
@@ -68,9 +68,27 @@ namespace DJMaxEditor.Preview
         private OpenRun[] _openRuns = new OpenRun[8];
         private int _openRunCount;
         private int _runCount;
+        private readonly List<int> _chainMembers = new List<int>(16);
 
         private Font _countdownFont;
         private double _countdownEm = -1.0;
+        private readonly StringFormat _countdownFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center
+        };
+        private readonly ImageAttributes _opacityAttributes = CreateTileFlipAttributes();
+        private readonly ImageAttributes _tileFlipAttributes = CreateTileFlipAttributes();
+        private readonly ColorMatrix _opacityMatrix = new ColorMatrix();
+        private readonly PointF[] _destPoints = new PointF[3];
+        private bool _disposed;
+
+        private static ImageAttributes CreateTileFlipAttributes()
+        {
+            var attrs = new ImageAttributes();
+            attrs.SetWrapMode(WrapMode.TileFlipXY);
+            return attrs;
+        }
 
         private TechnikaNoteFader _noteFader = TechnikaNoteFader.Off;
         private TechnikaLineEffector _lineEffector = TechnikaLineEffector.On;
@@ -116,6 +134,10 @@ namespace DJMaxEditor.Preview
         /// </summary>
         public bool SetSpriteStyle(TechnikaSpriteStyle style)
         {
+            if (style == null || IsSameStyleId(style.Id))
+            {
+                return false;
+            }
             return SetSpriteStyle(style, TechnikaNoteSprites.ForStyle(style));
         }
 
@@ -124,15 +146,24 @@ namespace DJMaxEditor.Preview
         /// the same as the style-only overload: re-selecting the current set is a no-op.</summary>
         public bool SetSpriteStyle(TechnikaSpriteStyle style, TechnikaNoteSprites sprites)
         {
-            if (style == null || sprites == null ||
-                (_spriteStyleId != null &&
-                    string.Equals(_spriteStyleId, style.Id, StringComparison.OrdinalIgnoreCase)))
+            if (style == null || sprites == null || IsSameStyleId(style.Id))
             {
                 return false;
             }
+            TechnikaNoteSprites previous = _sprites;
             _spriteStyleId = style.Id;
             _sprites = sprites;
+            if (previous != null && !object.ReferenceEquals(previous, sprites))
+            {
+                previous.Dispose();
+            }
             return true;
+        }
+
+        private bool IsSameStyleId(string styleId)
+        {
+            return _spriteStyleId != null &&
+                string.Equals(_spriteStyleId, styleId, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -195,6 +226,11 @@ namespace DJMaxEditor.Preview
             Image bgaFrame,
             bool showBga)
         {
+            if (_disposed || _sprites == null)
+            {
+                return;
+            }
+
             _projection = projection;
             _frame = frame;
             _fit = TechnikaPlayfieldMetrics.Fit(viewport.Width, viewport.Height);
@@ -221,9 +257,13 @@ namespace DJMaxEditor.Preview
                 {
                     DrawBgaBackdrop(graphics, bgaFrame);
                 }
-                graphics.DrawImage(
-                    _chrome,
-                    new RectangleF(0, 0, viewport.Width, viewport.Height));
+                var prevComp = graphics.CompositingQuality;
+                var prevInterp = graphics.InterpolationMode;
+                graphics.CompositingQuality = CompositingQuality.HighSpeed;
+                graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                graphics.DrawImageUnscaled(_chrome, 0, 0);
+                graphics.InterpolationMode = prevInterp;
+                graphics.CompositingQuality = prevComp;
 
                 if (projection == null || frame == null || !HasPlayfield)
                 {
@@ -446,23 +486,6 @@ namespace DJMaxEditor.Preview
                 g.FillRectangle(core,
                     (float)left, (float)coreTop, (float)width, (float)coreHeight);
             }
-        }
-
-        private void DrawHeaderChrome(Graphics g)
-        {
-            double top = _fit.Y(0);
-            double height = _fit.Length(TechnikaPlayfieldMetrics.HeaderHeight);
-            double left = _fit.X(0);
-            double width = _fit.Length(TechnikaPlayfieldMetrics.NativeWidth);
-
-            using (var header = new SolidBrush(_theme.HeaderFill))
-            {
-                g.FillRectangle(header,
-                    (float)left, (float)top, (float)width, (float)height);
-            }
-            g.DrawLine(_theme.HeaderEdge,
-                (float)left, (float)Snap(top + height),
-                (float)(left + width), (float)Snap(top + height));
         }
 
         // -----------------------------------------------------------------------------------
@@ -912,7 +935,14 @@ namespace DJMaxEditor.Preview
                 {
                     g.ScaleTransform(-1f, 1f);
                 }
-                if (length > 0)
+                double capJoinOffset = (!tipPastEnd && withCap && cap.FrameSize > 0)
+                    ? height * (10.0 / cap.FrameSize)
+                    : 0.0;
+                double bodyLength = tipPastEnd
+                    ? length
+                    : (withCap ? Math.Max(0.0, length - capJoinOffset) : length);
+
+                if (bodyLength > 0)
                 {
                     // Stretched, not tiled: a body frame is one column of pixels, so every tile
                     // of it would be the same and the pitch has nothing to say. The drag curve
@@ -921,19 +951,31 @@ namespace DJMaxEditor.Preview
                     TechnikaNoteSprite sheet = _sprites.TrailBody(note.Kind, ongoing);
                     Image run = sheet == null ? cap.Stem(phase) : sheet.Frame(phase);
                     DrawImage(g, run,
-                        new RectangleF(0f, (float)(-height / 2.0), (float)length, (float)height),
+                        new RectangleF(0f, (float)(-height / 2.0), (float)bodyLength, (float)height),
                         opacity);
                 }
                 if (withCap && capWidth > 0)
                 {
-                    float tipX = tipPastEnd
-                        ? (float)length
-                        : (float)(length - capWidth);
-                    DrawImage(g, cap.Frame(phase),
-                        new RectangleF(
-                            tipX, (float)(-height / 2.0),
-                            (float)capWidth, (float)height),
-                        opacity);
+                    if (tipPastEnd)
+                    {
+                        DrawImage(g, cap.Frame(phase),
+                            new RectangleF(
+                                (float)length, (float)(-height / 2.0),
+                                (float)capWidth, (float)height),
+                            opacity);
+                    }
+                    else
+                    {
+                        // Align the bright cap end-bar (column ~10) exactly at `length` so
+                        // the body meets column 0 with zero bleed into the outer right glow.
+                        float capDrawW = (float)(height * aspect);
+                        float tipX = (float)Math.Max(0.0, length - capJoinOffset);
+                        DrawImage(g, cap.Frame(phase),
+                            new RectangleF(
+                                tipX, (float)(-height / 2.0),
+                                capDrawW, (float)height),
+                            opacity);
+                    }
                 }
             }
             finally
@@ -1191,7 +1233,7 @@ namespace DJMaxEditor.Preview
 
             if (LinkFamily(from.Kind) == ChainFamily)
             {
-                DrawChainLink(g, notes, run, first, size, opacity);
+                DrawChainLink(g, notes, run, size, opacity);
             }
             else
             {
@@ -1240,27 +1282,26 @@ namespace DJMaxEditor.Preview
             Graphics g,
             IReadOnlyList<ProjectedGameplayNote> notes,
             int run,
-            int head,
             double size,
             double opacity)
         {
             // Path follows chart time: head first, then members by pulse (then lane).
             // Sorting by InsNum groups reused keysounds (eg-13/14/15…) and tangles the
             // zigzag — STOP Pop EX @22080 is the textbook case; DJMAX STUDIO is pulse order.
-            var members = new List<int>(8);
+            _chainMembers.Clear();
             for (int i = 0; i < notes.Count; i++)
             {
                 if (_runOf[i] == run && IsDrawn(notes[i]))
                 {
-                    members.Add(i);
+                    _chainMembers.Add(i);
                 }
             }
-            if (members.Count < 2)
+            if (_chainMembers.Count < 2)
             {
                 return;
             }
 
-            members.Sort(delegate(int a, int b)
+            _chainMembers.Sort(delegate(int a, int b)
             {
                 bool aHead = IsRunHead(notes[a].Kind);
                 bool bHead = IsRunHead(notes[b].Kind);
@@ -1276,10 +1317,11 @@ namespace DJMaxEditor.Preview
                 return notes[a].Lane.CompareTo(notes[b].Lane);
             });
 
-            for (int m = 1; m < members.Count; m++)
+            int chainHead = _chainMembers[0];
+            for (int m = 1; m < _chainMembers.Count; m++)
             {
-                int previous = members[m - 1];
-                int next = members[m];
+                int previous = _chainMembers[m - 1];
+                int next = _chainMembers[m];
                 ProjectedGameplayNote from = notes[previous];
                 ProjectedGameplayNote to = notes[next];
                 double ax = _fit.NoteX(from.X);
@@ -1293,9 +1335,9 @@ namespace DJMaxEditor.Preview
                 // The arrow answers "where does this chain go", so it is aimed at the
                 // member the head is actually joined to. The -180 is the art's own
                 // authored direction - see HeadArtDegrees: notepressstart points left.
-                if (previous == head && IsRunHead(notes[head].Kind))
+                if (previous == chainHead && IsRunHead(notes[chainHead].Kind))
                 {
-                    _headAngles[head] = degrees - HeadArtDegrees;
+                    _headAngles[chainHead] = degrees - HeadArtDegrees;
                 }
             }
         }
@@ -1449,18 +1491,13 @@ namespace DJMaxEditor.Preview
                 using (var brush = new SolidBrush(
                     WithAlpha(Color.FromArgb(0xFF, 0xED, 0xEE, 0xF0), count.Opacity)))
                 {
-                    var format = new StringFormat
-                    {
-                        Alignment = StringAlignment.Center,
-                        LineAlignment = StringAlignment.Center
-                    };
                     g.DrawString(count.Number.ToString(), _countdownFont, brush,
                         new RectangleF(
                             (float)(centerX - _fit.Length(200)),
                             (float)(centerY - em),
                             (float)_fit.Length(400),
                             (float)(em * 2)),
-                        format);
+                        _countdownFormat);
                 }
             }
             finally
@@ -1577,25 +1614,29 @@ namespace DJMaxEditor.Preview
         /// colour matrix - the same construction the theme's glow drawing uses, so a note in the
         /// next scan reads at 60% whether it is a bitmap or a vector fallback.
         /// </summary>
-        private static void DrawImage(
+        private void DrawImage(
             Graphics g,
             Image image,
             RectangleF destination,
             double opacity)
         {
-            if (opacity >= 0.999)
+            if (image == null || destination.Width <= 0f || destination.Height <= 0f)
             {
-                g.DrawImage(image, destination);
                 return;
             }
-            using (var attributes = new ImageAttributes())
+            _destPoints[0] = new PointF(destination.Left, destination.Top);
+            _destPoints[1] = new PointF(destination.Right, destination.Top);
+            _destPoints[2] = new PointF(destination.Left, destination.Bottom);
+            var source = new RectangleF(0f, 0f, image.Width, image.Height);
+            if (opacity >= 0.999)
             {
-                var matrix = new ColorMatrix { Matrix33 = (float)opacity };
-                attributes.SetColorMatrix(matrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                g.DrawImage(image, Rectangle.Round(destination),
-                    0f, 0f, (float)image.Width, (float)image.Height,
-                    GraphicsUnit.Pixel, attributes);
+                g.DrawImage(image, _destPoints, source, GraphicsUnit.Pixel, _tileFlipAttributes);
+                return;
             }
+            _opacityMatrix.Matrix33 = (float)opacity;
+            _opacityAttributes.SetColorMatrix(
+                _opacityMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+            g.DrawImage(image, _destPoints, source, GraphicsUnit.Pixel, _opacityAttributes);
         }
 
         private void DrawGlow(
@@ -1618,14 +1659,12 @@ namespace DJMaxEditor.Preview
                 g.DrawImage(brushes.Glow, destination);
                 return;
             }
-            using (var attributes = new ImageAttributes())
-            {
-                var matrix = new ColorMatrix { Matrix33 = (float)opacity };
-                attributes.SetColorMatrix(matrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                g.DrawImage(brushes.Glow, Rectangle.Round(destination),
-                    0f, 0f, (float)brushes.Glow.Width,
-                    (float)brushes.Glow.Height, GraphicsUnit.Pixel, attributes);
-            }
+            _opacityMatrix.Matrix33 = (float)opacity;
+            _opacityAttributes.SetColorMatrix(
+                _opacityMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+            g.DrawImage(brushes.Glow, Rectangle.Round(destination),
+                0f, 0f, (float)brushes.Glow.Width,
+                (float)brushes.Glow.Height, GraphicsUnit.Pixel, _opacityAttributes);
         }
 
         private static Color WithAlpha(Color color, double opacity)
@@ -1672,6 +1711,29 @@ namespace DJMaxEditor.Preview
             {
                 _chrome.Dispose();
                 _chrome = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            DisposeChrome();
+            if (_countdownFont != null)
+            {
+                _countdownFont.Dispose();
+                _countdownFont = null;
+            }
+            _countdownFormat.Dispose();
+            _opacityAttributes.Dispose();
+            _tileFlipAttributes.Dispose();
+            if (_sprites != null)
+            {
+                _sprites.Dispose();
+                _sprites = null;
             }
         }
     }

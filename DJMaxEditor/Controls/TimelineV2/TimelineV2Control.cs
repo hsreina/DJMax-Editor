@@ -27,11 +27,10 @@ namespace DJMaxEditor.Controls.TimelineV2
 
         private readonly TimelineRenderer _renderer = new TimelineRenderer();
         private readonly RawTrackProjection _projection = new RawTrackProjection();
-        // Timeline V2's static layer is comparatively expensive to rebuild while
-        // following playback. Coalesce the UI-side redraws to the 30 Hz budget
-        // instead of competing with audio for a 60 Hz WinForms paint loop.
-        private readonly PlaybackFrameScheduler _playbackFrames =
-            new PlaybackFrameScheduler(33);
+        // Pace Timeline V2 playback repaints to the active display's refresh rate
+        // (144/240 Hz on high-refresh monitors) instead of a fixed 30 Hz cap.
+        private PlaybackFrameScheduler _playbackFrames =
+            new PlaybackFrameScheduler(ComputePlaybackFrameIntervalMs(null));
         private readonly Stopwatch _playbackClock = Stopwatch.StartNew();
         private TimelineProjectionResult _projectionResult;
         private TimelineEventIndex _index;
@@ -40,11 +39,35 @@ namespace DJMaxEditor.Controls.TimelineV2
         private int[] _minimapDensity = new int[0];
         private int _firstVisibleRow;
         private int _playheadVirtualTick;
+        private double _playheadPositionVirtualTick;
+        private long _documentVersion = 1;
+        private System.Collections.Generic.IReadOnlyList<TimelineItem> _cachedVisibleItems;
+        private long _cachedOriginBits;
+        private long _cachedZoomBits;
+        private int _cachedFirstRow = -1;
+        private int _cachedLastRow = -1;
+        private long _cachedVersion;
+        private int _cachedCandidateCount;
         private bool _isPanning;
         private bool _hHeld;
         private bool _isPlaybackActive;
         private double _noteVisualScale = 1.0;
         private Point _lastPointer;
+
+        public event EventHandler ZoomChanged;
+
+        private static long ComputePlaybackFrameIntervalMs(Control control)
+        {
+            int hz = DJMaxEditor.Controls.Editor.DisplayRefreshRate.GetFor(control);
+            long interval = (long)Math.Floor((1000.0 / Math.Max(60, hz)) * 0.70);
+            return Math.Max(3L, interval);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _playbackFrames = new PlaybackFrameScheduler(ComputePlaybackFrameIntervalMs(this));
+        }
 
         public TimelineV2Control()
         {
@@ -104,31 +127,46 @@ namespace DJMaxEditor.Controls.TimelineV2
             set
             {
                 int next = Math.Max(0, value);
-                if (_playheadVirtualTick == next)
+                if (_playheadVirtualTick == next && Math.Abs(_playheadPositionVirtualTick - next) < 0.0001)
                 {
                     return;
                 }
                 _playheadVirtualTick = next;
+                _playheadPositionVirtualTick = next;
                 FollowPlayhead();
                 RequestRepaint();
             }
         }
 
         /// <summary>
-        /// Sub-tick playhead position. The V2 timeline is a read-only prototype and keeps
-        /// its integer playhead; it rounds the smooth position and behaves as before.
+        /// Sub-tick playhead position for smooth high-refresh-rate playback on Timeline V2.
         /// </summary>
         public double PlayheadPositionVirtualTick
         {
-            get { return _playheadVirtualTick; }
-            set { PlayheadVirtualTick = (int)Math.Round(value); }
+            get { return _playheadPositionVirtualTick; }
+            set
+            {
+                double next = Math.Max(0.0, value);
+                if (Math.Abs(_playheadPositionVirtualTick - next) < 0.0001)
+                {
+                    return;
+                }
+                _playheadPositionVirtualTick = next;
+                _playheadVirtualTick = (int)Math.Floor(next);
+                FollowPlayhead();
+                RequestRepaint();
+            }
         }
 
         public void Bind(EditorDocumentContext document)
         {
             if (document == null) throw new ArgumentNullException("document");
 
+            UnsubscribeDocumentEvents();
             Document = document;
+            SubscribeDocumentEvents(document);
+            InvalidateDocumentCache();
+
             var stopwatch = Stopwatch.StartNew();
             _projectionResult = _projection.Build(document);
             int documentEnd = Math.Max(
@@ -149,6 +187,7 @@ namespace DJMaxEditor.Controls.TimelineV2
             _minimapDensity = BuildMinimapDensity(_projectionResult, documentEnd);
             _firstVisibleRow = 0;
             _playheadVirtualTick = document.Model.VirtualCurrentTick;
+            _playheadPositionVirtualTick = _playheadVirtualTick;
             StatusText = BuildStatusText(document);
             stopwatch.Stop();
 
@@ -156,6 +195,52 @@ namespace DJMaxEditor.Controls.TimelineV2
             Performance.IndexedItemCount = _index.ItemCount;
             Performance.FullRebuildCount++;
             Invalidate();
+        }
+
+        private void SubscribeDocumentEvents(EditorDocumentContext document)
+        {
+            if (document?.Model?.Tracks != null)
+            {
+                document.Model.Tracks.EventAdded += OnDocumentMutated;
+                document.Model.Tracks.EventRemoved += OnDocumentMutated;
+            }
+            if (document?.UndoManager != null)
+            {
+                document.UndoManager.OnUndoRedo += OnDocumentUndoRedo;
+            }
+        }
+
+        private void UnsubscribeDocumentEvents()
+        {
+            if (Document?.Model?.Tracks != null)
+            {
+                Document.Model.Tracks.EventAdded -= OnDocumentMutated;
+                Document.Model.Tracks.EventRemoved -= OnDocumentMutated;
+            }
+            if (Document?.UndoManager != null)
+            {
+                Document.UndoManager.OnUndoRedo -= OnDocumentUndoRedo;
+            }
+        }
+
+        private void OnDocumentMutated(object sender, EventArgs e)
+        {
+            InvalidateDocumentCache();
+        }
+
+        private void OnDocumentUndoRedo(object sender, UndoManager.Action action)
+        {
+            InvalidateDocumentCache();
+        }
+
+        private void InvalidateDocumentCache()
+        {
+            _documentVersion++;
+            if (_documentVersion == 0)
+            {
+                _documentVersion = 1;
+            }
+            _cachedVisibleItems = null;
         }
 
         public void InvalidateView()
@@ -168,16 +253,24 @@ namespace DJMaxEditor.Controls.TimelineV2
             if (width <= 0) throw new ArgumentOutOfRangeException("width");
             if (height <= 0) throw new ArgumentOutOfRangeException("height");
 
-            var bitmap = new Bitmap(width, height);
-            var stopwatch = Stopwatch.StartNew();
-            using (Graphics graphics = Graphics.FromImage(bitmap))
+            var bitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            try
             {
-                TimelineFrame frame = CreateFrameForTesting(width, height);
-                _renderer.Render(graphics, frame);
+                var stopwatch = Stopwatch.StartNew();
+                using (Graphics graphics = Graphics.FromImage(bitmap))
+                {
+                    TimelineFrame frame = CreateFrameForTesting(width, height);
+                    _renderer.Render(graphics, frame);
+                }
+                stopwatch.Stop();
+                Performance.LastFrameMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
+                return bitmap;
             }
-            stopwatch.Stop();
-            Performance.LastFrameMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
-            return bitmap;
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
         }
 
         public bool TrySetTimeZoom(float zoom)
@@ -190,6 +283,7 @@ namespace DJMaxEditor.Controls.TimelineV2
             _viewport.PixelsPerTick = zoom;
             _coordinates = CreateCoordinates(1f, _viewport.PixelsPerTick);
             Invalidate();
+            ZoomChanged?.Invoke(this, EventArgs.Empty);
             return true;
         }
 
@@ -221,6 +315,16 @@ namespace DJMaxEditor.Controls.TimelineV2
             if (_viewport == null) return;
 
             _viewport.OriginTick = virtualTick - (_viewport.VisibleTickCount / 2);
+            if (trackIndex >= 0)
+            {
+                int visibleRows = Math.Max(1,
+                    (Math.Max(1, ClientSize.Height - TimelineFrame.MinimapHeight - _coordinates.RulerHeight)) /
+                    Math.Max(1, _coordinates.RowHeight));
+                if (trackIndex < _firstVisibleRow || trackIndex >= _firstVisibleRow + visibleRows)
+                {
+                    _firstVisibleRow = ClampFirstRow(Math.Max(0, trackIndex - (visibleRows / 2)));
+                }
+            }
             RequestRepaint();
         }
 
@@ -236,6 +340,7 @@ namespace DJMaxEditor.Controls.TimelineV2
             }
             _firstVisibleRow = ClampFirstRow(state.FirstVisibleRow);
             _playheadVirtualTick = Math.Max(0, state.PlayheadVirtualTick);
+            _playheadPositionVirtualTick = _playheadVirtualTick;
             Invalidate();
         }
 
@@ -255,17 +360,40 @@ namespace DJMaxEditor.Controls.TimelineV2
                 _firstVisibleRow,
                 Math.Min(_projectionResult.Rows.Count - 1, _firstVisibleRow + visibleRowCount - 1));
 
+            long originBits = BitConverter.DoubleToInt64Bits(_viewport.OriginTick);
+            long zoomBits = BitConverter.DoubleToInt64Bits(_viewport.PixelsPerTick);
+            System.Collections.Generic.IReadOnlyList<TimelineItem> visibleItems;
             var queryStopwatch = Stopwatch.StartNew();
-            var visibleItems = _index.Query(
-                _viewport.VisibleTimeRange,
-                new TimelineRowRange(_firstVisibleRow, lastVisibleRow),
-                Math.Max(96, TicksPerMeasure),
-                1);
+            if (_cachedVisibleItems != null &&
+                _cachedVersion == _documentVersion &&
+                _cachedOriginBits == originBits &&
+                _cachedZoomBits == zoomBits &&
+                _cachedFirstRow == _firstVisibleRow &&
+                _cachedLastRow == lastVisibleRow)
+            {
+                visibleItems = _cachedVisibleItems;
+                Performance.LastQueryCandidateCount = _cachedCandidateCount;
+            }
+            else
+            {
+                visibleItems = _index.Query(
+                    _viewport.VisibleTimeRange,
+                    new TimelineRowRange(_firstVisibleRow, lastVisibleRow),
+                    Math.Max(96, TicksPerMeasure),
+                    1);
+                _cachedVisibleItems = visibleItems;
+                _cachedVersion = _documentVersion;
+                _cachedOriginBits = originBits;
+                _cachedZoomBits = zoomBits;
+                _cachedFirstRow = _firstVisibleRow;
+                _cachedLastRow = lastVisibleRow;
+                _cachedCandidateCount = _index.LastQueryCandidateCount;
+                Performance.LastQueryCandidateCount = _cachedCandidateCount;
+            }
             queryStopwatch.Stop();
 
             Performance.LastQueryMilliseconds = queryStopwatch.Elapsed.TotalMilliseconds;
             Performance.LastVisibleItemCount = visibleItems.Count;
-            Performance.LastQueryCandidateCount = _index.LastQueryCandidateCount;
 
             return new TimelineFrame(
                 width,
@@ -287,7 +415,9 @@ namespace DJMaxEditor.Controls.TimelineV2
                 QuantizeDivision,
                 EventTheme,
                 ZoneTheme,
-                EventDisplayMode);
+                EventDisplayMode,
+                _playheadPositionVirtualTick,
+                _documentVersion);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -344,6 +474,7 @@ namespace DJMaxEditor.Controls.TimelineV2
                     }
                     _viewport.ZoomAt(e.X, WheelZoomFactor(e.Delta));
                     _coordinates = CreateCoordinates(1f, _viewport.PixelsPerTick);
+                    ZoomChanged?.Invoke(this, EventArgs.Empty);
                     break;
                 case TimelineWheelAction.HorizontalScroll:
                     _viewport.ScrollByPixels(-e.Delta / 2.0);
@@ -370,6 +501,7 @@ namespace DJMaxEditor.Controls.TimelineV2
                 Math.Min(MaxNoteVisualScale, _noteVisualScale * factor));
             _coordinates = CreateCoordinates(1f, _viewport.PixelsPerTick);
             Invalidate();
+            ZoomChanged?.Invoke(this, EventArgs.Empty);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -456,12 +588,14 @@ namespace DJMaxEditor.Controls.TimelineV2
                 _viewport.ZoomAt(Width / 2.0, 1.2);
                 _coordinates = CreateCoordinates(1f, _viewport.PixelsPerTick);
                 Invalidate();
+                ZoomChanged?.Invoke(this, EventArgs.Empty);
             }
             else if (e.KeyCode == Keys.Subtract || e.KeyCode == Keys.OemMinus)
             {
                 _viewport.ZoomAt(Width / 2.0, 1.0 / 1.2);
                 _coordinates = CreateCoordinates(1f, _viewport.PixelsPerTick);
                 Invalidate();
+                ZoomChanged?.Invoke(this, EventArgs.Empty);
             }
             else if (e.KeyCode == Keys.Home)
             {
@@ -514,7 +648,7 @@ namespace DJMaxEditor.Controls.TimelineV2
 
             double followedOrigin = Math.Max(
                 _viewport.DocumentStartTick,
-                _playheadVirtualTick - 150);
+                _playheadPositionVirtualTick - 150.0);
             _viewport.OriginTick = followedOrigin;
         }
 
@@ -588,6 +722,7 @@ namespace DJMaxEditor.Controls.TimelineV2
         {
             if (disposing)
             {
+                UnsubscribeDocumentEvents();
                 _renderer.Dispose();
             }
             base.Dispose(disposing);

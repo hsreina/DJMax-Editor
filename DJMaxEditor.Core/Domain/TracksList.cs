@@ -12,7 +12,16 @@ namespace DJMaxEditor.DJMax
         {
             get
             {
-                return m_trackData.Max(x => x.MaxTick);
+                int max = 0;
+                for (int i = 0; i < m_trackData.Count; i++)
+                {
+                    int trackMax = m_trackData[i].MaxTick;
+                    if (trackMax > max)
+                    {
+                        max = trackMax;
+                    }
+                }
+                return max;
             }
         }
 
@@ -48,7 +57,14 @@ namespace DJMaxEditor.DJMax
 
         public void Clear()
         {
+            for (int i = 0; i < m_trackData.Count; i++)
+            {
+                m_trackData[i].EventAdded -= NoteAdded;
+                m_trackData[i].EventRemoved -= NoteRemoved;
+            }
             m_trackData.Clear();
+            m_events = Array.Empty<EventData>();
+            m_eventsDirty = false;
         }
 
         public TrackData GetTrackAtIndex(UInt32 trackIndex)
@@ -72,26 +88,65 @@ namespace DJMaxEditor.DJMax
 
         public void AddTrack(TrackData trackData)
         {
-            trackData.EventAdded += new EventHandler(NoteAdded);
-            trackData.EventRemoved += new EventHandler(NoteRemoved);
+            if (trackData == null)
+            {
+                return;
+            }
+            trackData.EventAdded += NoteAdded;
+            trackData.EventRemoved += NoteRemoved;
             m_trackData.Add(trackData);
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
+            m_eventsDirty = true;
+        }
+
+        internal void MarkEventsDirty()
+        {
+            m_eventsDirty = true;
         }
 
         private List<TrackData> m_trackData = new List<TrackData>();
 
-        public EventData[] Events;
+        private EventData[] m_events = Array.Empty<EventData>();
+
+        private bool m_eventsDirty;
+
+        public EventData[] Events
+        {
+            get
+            {
+                if (m_eventsDirty || !IsOrderedByVirtualTick(m_events))
+                {
+                    m_events = m_trackData
+                        .SelectMany(x => x.Events)
+                        .OrderBy(x => x.VirtualTick)
+                        .ToArray();
+                    m_eventsDirty = false;
+                }
+                return m_events;
+            }
+        }
+
+        private static bool IsOrderedByVirtualTick(EventData[] events)
+        {
+            for (int i = 1; i < events.Length; i++)
+            {
+                if (events[i - 1].VirtualTick > events[i].VirtualTick)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         private void NoteAdded(object sender, EventArgs e)
         {
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
+            m_eventsDirty = true;
             TriggerEventAdded(null);
         }
 
         private void NoteRemoved(object sender, EventArgs e)
         {
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
-            TriggerEventAdded(null);
+            m_eventsDirty = true;
+            TriggerEventRemoved(null);
         }
 
         private void TriggerEventAdded(EventData eventData)

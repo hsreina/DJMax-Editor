@@ -20,11 +20,23 @@ namespace DJMaxEditor
         public DebugOutput() 
         {
             InitializeComponent();
+            DebugConsole.ContextMenuStrip = ConsoleMenu;
         }
 
         private void copyToolStripMenuItem_Click(object sender, EventArgs e) 
         {
-            Clipboard.SetText(DebugConsole.SelectedText);
+            string selected = DebugConsole.SelectedText;
+            if (string.IsNullOrEmpty(selected))
+            {
+                return;
+            }
+            try
+            {
+                Clipboard.SetText(selected);
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 }

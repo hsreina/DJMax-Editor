@@ -73,7 +73,10 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                     return;
                 }
                 m_theme = value;
-                (value as EventRenderer).EventDisplayMode = EventDisplayMode;
+                if (value is EventRenderer eventRenderer)
+                {
+                    eventRenderer.EventDisplayMode = m_eventDisplayMode;
+                }
             }
         }
 
@@ -81,11 +84,17 @@ namespace DJMaxEditor.Controls.Editor.Renderers
         {
             get
             {
-                return (m_theme as EventRenderer).EventDisplayMode;
+                return m_theme is EventRenderer eventRenderer
+                    ? eventRenderer.EventDisplayMode
+                    : m_eventDisplayMode;
             }
             set
             {
-                (m_theme as EventRenderer).EventDisplayMode = value;
+                m_eventDisplayMode = value;
+                if (m_theme is EventRenderer eventRenderer)
+                {
+                    eventRenderer.EventDisplayMode = value;
+                }
             }
         }
 
@@ -163,7 +172,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 return;
             }
 
-            Point eventPosition = GetEventPosition(eventData);
+            Point eventPosition = GetEventPosition(eventData, trackY);
 
             this.RenderEventDataAtInRect(g, eventData, eventRectangle, eventPosition.X, eventPosition.Y);
         }
@@ -172,10 +181,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
         private const int virtualNoteHeight = 120;
 
-        private int RoundUp(int num, int factor)
-        {
-            return num + factor - 1 - (num - 1) % factor;
-        }
+        private EventDisplayMode m_eventDisplayMode;
 
         private IEventRenderer m_theme;
     }

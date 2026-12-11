@@ -346,6 +346,7 @@ namespace DJMaxEditor.Tests
             RunStudioThemeTests();
             RunStudioShellFoundationTests();
             RunSoundNoteSearchTests();
+            RunSecurityAndAuditRegressionTests();
             if (!string.IsNullOrEmpty(timelineSnapshots))
             {
                 ExportTimelineSnapshots(fixtures, timelineSnapshots);

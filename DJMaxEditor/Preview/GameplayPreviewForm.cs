@@ -33,6 +33,7 @@ namespace DJMaxEditor.Preview
         private readonly Button _browseSpriteRoot;
         private readonly StudioDropdown _bgaToggle;
         private readonly Button _bgaLoadButton;
+        private readonly ToolTip _importTips;
         private bool _updatingBga;
 
         /// <summary>The owner-picked manual speed, remembered across binds so a
@@ -53,9 +54,11 @@ namespace DJMaxEditor.Preview
         /// <summary>Incremented on every sprite-set pick; a load that finishes with a stale
         /// generation is dropped, so rapid picks never resurrect a superseded set.</summary>
         private int _spriteStyleLoadGeneration;
-        private const long PlaybackFrameIntervalMilliseconds = 15;
+        private const double StatusUpdateIntervalMilliseconds = 65.0;
         private readonly Stopwatch _playbackClock = Stopwatch.StartNew();
-        private long _lastPlaybackFrameMilliseconds = -PlaybackFrameIntervalMilliseconds;
+        private double _playbackFrameIntervalMilliseconds;
+        private double _lastPlaybackFrameMilliseconds = -1000.0;
+        private double _lastStatusUpdateMilliseconds = -1000.0;
 
         public GameplayPreviewForm()
         {
@@ -227,9 +230,9 @@ namespace DJMaxEditor.Preview
             _bgaLoadButton = CreateImportButton();
             _bgaLoadButton.Click += delegate { BrowseBga(); };
 
-            var importTips = new ToolTip();
-            importTips.SetToolTip(_browseSpriteRoot, "Locate Technika 3 note assets");
-            importTips.SetToolTip(_bgaLoadButton, "Load BGA video");
+            _importTips = new ToolTip();
+            _importTips.SetToolTip(_browseSpriteRoot, "Locate Technika 3 note assets");
+            _importTips.SetToolTip(_bgaLoadButton, "Load BGA video");
 
             Control spriteSetUnit = BuildEffectorUnit(
                 "SPRITE SET", _spriteSet, 126, 28, 35, _browseSpriteRoot);
@@ -282,14 +285,22 @@ namespace DJMaxEditor.Preview
 
         public void Bind(EditorDocumentContext document)
         {
-            _preview.Bind(document);
-            // The profile follows the chart: TECHNIKA-shaped data opens in the TECHNIKA
-            // projection (PTFF included - no confirmation step), anything else stays on
-            // the generic lanes through the guard inside SetProfile.
-            SetProfile(document == null
+            GameplayPreviewProfile profile = document == null
                 ? GameplayPreviewProfile.Technika
-                : GameplayPreviewProfileResolver.Suggest(document.Model).Profile);
-            ApplyScrollSpeed(document);
+                : GameplayPreviewProfileResolver.Suggest(document.Model).Profile;
+            double speed = SyncScrollSpeedControl(document);
+            _preview.Bind(document, profile, speed);
+            UpdateStatus();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Interlocked.Increment(ref _spriteStyleLoadGeneration);
+                _importTips?.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         public void ConfirmTechnikaProfile()
@@ -309,16 +320,25 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            long elapsed = _playbackClock.ElapsedMilliseconds;
-            if (elapsed - _lastPlaybackFrameMilliseconds <
-                PlaybackFrameIntervalMilliseconds)
+            if (_playbackFrameIntervalMilliseconds <= 0.0)
+            {
+                int hz = DJMaxEditor.Controls.Editor.DisplayRefreshRate.GetFor(this);
+                _playbackFrameIntervalMilliseconds = (1000.0 / Math.Max(60, hz)) * 0.70;
+            }
+
+            double elapsed = _playbackClock.Elapsed.TotalMilliseconds;
+            if (elapsed - _lastPlaybackFrameMilliseconds < _playbackFrameIntervalMilliseconds)
             {
                 return;
             }
 
             _lastPlaybackFrameMilliseconds = elapsed;
             _preview.RefreshPlayback();
-            UpdateStatus();
+            if (elapsed - _lastStatusUpdateMilliseconds >= StatusUpdateIntervalMilliseconds)
+            {
+                _lastStatusUpdateMilliseconds = elapsed;
+                UpdateStatus();
+            }
         }
 
         public void RefreshPlaybackImmediately()
@@ -328,7 +348,9 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            _lastPlaybackFrameMilliseconds = _playbackClock.ElapsedMilliseconds;
+            double elapsed = _playbackClock.Elapsed.TotalMilliseconds;
+            _lastPlaybackFrameMilliseconds = elapsed;
+            _lastStatusUpdateMilliseconds = elapsed;
             _preview.RefreshPlayback();
             UpdateStatus();
         }
@@ -405,14 +427,14 @@ namespace DJMaxEditor.Preview
             return speed > 1.5 ? 2 : 1;
         }
 
-        /// <summary>Applies the bound chart's speed rule: BYTES reads Track 19 and locks
-        /// the combo on the detected value; PT and TECH charts unlock it and keep the
-        /// owner's last manual pick.</summary>
-        private void ApplyScrollSpeed(EditorDocumentContext document)
+        /// <summary>Updates the speed dropdown for the bound chart and returns the resolved
+        /// sweep speed: BYTES reads Track 19 and locks the combo; PT and TECH charts unlock it
+        /// and keep the owner's last manual pick.</summary>
+        private double SyncScrollSpeedControl(EditorDocumentContext document)
         {
             bool auto = document != null &&
                 document.Model.SourceFormat == ChartFormat.TrailerRespectV;
-            double speed = auto ? DetectScrollSpeed(document.Model) : 1.0;
+            double speed = auto ? DetectScrollSpeed(document.Model) : SpeedAtIndex(_manualSpeedIndex);
 
             _updatingSpeed = true;
             try
@@ -424,7 +446,7 @@ namespace DJMaxEditor.Preview
             {
                 _updatingSpeed = false;
             }
-            _preview.ScrollSpeed = auto ? speed : SpeedAtIndex(_manualSpeedIndex);
+            return speed;
         }
 
         private void SetProfile(GameplayPreviewProfile profile)
@@ -455,7 +477,7 @@ namespace DJMaxEditor.Preview
             _status.Text = "LOADING  " + style.DisplayName.ToUpperInvariant();
             _status.ForeColor = StudioDesignSystem.Muted;
 
-            int generation = ++_spriteStyleLoadGeneration;
+            int generation = Interlocked.Increment(ref _spriteStyleLoadGeneration);
             var thread = new Thread(delegate ()
             {
                 TechnikaNoteSprites sprites = null;
@@ -466,6 +488,11 @@ namespace DJMaxEditor.Preview
                 }
                 catch (Exception ex)
                 {
+                    if (sprites != null)
+                    {
+                        sprites.Dispose();
+                        sprites = null;
+                    }
                     DJMaxEditor.Diagnostics.DiagnosticLog.Exception("preview.spritestyle", ex);
                 }
 
@@ -473,13 +500,21 @@ namespace DJMaxEditor.Preview
                 {
                     BeginInvoke(new Action(() =>
                     {
-                        if (IsDisposed || generation != _spriteStyleLoadGeneration)
+                        if (IsDisposed || Disposing ||
+                            generation != Volatile.Read(ref _spriteStyleLoadGeneration))
                         {
+                            if (sprites != null)
+                            {
+                                sprites.Dispose();
+                            }
                             return;
                         }
                         if (sprites != null)
                         {
-                            _preview.ApplySpriteStyle(style, sprites);
+                            if (!_preview.ApplySpriteStyle(style, sprites))
+                            {
+                                sprites.Dispose();
+                            }
                         }
                         else
                         {
@@ -487,12 +522,16 @@ namespace DJMaxEditor.Preview
                             // path (resolve + lazy load) rather than leaving the old set on.
                             _preview.SpriteStyleId = style.Id;
                         }
+                        SyncEditorSpriteStyle(style);
                         UpdateStatus();
                     }));
                 }
                 catch (InvalidOperationException)
                 {
-                    // The form went away between the load finishing and the marshalled swap.
+                    if (sprites != null)
+                    {
+                        sprites.Dispose();
+                    }
                 }
             });
             thread.IsBackground = true;
@@ -549,6 +588,7 @@ namespace DJMaxEditor.Preview
             }
 
             _preview.ApplySpriteStyle(resolved);
+            SyncEditorSpriteStyle(resolved);
             UpdateStatus();
         }
 
@@ -572,6 +612,18 @@ namespace DJMaxEditor.Preview
                 _updatingSpriteSet = false;
             }
             _preview.ApplySpriteStyle(style);
+            SyncEditorSpriteStyle(style);
+        }
+
+        private void SyncEditorSpriteStyle(TechnikaSpriteStyle style)
+        {
+            TechnikaSpriteStyle effective = (style == null || style.IsAuto)
+                ? TechnikaSpriteCatalog.Resolve(TechnikaSpriteStyle.AutoId, _spriteStyles)
+                : style;
+            string noteRoot = (effective == null || effective.IsPackaged)
+                ? null
+                : effective.NoteRoot;
+            DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.ApplySpriteDirectory(noteRoot);
         }
 
         private int IndexOfSpriteStyle(string id)

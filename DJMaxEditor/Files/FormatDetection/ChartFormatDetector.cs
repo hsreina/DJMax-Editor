@@ -20,7 +20,6 @@ namespace DJMaxEditor.Files.FormatDetection
         private const int TrailerSize = 26;
 
         // Sanity bounds to reject malformed files without huge allocations.
-        private const int MaxPtffInstruments = 1000;   // PTOpenFile already rejects >1000
         private const int MaxTrailerInstruments = 8192;
         private const int MaxTrailerTracks = 256;       // parser stores track count in a byte
         private const int MaxTickPerMinute = 60000;      // tickPerMinute is a u16 (real values are ~192)
@@ -39,6 +38,17 @@ namespace DJMaxEditor.Files.FormatDetection
                     false, false, $"{data.Length} bytes", "File is too small to contain a chart header.");
             }
 
+            // (1) Fast 4-byte binary magic checks before any 1 MB text scan.
+            if (StartsWith(data, PtffMagic))
+            {
+                return ClassifyPtff(data);
+            }
+
+            if (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0)
+            {
+                return ClassifyTrailer(data);
+            }
+
             // (2) XML — detected by content (leading '<' after optional BOM/whitespace).
             if (LooksLikeXml(data))
             {
@@ -46,7 +56,7 @@ namespace DJMaxEditor.Files.FormatDetection
                     false, false, "leading '<' — XML document");
             }
 
-            // (3) PTFF signature at offset 0.
+            // (3) Classic BMS text chart.
             string bmsEvidence;
             if (LooksLikeClassicBms(data, out bmsEvidence))
             {
@@ -54,8 +64,7 @@ namespace DJMaxEditor.Files.FormatDetection
                     false, false, bmsEvidence);
             }
 
-            // (3b) TECHMANIA track.tech - JSON carrying patternMetadata and pipe-packed
-            //      note tables. A '{' at offset 0 is never "PTFF", so the order cannot collide.
+            // (4) TECHMANIA track.tech - JSON carrying patternMetadata and pipe-packed note tables.
             string techEvidence;
             if (LooksLikeTechmania(data, out techEvidence))
             {
@@ -63,18 +72,7 @@ namespace DJMaxEditor.Files.FormatDetection
                     false, false, techEvidence);
             }
 
-            if (StartsWith(data, PtffMagic))
-            {
-                return ClassifyPtff(data);
-            }
-
-            // (5) Trailer format — leading 32-bit zero signature.
-            if (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0)
-            {
-                return ClassifyTrailer(data);
-            }
-
-            // (6) Nothing matched.
+            // (5) Nothing matched.
             var hint = string.IsNullOrEmpty(extensionHint) ? "" : $"; extension '{extensionHint}'";
             return new FormatDetectionResult(ChartFormat.Unknown, DetectionConfidence.None,
                 false, false, $"first bytes {Hex(data, 0, 8)}{hint}",
@@ -133,6 +131,7 @@ namespace DJMaxEditor.Files.FormatDetection
             if (i >= d.Length || d[i] != (byte)'{') return false;
 
             int limit = Math.Min(d.Length, 1024 * 1024);
+            if (i >= limit) return false;
             string head = System.Text.Encoding.UTF8.GetString(d, i, limit - i);
             bool hasPackedNotes = head.IndexOf("\"packedNotes\"", StringComparison.Ordinal) >= 0 ||
                 head.IndexOf("\"packedHoldNotes\"", StringComparison.Ordinal) >= 0 ||

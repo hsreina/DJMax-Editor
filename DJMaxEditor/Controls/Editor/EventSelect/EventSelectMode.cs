@@ -12,7 +12,7 @@ using DJMaxEditor.UI;
 
 namespace DJMaxEditor 
 {
-    class EventSelectMode
+    class EventSelectMode : IDisposable
     {
         public Point BlockSize = new Point(1, 1);
 
@@ -54,6 +54,16 @@ namespace DJMaxEditor
         public void Dispose()
         {
             m_sharedSelection.SelectionChanged -= SharedSelectionChanged;
+            if (tbrush != null)
+            {
+                tbrush.Dispose();
+                tbrush = null;
+            }
+            if (selection_border != null)
+            {
+                selection_border.Dispose();
+                selection_border = null;
+            }
         }
 
         /// <summary>
@@ -105,8 +115,12 @@ namespace DJMaxEditor
 
         public void InvertSelection()
         {
-            var currentSelection = new List<EventData>(m_selectedObjects.ToArray());
+            if (m_playerData?.Tracks == null)
+            {
+                return;
+            }
 
+            var currentSelection = new HashSet<EventData>(m_selectedObjects);
             m_selectedObjects.Clear();
 
             foreach (EventData eventData in m_playerData.Tracks.Events)
@@ -295,9 +309,14 @@ namespace DJMaxEditor
                     int track = 0;
                     if (yDelta != 0)
                     {
-                        track = yDelta > 0 ? 1 : -1;
+                        int trackStep = Math.Max(1, BlockSize.Y);
+                        track = yDelta / trackStep;
+                        if (track == 0)
+                        {
+                            track = yDelta > 0 ? 1 : -1;
+                        }
                     }
-                    OnChangeEventPosition(m_selectedObjects, track, position);
+                    OnChangeEventPosition?.Invoke(m_selectedObjects, track, position);
                 }
                 
                 m_drag.LX = EvaluateBlock(x, true);

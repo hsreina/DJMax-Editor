@@ -50,19 +50,22 @@ namespace DJMaxEditor.Files.Tech
                 throw new ArgumentNullException(nameof(player));
             }
 
+            TechMetadata retained = player.TechMetadata;
+            string activeRawJson = retained != null ? retained.ActivePatternJson : null;
+            JsonObject activeRoot = TryParseJsonObject(activeRawJson);
+
             var packedNotes = new List<string>();
             var packedHolds = new List<string>();
             // Mixes verbatim original drag objects (untouched notes keep their curves and
             // lane-crossing anchors) and freshly built straight ones (new or edited drags).
             var packedDrags = new JsonArray();
             IDictionary<long, VerbatimDrag> verbatimDrags =
-                LoadVerbatimDrags(player.TechMetadata);
+                LoadVerbatimDrags(activeRoot);
 
             // End-of-scan flags keyed (lane, pulse) from the marker tracks 4-7.
             var endOfScan = new HashSet<long>();
             CollectEndOfScan(player, endOfScan);
 
-            TechMetadata retained = player.TechMetadata;
             int dropped = 0;
             var ordered = new List<KeyValuePair<int, EventData>>();
             // Lanes 0-3 are fixed (TEMPO also sits on track 0); marker/reserved tracks
@@ -167,14 +170,14 @@ namespace DJMaxEditor.Files.Tech
                         if (verbatimDrags.TryGetValue(Key(lane, pulse), out original) &&
                             original.Duration == duration &&
                             original.Volume == volume &&
-                            original.Pan == pan &&
+                            original.ModelPan == evt.Pan &&
                             original.Keysound == sound)
                         {
                             // Head pulse/lane, length, volume, pan and keysound all match the
                             // import: the note was never edited, so its authored curve rides
                             // through verbatim. Any edit (a moved, resized, re-voiced or newly
                             // drawn drag) misses a key and is rebuilt as a straight drag.
-                            packedDrags.Add(JsonNode.Parse(original.Json));
+                            packedDrags.Add(original.Node.DeepClone());
                         }
                         else
                         {
@@ -214,7 +217,7 @@ namespace DJMaxEditor.Files.Tech
                     waitForEndOfBga = retained != null && retained.WaitForEndOfBga,
                     playBgaOnLoop = retained != null && retained.PlayBgaOnLoop,
                     firstBeatOffset = retained != null ? retained.FirstBeatOffset : 0,
-                    initBpm = player.Tempo > 0 ? Math.Round(player.Tempo, 3) : 120.0,
+                    initBpm = ResolveInitBpm(player),
                     bps = retained != null && retained.Bps > 0
                         ? retained.Bps
                         : DefaultBeatsPerScan
@@ -246,9 +249,8 @@ namespace DJMaxEditor.Files.Tech
             {
                 activeSlot = 0;
             }
-            string activeRawJson = retained != null ? retained.ActivePatternJson : null;
-            JsonNode activeNode = !string.IsNullOrEmpty(activeRawJson)
-                ? PatchActivePattern(activeRawJson, pattern, options)
+            JsonNode activeNode = activeRoot != null
+                ? PatchActivePattern(activeRoot, pattern, options)
                 : JsonSerializer.SerializeToNode(pattern, options);
             var patternSlots = new SortedList<int, JsonNode>
             {
@@ -335,20 +337,64 @@ namespace DJMaxEditor.Files.Tech
         /// key order and null styles) rides through untouched. The integrity fingerprint is
         /// removed because the edit invalidated it and the game recomputes a missing one.
         /// </summary>
-        private static JsonNode PatchActivePattern(
-            string rawJson,
-            PatternDto edited,
-            JsonSerializerOptions options)
+        private static JsonObject TryParseJsonObject(string rawJson)
         {
-            JsonObject node;
+            if (string.IsNullOrEmpty(rawJson))
+            {
+                return null;
+            }
+
             try
             {
-                node = JsonNode.Parse(rawJson).AsObject();
+                return JsonNode.Parse(rawJson) as JsonObject;
             }
             catch (JsonException)
             {
                 DiagnosticLog.Write("tech.export",
                     "The opened pattern's original JSON was unreadable; rebuilding it.");
+                return null;
+            }
+        }
+
+        private static double ResolveInitBpm(PlayerData player)
+        {
+            if (player.Tracks != null)
+            {
+                foreach (TrackData track in player.Tracks)
+                {
+                    if (track == null || track.Events == null)
+                    {
+                        continue;
+                    }
+                    foreach (EventData evt in track.Events)
+                    {
+                        if (evt != null &&
+                            evt.EventType == EventType.Tempo &&
+                            evt.Attribute == InitBpmTempoAttribute &&
+                            evt.Tempo > 0f &&
+                            !float.IsNaN(evt.Tempo) &&
+                            !float.IsInfinity(evt.Tempo))
+                        {
+                            return Math.Round(evt.Tempo, 3);
+                        }
+                    }
+                }
+            }
+
+            if (player.Tempo > 0f && !float.IsNaN(player.Tempo) && !float.IsInfinity(player.Tempo))
+            {
+                return Math.Round(player.Tempo, 3);
+            }
+            return 120.0;
+        }
+
+        private static JsonNode PatchActivePattern(
+            JsonObject node,
+            PatternDto edited,
+            JsonSerializerOptions options)
+        {
+            if (node == null)
+            {
                 return JsonSerializer.SerializeToNode(edited, options);
             }
 
@@ -376,6 +422,23 @@ namespace DJMaxEditor.Files.Tech
 
         private static void CollectEndOfScan(PlayerData player, HashSet<long> flags)
         {
+            var notePositions = new HashSet<long>();
+            for (int lane = 0; lane < LaneCount; lane++)
+            {
+                TrackData laneTrack = player.Tracks.GetTrackAtIndex((uint)lane);
+                if (laneTrack == null)
+                {
+                    continue;
+                }
+                foreach (EventData evt in laneTrack.Events)
+                {
+                    if (evt != null && evt.EventType == EventType.Note && evt.Attribute != 100)
+                    {
+                        notePositions.Add(Key(lane, ToPulse(evt.VirtualTick)));
+                    }
+                }
+            }
+
             int orphan = 0;
             for (int markerTrack = FirstMarkerTrack;
                  markerTrack < FirstMarkerTrack + LaneCount;
@@ -394,10 +457,10 @@ namespace DJMaxEditor.Files.Tech
                     {
                         continue;
                     }
-                    int pulse = ToPulse(marker.VirtualTick);
-                    if (HasNoteAt(player, lane, pulse))
+                    long key = Key(lane, ToPulse(marker.VirtualTick));
+                    if (notePositions.Contains(key))
                     {
-                        flags.Add(Key(lane, pulse));
+                        flags.Add(key);
                     }
                     else
                     {
@@ -410,24 +473,6 @@ namespace DJMaxEditor.Files.Tech
                 DiagnosticLog.Write("tech.export",
                     "Ignored " + orphan + " end-of-scan marker(s) with no matching note.");
             }
-        }
-
-        private static bool HasNoteAt(PlayerData player, int lane, int pulse)
-        {
-            TrackData track = player.Tracks.GetTrackAtIndex((uint)lane);
-            if (track == null)
-            {
-                return false;
-            }
-            foreach (EventData evt in track.Events)
-            {
-                if (evt != null && evt.EventType == EventType.Note &&
-                    evt.Attribute != 100 && ToPulse(evt.VirtualTick) == pulse)
-                {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private static List<BpmEventDto> CollectBpmEvents(PlayerData player)
@@ -545,74 +590,57 @@ namespace DJMaxEditor.Files.Tech
         /// shape) is written back byte-for-byte; anything the user changed misses a key and
         /// is rebuilt straight.
         /// </summary>
-        private static Dictionary<long, VerbatimDrag> LoadVerbatimDrags(TechMetadata retained)
+        private static Dictionary<long, VerbatimDrag> LoadVerbatimDrags(JsonObject active)
         {
             var result = new Dictionary<long, VerbatimDrag>();
-            if (retained == null || string.IsNullOrEmpty(retained.ActivePatternJson))
+            if (active == null)
             {
                 return result;
             }
 
-            try
+            JsonArray table = active["packedDragNotes"] as JsonArray;
+            if (table == null)
             {
-                JsonObject active = JsonNode.Parse(retained.ActivePatternJson).AsObject();
-                JsonArray table = active["packedDragNotes"] as JsonArray;
-                if (table == null)
-                {
-                    return result;
-                }
-
-                foreach (JsonNode node in table)
-                {
-                    JsonObject drag = node as JsonObject;
-                    if (drag == null)
-                    {
-                        continue;
-                    }
-                    string head = drag["packedNote"] == null
-                        ? null
-                        : drag["packedNote"].ToJsonString();
-                    // ToJsonString quotes the value; undo the surrounding quotes.
-                    if (head != null && head.Length >= 2 && head[0] == '"')
-                    {
-                        head = JsonSerializer.Deserialize<string>(head);
-                    }
-                    if (string.IsNullOrEmpty(head) ||
-                        !TryUnpack(head, false, true, out PackedNote note))
-                    {
-                        continue;
-                    }
-
-                    int duration;
-                    using (JsonDocument doc = JsonDocument.Parse(drag.ToJsonString()))
-                    {
-                        duration = DragDurationPulses(doc.RootElement);
-                    }
-                    result[Key(note.Lane, note.Pulse)] = new VerbatimDrag
-                    {
-                        Json = drag.ToJsonString(),
-                        Duration = duration,
-                        Volume = note.Volume,
-                        Pan = note.Pan,
-                        Keysound = note.Keysound ?? string.Empty
-                    };
-                }
+                return result;
             }
-            catch (JsonException ex)
+
+            foreach (JsonNode node in table)
             {
-                DiagnosticLog.Write("tech.export",
-                    "Could not index the original drag table; drags will be rebuilt straight: "
-                    + ex.Message);
+                JsonObject drag = node as JsonObject;
+                if (drag == null)
+                {
+                    continue;
+                }
+                string head = null;
+                if (drag["packedNote"] is JsonValue packedNoteValue)
+                {
+                    packedNoteValue.TryGetValue(out head);
+                }
+                if (string.IsNullOrEmpty(head) ||
+                    !TryUnpack(head, false, true, out PackedNote note))
+                {
+                    continue;
+                }
+
+                int duration = DragDurationPulsesFromNodes(drag["packedNodes"] as JsonArray, head);
+                result[Key(note.Lane, note.Pulse)] = new VerbatimDrag
+                {
+                    Node = drag,
+                    Duration = duration,
+                    Volume = Math.Max(0, Math.Min(100, note.Volume)),
+                    ModelPan = ToModelPan(note.Pan),
+                    Keysound = note.Keysound ?? string.Empty
+                };
             }
             return result;
         }
 
         private sealed class VerbatimDrag
         {
-            public string Json;
+            public JsonObject Node;
             public int Duration;
             public int Volume;
-            public int Pan;
+            public byte ModelPan;
             public string Keysound;
         }
 

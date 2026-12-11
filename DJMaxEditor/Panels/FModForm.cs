@@ -22,7 +22,7 @@ namespace DJMaxEditor.Panels
                 }
                 set {
                     _key = value;
-                    NotifyPropertyChanged("Value");
+                    NotifyPropertyChanged("Key");
                 } 
             }
 

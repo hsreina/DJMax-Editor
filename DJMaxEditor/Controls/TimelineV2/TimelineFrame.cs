@@ -25,7 +25,9 @@ namespace DJMaxEditor.Controls.TimelineV2
             int quantizeDivision = 8,
             IEventRenderer eventTheme = null,
             IZoneRenderer zoneTheme = null,
-            EventDisplayMode eventDisplayMode = EventDisplayMode.Attribute)
+            EventDisplayMode eventDisplayMode = EventDisplayMode.Attribute,
+            double? playheadPositionTick = null,
+            long staticContentVersion = 0)
         {
             if (coordinates == null) throw new ArgumentNullException("coordinates");
             if (viewport == null) throw new ArgumentNullException("viewport");
@@ -38,6 +40,8 @@ namespace DJMaxEditor.Controls.TimelineV2
             VisibleItems = visibleItems ?? new TimelineItem[0];
             FirstVisibleRow = Math.Max(0, firstVisibleRow);
             PlayheadTick = playheadTick;
+            PlayheadPositionTick = playheadPositionTick ?? playheadTick;
+            StaticContentVersion = staticContentVersion;
             IsReadOnly = isReadOnly;
             LockLabel = lockLabel ?? string.Empty;
             StatusText = statusText ?? string.Empty;
@@ -60,6 +64,8 @@ namespace DJMaxEditor.Controls.TimelineV2
         public IReadOnlyList<TimelineItem> VisibleItems { get; private set; }
         public int FirstVisibleRow { get; private set; }
         public int PlayheadTick { get; private set; }
+        public double PlayheadPositionTick { get; private set; }
+        public long StaticContentVersion { get; private set; }
         public bool IsReadOnly { get; private set; }
         public string LockLabel { get; private set; }
         public string StatusText { get; private set; }

@@ -1,10 +1,11 @@
 using System;
-using System.Linq;
 
 namespace DJMaxEditor.DJMax
 {
     public class Player
     {
+        private const float DefaultTempo = 120.0f;
+
         #region public definitions
 
         /// <summary>
@@ -18,16 +19,16 @@ namespace DJMaxEditor.DJMax
         public OnStatusChangeDelegate OnStatusChange { get; set; }
 
         public delegate void OnEventDelegate(EventData eventData, uint track, EventType eventType, byte pan = 0);
-        
+
         public delegate void OnStatusChangeDelegate(object sender);
 
-        public bool IsReady => m_playerData != null;
+        public bool IsReady { get { lock (_sync) { return m_playerData != null; } } }
 
-        public bool IsPaused { get; private set; }
+        public bool IsPaused { get { lock (_sync) { return m_isPaused; } } }
 
-        public bool IsStopped { get; private set; }
+        public bool IsStopped { get { lock (_sync) { return m_isStopped; } } }
 
-        public bool IsPlaying => !IsPaused && !IsStopped;
+        public bool IsPlaying { get { lock (_sync) { return !m_isPaused && !m_isStopped; } } }
 
         public Player()
         {
@@ -37,26 +38,35 @@ namespace DJMaxEditor.DJMax
 
         public void LoadPlayerData(PlayerData playerData)
         {
-            m_playerData = playerData;
-            Reset();
+            lock (_sync)
+            {
+                m_playerData = playerData;
+                ResetLocked();
+            }
+            TriggerStatusChange();
         }
 
         // Reset the player
         public void Reset()
         {
+            lock (_sync)
+            {
+                ResetLocked();
+            }
+            TriggerStatusChange();
+        }
+
+        private void ResetLocked()
+        {
             m_curEventIdx = 0;
             m_curTick = 0;
-            m_curMsTime = 0;
-            m_period = 1.0;
-            m_curTempo = m_playerData?.Tempo ?? 120.0f;
-            if (m_playerData?.SourceFormat == Files.FormatDetection.ChartFormat.BmsClassic &&
-                m_curTempo > 0.0f)
-            {
-                SetTempo(m_curTempo);
-            }
-            IsStopped = true;
-            IsPaused = false;
-            TriggerStatusChange();
+            m_lastDrainedTick = -1;
+            m_curMsTime = 0.0;
+            m_leftMsTime = 0.0;
+            m_cachedEvents = null;
+            SetTempoLocked(SanitizeTempo(m_playerData?.Tempo ?? DefaultTempo));
+            m_isStopped = true;
+            m_isPaused = false;
         }
 
         // Play from tick (keysound check / play-from-spot). Events strictly before
@@ -64,133 +74,252 @@ namespace DJMaxEditor.DJMax
         // fire - so seeking mid-chart does not dump every keysound up to that point.
         public void Play(int tick)
         {
-            if (false == IsReady)
+            lock (_sync)
             {
-                return;
+                if (m_playerData == null)
+                {
+                    return;
+                }
+
+                m_timer.Reset();
+                ResetMsTime();
+
+                m_curEventIdx = 0;
+                m_cachedEvents = null;
+                m_curTick = Math.Max(0, tick);
+                m_lastDrainedTick = m_curTick - 1;
+                SetTempoLocked(SanitizeTempo(m_playerData?.Tempo ?? DefaultTempo));
+                // Integrates wall-clock ms across tempo changes while skipping notes.
+                m_curMsTime = CatchUpToCurrentTick();
+
+                m_isPaused = false;
+                m_isStopped = false;
             }
-
-            m_timer.Reset();
-            ResetMsTime();
-
-            m_curEventIdx = 0;
-            m_curTick = Math.Max(0, tick);
-            m_curTempo = m_playerData?.Tempo ?? 120.0f;
-            SetTempo(m_curTempo);
-            // Integrates wall-clock ms across tempo changes while skipping notes.
-            m_curMsTime = CatchUpToCurrentTick();
-
-            IsPaused = false;
-            IsStopped = false;
             TriggerStatusChange();
         }
 
         // Pause the player
         public void Pause()
         {
-            if (false == IsReady)
+            bool changed = false;
+            lock (_sync)
             {
-                return;
-            }
+                if (m_playerData == null || m_isPaused || m_isStopped)
+                {
+                    return;
+                }
 
-            if (IsPaused)
+                m_isPaused = true;
+                changed = true;
+            }
+            if (changed)
             {
-                return;
+                TriggerStatusChange();
             }
-
-            IsPaused = true;
-            TriggerStatusChange();
         }
 
         // Resume the player
         public void Resume()
         {
-            if (false == IsReady)
+            bool changed = false;
+            lock (_sync)
             {
-                return;
-            }
+                if (m_playerData == null || !m_isPaused || m_isStopped)
+                {
+                    return;
+                }
 
-            if (!IsPaused)
+                // Preserve sub-tick remainder in m_leftMsTime so pausing does not drift timing.
+                m_beforeMsTime = m_timer.GetMsTimePrecise();
+
+                m_isPaused = false;
+                changed = true;
+            }
+            if (changed)
             {
-                return;
+                TriggerStatusChange();
             }
-
-            ResetMsTime();
-
-            IsPaused = false;
-            TriggerStatusChange();
         }
 
         // Update player timer
         public void Update()
         {
-            if (false == IsReady)
+            bool notifyReset = false;
+            lock (_sync)
             {
-                return;
+                if (m_playerData == null || m_isPaused || m_isStopped)
+                {
+                    return;
+                }
+
+                int maxTick = m_playerData.MaxTick;
+                double curMs = m_timer.GetMsTimePrecise();
+                double msInterval = m_timer.GetTimeIntervaluePrecise(curMs, m_beforeMsTime);
+                m_beforeMsTime = curMs;
+                m_leftMsTime += msInterval;
+                m_curMsTime += msInterval;
+
+                // Advance across mid-frame tempo changes so a single frame spanning a BPM
+                // event integrates the remainder at the new tempo rather than the old one.
+                int guardIterations = 0;
+                while (m_leftMsTime >= m_period && m_period > 0.0 && guardIterations++ < 64)
+                {
+                    long ticksAvailable = (long)(m_leftMsTime / m_period);
+                    if (ticksAvailable <= 0)
+                    {
+                        break;
+                    }
+
+                    long targetTickLong = Math.Min((long)int.MaxValue, (long)m_curTick + ticksAvailable);
+                    int nextTempoTick = FindNextTempoTick(m_curTick, (int)Math.Min(targetTickLong, maxTick));
+                    if (nextTempoTick > m_curTick && nextTempoTick <= targetTickLong)
+                    {
+                        long delta = nextTempoTick - m_curTick;
+                        m_curTick = nextTempoTick;
+                        m_leftMsTime -= delta * m_period;
+                        if (m_leftMsTime < 0.0)
+                        {
+                            m_leftMsTime = 0.0;
+                        }
+                        DrainEvents(playNotes: true, upToTick: m_curTick);
+                        if (m_isStopped || m_isPaused)
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+
+                    long advance = Math.Min(ticksAvailable, (long)int.MaxValue - m_curTick);
+                    m_curTick += (int)advance;
+                    m_leftMsTime -= advance * m_period;
+                    if (m_leftMsTime < 0.0)
+                    {
+                        m_leftMsTime = 0.0;
+                    }
+                    break;
+                }
+
+                // Always drain events up to the chart end before transitioning to Stopped so
+                // notes sitting on tick 0 or exactly on MaxTick fire, and never drain after
+                // Reset() (which would re-trigger tick 0 notes at end-of-chart).
+                int drainLimit = Math.Min(m_curTick, maxTick);
+                DrainEvents(playNotes: true, upToTick: drainLimit);
+                if (m_isStopped || m_isPaused)
+                {
+                    return;
+                }
+
+                if (m_curTick > maxTick)
+                {
+                    ResetLocked();
+                    notifyReset = true;
+                }
             }
 
-            if (IsPaused || IsStopped)
+            if (notifyReset)
             {
-                return;
+                TriggerStatusChange();
             }
-
-            UpdateTimer();
-            UpdateAutoPlayEvents();
         }
 
-        // Set thhe player tempo
+        // Set the player tempo (rejects zero, negative, NaN, and Infinity)
         public void SetTempo(float tempo)
         {
-            m_period = 60000.0 / ((double)tempo * 48);
+            lock (_sync)
+            {
+                SetTempoLocked(tempo);
+            }
+        }
+
+        private void SetTempoLocked(float tempo)
+        {
+            if (float.IsNaN(tempo) || float.IsInfinity(tempo) || tempo <= 0.0f)
+            {
+                return;
+            }
+
+            m_period = 60000.0 / ((double)tempo * 48.0);
             m_curTempo = tempo;
         }
 
         // Retrieve the current tick
         public int GetCurrentTick()
         {
-            return m_curTick;
+            lock (_sync)
+            {
+                return m_curTick;
+            }
         }
 
         /// <summary>
         /// The playhead position including the sub-tick remainder the sequencer already
-        /// carries. <see cref="GetCurrentTick"/> only moves at the sequencer's whole-tick
-        /// rate - tempo * 48 ticks a second, so 48/s at 60 BPM - which is slower than a
-        /// 60 Hz display no matter how often the caller asks. The remainder in
-        /// m_leftMsTime is the part of the elapsed time that has not rounded into a tick
-        /// yet; dividing it by the period in force puts the playhead between ticks, so a
-        /// surface that wants motion finer than the sequencer clock can round it as finely
-        /// as it likes. The playback pump rounds to virtual ticks (six per native tick).
+        /// carries plus bounded live sub-millisecond interpolation between 1 ms sequencer
+        /// ticks so high-refresh displays (144/240 Hz) glide smoothly without stepping.
         /// </summary>
         public double GetCurrentTickExact()
         {
-            double fraction = m_period > 0.0 ? m_leftMsTime / m_period : 0.0;
-            if (fraction <= 0.0 || fraction >= 1.0)
+            lock (_sync)
             {
-                return m_curTick;
+                double leftMs = m_leftMsTime;
+                if (!m_isPaused && !m_isStopped && m_period > 0.0)
+                {
+                    double liveDelta = m_timer.GetTimeIntervaluePrecise(
+                        m_timer.GetMsTimePrecise(),
+                        m_beforeMsTime);
+                    if (liveDelta > 0.0)
+                    {
+                        leftMs += Math.Min(liveDelta, 8.0);
+                    }
+                }
+                double fraction = m_period > 0.0 ? leftMs / m_period : 0.0;
+                if (fraction <= 0.0)
+                {
+                    return m_curTick;
+                }
+                if (fraction >= 1.0)
+                {
+                    return (!m_isPaused && !m_isStopped)
+                        ? m_curTick + Math.Min(fraction, 2.0)
+                        : m_curTick;
+                }
+                return m_curTick + fraction;
             }
-            return m_curTick + fraction;
         }
 
         // Retrieve the current ms time
         public long GetCurrentMsTime()
         {
-            return m_curMsTime;
+            lock (_sync)
+            {
+                return (long)m_curMsTime;
+            }
         }
 
         #endregion // public definitions
 
         #region private definitions
 
+        private readonly object _sync = new object();
+
+        private bool m_isPaused;
+
+        private bool m_isStopped = true;
+
         private int m_curTick;
+
+        private int m_lastDrainedTick = -1;
 
         private long m_curEventIdx;
 
-        private long m_beforeMsTime;
+        private EventData[] m_cachedEvents;
+
+        private double m_beforeMsTime;
 
         private double m_leftMsTime;
 
         private double m_period;
 
-        private long m_curMsTime;
+        private double m_curMsTime;
 
         private float m_curTempo;
 
@@ -198,7 +327,16 @@ namespace DJMaxEditor.DJMax
 
         private CustomTimer m_timer;
 
-        private void TriggerStatusChange() 
+        private static float SanitizeTempo(float tempo)
+        {
+            if (float.IsNaN(tempo) || float.IsInfinity(tempo) || tempo <= 0.0f)
+            {
+                return DefaultTempo;
+            }
+            return tempo;
+        }
+
+        private void TriggerStatusChange()
         {
             OnStatusChange?.Invoke(this);
         }
@@ -206,40 +344,69 @@ namespace DJMaxEditor.DJMax
         // Reset the ms timer
         private void ResetMsTime()
         {
-            var msTime = m_timer.GetMsTime();
-            m_beforeMsTime = msTime;
+            m_beforeMsTime = m_timer.GetMsTimePrecise();
             m_leftMsTime = 0.0;
         }
 
-        // Update timers 
-        private void UpdateTimer()
+        private int FindNextTempoTick(int afterTick, int maxTickInclusive)
         {
-            var curMs = m_timer.GetMsTime();
-
-            var msInterval = m_timer.GetTimeIntervalue(curMs, m_beforeMsTime);
-            m_leftMsTime += msInterval;
-            m_beforeMsTime = curMs;
-            if (m_leftMsTime > 0.0)
+            var events = m_playerData?.Tracks?.Events;
+            if (events == null || events.Length == 0 || afterTick >= maxTickInclusive)
             {
-                var period = m_period;
-                var num = (long)(m_leftMsTime / period);
-                m_curTick += (int)num;
-                m_leftMsTime -= num * period;
+                return -1;
             }
 
-            m_curMsTime += msInterval;
-
-            if (m_curTick > m_playerData.MaxTick)
+            SyncEventCursor(events);
+            for (long i = m_curEventIdx; i < events.Length; i++)
             {
-                IsStopped = true;
-                TriggerStatusChange();
-                Reset();
+                var ev = events[(int)i];
+                if (ev == null)
+                {
+                    continue;
+                }
+                if (ev.Tick > maxTickInclusive)
+                {
+                    break;
+                }
+                if (ev.Tick > afterTick &&
+                    ev.EventType == EventType.Tempo &&
+                    ev.Tempo > 0.0f &&
+                    !float.IsNaN(ev.Tempo) &&
+                    !float.IsInfinity(ev.Tempo))
+                {
+                    return ev.Tick;
+                }
             }
+            return -1;
         }
 
-        private void UpdateAutoPlayEvents()
+        private void SyncEventCursor(EventData[] events)
         {
-            DrainEvents(playNotes: true);
+            if (ReferenceEquals(events, m_cachedEvents))
+            {
+                return;
+            }
+
+            m_cachedEvents = events;
+            // Reposition cursor after an edit rebuilt Tracks.Events so we never skip
+            // upcoming events or re-fire ticks already drained.
+            int minTick = m_lastDrainedTick + 1;
+            int low = 0;
+            int high = events.Length;
+            while (low < high)
+            {
+                int mid = low + ((high - low) / 2);
+                EventData ev = events[mid];
+                if (ev == null || ev.Tick < minTick)
+                {
+                    low = mid + 1;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+            m_curEventIdx = low;
         }
 
         /// <summary>
@@ -248,24 +415,34 @@ namespace DJMaxEditor.DJMax
         /// </summary>
         private long CatchUpToCurrentTick()
         {
-            if (m_playerData == null)
+            if (m_playerData == null || m_playerData.Tracks == null)
             {
                 Logs.Write("PlayerData is null");
                 return 0;
             }
 
             var events = m_playerData.Tracks.Events;
+            if (events == null)
+            {
+                return 0;
+            }
+
+            m_cachedEvents = events;
             double elapsedMs = 0.0;
             int lastTick = 0;
 
-            while (m_curEventIdx < events.Count())
+            while (m_curEventIdx < events.Length)
             {
                 var scoreEvent = events[(int)m_curEventIdx];
                 if (scoreEvent == null)
                 {
-                    throw new Exception($"ERROR: bad event idx = {m_curEventIdx}");
+                    m_curEventIdx++;
+                    continue;
                 }
-                if (scoreEvent.Tick > m_curTick)
+                // Stop BEFORE events at m_curTick so notes sitting right on the start/seek
+                // tick (including tick 0) fire normally on the first Update() instead of
+                // being silently skipped.
+                if (scoreEvent.Tick >= m_curTick)
                 {
                     break;
                 }
@@ -273,12 +450,16 @@ namespace DJMaxEditor.DJMax
                 switch (scoreEvent.EventType)
                 {
                     case EventType.Note:
-                        // Notes are restored by the shell with a sample offset (BGM).
+                        // Notes strictly before m_curTick are restored by the shell with a
+                        // sample offset (BGM / long pads).
                         break;
                     case EventType.Tempo:
                         elapsedMs += (scoreEvent.Tick - lastTick) * m_period;
                         lastTick = scoreEvent.Tick;
-                        SetTempo(scoreEvent.Tempo);
+                        if (scoreEvent.Tempo > 0.0f && !float.IsNaN(scoreEvent.Tempo) && !float.IsInfinity(scoreEvent.Tempo))
+                        {
+                            SetTempoLocked(scoreEvent.Tempo);
+                        }
                         break;
                     case EventType.Volume:
                         HandlePlayEvent(scoreEvent.TrackId, scoreEvent, 0);
@@ -289,30 +470,63 @@ namespace DJMaxEditor.DJMax
             }
 
             elapsedMs += (m_curTick - lastTick) * m_period;
-            return (long)elapsedMs;
+
+            // Pre-apply any tempo event sitting exactly at m_curTick without advancing
+            // m_curEventIdx, so the very first Update() step uses the right period
+            // while Note/Volume events at m_curTick still drain normally.
+            for (long peek = m_curEventIdx; peek < events.Length; peek++)
+            {
+                var scoreEvent = events[(int)peek];
+                if (scoreEvent == null || scoreEvent.Tick > m_curTick)
+                {
+                    break;
+                }
+                if (scoreEvent.EventType == EventType.Tempo &&
+                    scoreEvent.Tempo > 0.0f &&
+                    !float.IsNaN(scoreEvent.Tempo) &&
+                    !float.IsInfinity(scoreEvent.Tempo))
+                {
+                    SetTempoLocked(scoreEvent.Tempo);
+                }
+            }
+
+            if (double.IsNaN(elapsedMs) || double.IsInfinity(elapsedMs) || elapsedMs < 0.0)
+            {
+                return 0;
+            }
+            return elapsedMs >= long.MaxValue ? long.MaxValue : (long)elapsedMs;
         }
 
-        private void DrainEvents(bool playNotes)
+        private void DrainEvents(bool playNotes, int upToTick)
         {
-            if (m_playerData == null)
+            if (m_playerData == null || m_playerData.Tracks == null || m_isStopped || m_isPaused)
             {
-                Logs.Write("PlayerData is null");
                 return;
             }
 
             var events = m_playerData.Tracks.Events;
-
-            // todo: Should found a faster way without reordering notes at each add/remove
-            while (m_curEventIdx < events.Count())
+            if (events == null)
             {
-                var scoreEvent = events[(int)m_curEventIdx];
+                return;
+            }
 
-                if (scoreEvent == null)
+            SyncEventCursor(events);
+
+            while (m_curEventIdx < events.Length)
+            {
+                if (m_isStopped || m_isPaused)
                 {
-                    throw new Exception($"ERROR: bad event idx = {m_curEventIdx}");
+                    return;
                 }
 
-                if (scoreEvent.Tick > m_curTick)
+                var scoreEvent = events[(int)m_curEventIdx];
+                if (scoreEvent == null)
+                {
+                    m_curEventIdx++;
+                    continue;
+                }
+
+                if (scoreEvent.Tick > upToTick)
                 {
                     break;
                 }
@@ -321,10 +535,15 @@ namespace DJMaxEditor.DJMax
                     scoreEvent.EventType == EventType.Tempo ||
                     scoreEvent.EventType == EventType.Volume)
                 {
-                    HandlePlayEvent(scoreEvent.TrackId, scoreEvent, m_curTick - scoreEvent.Tick);
+                    HandlePlayEvent(scoreEvent.TrackId, scoreEvent, upToTick - scoreEvent.Tick);
                 }
 
                 m_curEventIdx++;
+            }
+
+            if (upToTick > m_lastDrainedTick)
+            {
+                m_lastDrainedTick = upToTick;
             }
         }
 
@@ -336,7 +555,10 @@ namespace DJMaxEditor.DJMax
                     OnEvent?.Invoke(eventData, trackIndex, EventType.Note, eventData.Pan);
                     break;
                 case EventType.Tempo:
-                    SetTempo(eventData.Tempo);
+                    if (eventData.Tempo > 0.0f && !float.IsNaN(eventData.Tempo) && !float.IsInfinity(eventData.Tempo))
+                    {
+                        SetTempoLocked(eventData.Tempo);
+                    }
                     break;
                 case EventType.Volume:
                     OnEvent?.Invoke(eventData, trackIndex, EventType.Volume);

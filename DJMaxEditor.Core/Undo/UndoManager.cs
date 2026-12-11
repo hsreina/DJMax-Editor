@@ -29,6 +29,11 @@ namespace DJMaxEditor
         }
 
         /// <summary>
+        /// Maximum number of entries retained in the undo stack.
+        /// </summary>
+        public const int DefaultMaxHistory = 500;
+
+        /// <summary>
         /// Check if undo can be done
         /// </summary>
         /// <returns></returns>
@@ -40,10 +45,35 @@ namespace DJMaxEditor
         /// <returns></returns>
         public bool CanRedo => m_redoActions.Count > 0;
 
+        public int MaxHistory
+        {
+            get => m_maxHistory;
+            set
+            {
+                m_maxHistory = value > 0 ? value : DefaultMaxHistory;
+                TrimUndoHistory();
+            }
+        }
+
         public UndoManager()
         {
-            m_undoActions = new Stack<UndoRedoAction>();
+            m_undoActions = new LinkedList<UndoRedoAction>();
             m_redoActions = new Stack<UndoRedoAction>();
+        }
+
+        /// <summary>
+        /// Clear all undo and redo history.
+        /// </summary>
+        public void Clear()
+        {
+            if (m_undoActions.Count == 0 && m_redoActions.Count == 0)
+            {
+                return;
+            }
+
+            m_undoActions.Clear();
+            m_redoActions.Clear();
+            OnUndoRedo?.Invoke(this, UndoManager.Action.None);
         }
 
         /// <summary>
@@ -52,7 +82,7 @@ namespace DJMaxEditor
         /// <param name="action"></param>
         public void ExecAction(UndoRedoAction action) 
         {
-            if (action.Cancel)
+            if (action == null || action.Cancel)
             {
                 return;
             }
@@ -61,13 +91,14 @@ namespace DJMaxEditor
             action.Redo();
 
             // Retrieve the last action in the list, and check if we can merge actions
-            if (m_undoActions.Count > 0 && m_undoActions.Peek().CanMerge(action))
+            if (m_undoActions.Count > 0 && m_undoActions.Last.Value.CanMerge(action))
             {
-                m_undoActions.Peek().Merge(action);
+                m_undoActions.Last.Value.Merge(action);
             }
             else
             {
-                m_undoActions.Push(action);
+                m_undoActions.AddLast(action);
+                TrimUndoHistory();
             }
 
             if (CanRedo)
@@ -85,9 +116,11 @@ namespace DJMaxEditor
         {
             if (CanUndo)
             {
-                m_undoActions.Peek().Undo();
+                UndoRedoAction last = m_undoActions.Last.Value;
+                last.Undo();
 
-                m_redoActions.Push(m_undoActions.Pop());
+                m_undoActions.RemoveLast();
+                m_redoActions.Push(last);
 
                 OnUndoRedo?.Invoke(this, UndoManager.Action.Undo);
             }        
@@ -100,18 +133,30 @@ namespace DJMaxEditor
         {
             if (CanRedo)
             {
-                m_redoActions.Peek().Redo();
+                UndoRedoAction next = m_redoActions.Peek();
+                next.Redo();
 
-                m_undoActions.Push(m_redoActions.Pop());
+                m_undoActions.AddLast(m_redoActions.Pop());
+                TrimUndoHistory();
 
                 OnUndoRedo?.Invoke(this, UndoManager.Action.Redo);
             }
         }
 
+        private void TrimUndoHistory()
+        {
+            while (m_undoActions.Count > m_maxHistory)
+            {
+                m_undoActions.RemoveFirst();
+            }
+        }
+
+        private int m_maxHistory = DefaultMaxHistory;
+
         /// <summary>
         /// List of undo actions
         /// </summary>
-        private readonly Stack<UndoRedoAction> m_undoActions;
+        private readonly LinkedList<UndoRedoAction> m_undoActions;
 
         /// <summary>
         /// List of redo actions

@@ -4,10 +4,9 @@ using System.Windows.Forms;
 namespace DJMaxEditor.Controls.Editor
 {
     /// <summary>
-    /// Paint surface for the legacy editor timeline. The editor repaints the
-    /// whole client area on every frame, so OptimizedDoubleBuffer rasterizes
-    /// off-screen and presents complete frames instead of drawing straight to
-    /// the visible DC (which both tears and blocks the UI thread longer).
+    /// Paint surface for the legacy editor timeline. EditorControl rasterizes into its own
+    /// 32bpp PArgb DIB backbuffer and presents complete frames with a single BitBlt, so we
+    /// avoid WS_EX_COMPOSITED and WinForms OptimizedDoubleBuffer extra copies and DDB stalls.
     /// </summary>
     public partial class EditorRenderControl : Control
     {
@@ -17,19 +16,15 @@ namespace DJMaxEditor.Controls.Editor
             SetStyle(
                 ControlStyles.UserPaint |
                 ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.Opaque |
                 ControlStyles.ResizeRedraw,
                 true);
+            SetStyle(ControlStyles.OptimizedDoubleBuffer, false);
         }
 
-        protected override CreateParams CreateParams
+        protected override void OnPaintBackground(PaintEventArgs pevent)
         {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x02000000;  // Turn on WS_EX_COMPOSITED
-                return cp;
-            }
+            // Backbuffer covers the entire client rectangle; skip redundant background erase.
         }
     }
 }

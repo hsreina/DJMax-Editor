@@ -96,104 +96,108 @@ namespace DJMaxEditor.Tests
                 // thread with a depth-1 frame queue, marshalled with BeginInvoke.
                 int refreshHz = DisplayRefreshRate.GetFor(form);
                 double intervalMs = 1000.0 / refreshHz;
-                bool running = true;
+                int running = 1;
                 double lastModelAt = 0;
                 var modelClock = Stopwatch.StartNew();
-                var frameDone = new ManualResetEventSlim(true);
-                var renderThread = new Thread(() =>
+                using (var frameDone = new ManualResetEventSlim(true))
+                using (var diagnosticTimer = new System.Windows.Forms.Timer { Interval = 1000 })
                 {
-                    var clock = Stopwatch.StartNew();
-                    double nextSlotAt = 0;
-                    while (running)
+                    var renderThread = new Thread(() =>
                     {
-                        double now = clock.Elapsed.TotalMilliseconds;
-                        double wait = nextSlotAt - now;
-                        if (wait > 2.5) { Thread.Sleep((int)(wait - 2)); continue; }
-                        if (wait > 0) { Thread.SpinWait(50); continue; }
-                        if (!frameDone.Wait(0)) { nextSlotAt = now + intervalMs; continue; }
-                        frameDone.Reset();
-                        try
+                        var clock = Stopwatch.StartNew();
+                        double nextSlotAt = 0;
+                        while (Volatile.Read(ref running) != 0)
                         {
-                            form.BeginInvoke(new Action(() =>
+                            double now = clock.Elapsed.TotalMilliseconds;
+                            double wait = nextSlotAt - now;
+                            if (wait > 2.5) { Thread.Sleep((int)(wait - 2)); continue; }
+                            if (wait > 0) { Thread.SpinWait(50); continue; }
+                            if (!frameDone.Wait(0)) { nextSlotAt = now + intervalMs; continue; }
+                            frameDone.Reset();
+                            try
                             {
-                                try
+                                form.BeginInvoke(new Action(() =>
                                 {
-                                    double t = modelClock.Elapsed.TotalMilliseconds;
-                                    double deltaSec = (t - lastModelAt) / 1000.0;
-                                    lastModelAt = t;
-                                    accumulatedTicks += tempoTicksPerSecond * deltaSec;
-                                    int tick = (int)accumulatedTicks;
-                                    if (tick > pd.MaxTick - 2000)
+                                    try
                                     {
-                                        accumulatedTicks = denseStart;
-                                        tick = denseStart;
+                                        double t = modelClock.Elapsed.TotalMilliseconds;
+                                        double deltaSec = (t - lastModelAt) / 1000.0;
+                                        lastModelAt = t;
+                                        accumulatedTicks += tempoTicksPerSecond * deltaSec;
+                                        int tick = (int)accumulatedTicks;
+                                        if (tick > pd.MaxTick - 2000)
+                                        {
+                                            accumulatedTicks = denseStart;
+                                            tick = denseStart;
+                                        }
+                                        pd.CurrentTick = tick;
+                                        pd.SmoothVirtualCurrentTick = accumulatedTicks * EventData.VirtualTickSize;
+                                        surface.PlayheadVirtualTick = pd.VirtualCurrentTick;
+                                        if (pd.VirtualCurrentTick != lastVirtualTick)
+                                        {
+                                            pacerDiagnostics++;
+                                            lastVirtualTick = pd.VirtualCurrentTick;
+                                            preview.RefreshPlayback();
+                                        }
                                     }
-                                    pd.CurrentTick = tick;
-                                    pd.SmoothVirtualCurrentTick = accumulatedTicks * EventData.VirtualTickSize;
-                                    surface.PlayheadVirtualTick = pd.VirtualCurrentTick;
-                                    if (pd.VirtualCurrentTick != lastVirtualTick)
+                                    finally
                                     {
-                                        pacerDiagnostics++;
-                                        lastVirtualTick = pd.VirtualCurrentTick;
-                                        preview.RefreshPlayback();
+                                        frameDone.Set();
                                     }
-                                }
-                                finally
-                                {
-                                    frameDone.Set();
-                                }
-                            }));
+                                }));
+                            }
+                            catch (InvalidOperationException) { frameDone.Set(); break; }
+                            nextSlotAt = now + intervalMs;
                         }
-                        catch (InvalidOperationException) { frameDone.Set(); break; }
-                        nextSlotAt = now + intervalMs;
+                    })
+                    { IsBackground = true };
+                    renderThread.Start();
+
+                    int paintBefore = editor.DebugPaintCount;
+                    int diagnosticTick = 0;
+                    var sw = Stopwatch.StartNew();
+                    diagnosticTimer.Tick += (s, e) =>
+                    {
+                        Console.WriteLine(
+                            $"[HOSTED]   t+{++diagnosticTick}s paints={editor.DebugPaintCount} " +
+                            $"lastPaintAgeMs={(editor.DebugClockNowMs - editor.DebugLastPaintAtMs):F0} " +
+                            $"frames={pacerDiagnostics} paintMs={editor.DebugPaintMilliseconds:F2} " +
+                            $"scrollMs={editor.DebugScrollMs:F2} panesMs={editor.DebugPanesMs:F2} " +
+                            $"fillMs={editor.DebugFillMs:F2} eventsMs={editor.DebugEventsMs:F2} " +
+                            $"chromeMs={editor.DebugChromeMs:F2} progressMs={editor.DebugProgressMs:F2} " +
+                            $"selectMs={editor.DebugSelectMs:F2} notes={editor.DebugNoteDraws} " +
+                            $"cacheMisses={GraphicsWrapper.DebugCacheMisses} " +
+                            $"drawImageCalls={GraphicsWrapper.DebugDrawImageCalls} " +
+                            $"uncached={GraphicsWrapper.DebugUncachedDraws}");
+                    };
+                    diagnosticTimer.Start();
+
+                    // Warmup + measurement inside a real message loop. DoEvents cannot
+                    // drain the queue while the paced BeginInvoke producer keeps it fed -
+                    // the first call never returns - so run the loop properly and stop it
+                    // from a timer instead.
+                    using (var runTimer = new System.Threading.Timer(_ =>
+                    {
+                        Volatile.Write(ref running, 0);
+                        try { form.BeginInvoke(new Action(() => form.Close())); }
+                        catch (InvalidOperationException) { }
+                    }, null, 4800, System.Threading.Timeout.Infinite))
+                    {
+                        Application.Run(form);
                     }
-                })
-                { IsBackground = true };
-                renderThread.Start();
 
-                int paintBefore = editor.DebugPaintCount;
-                int diagnosticTick = 0;
-                var sw = Stopwatch.StartNew();
-                var diagnosticTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-                diagnosticTimer.Tick += (s, e) =>
-                {
+                    sw.Stop();
+                    Volatile.Write(ref running, 0);
+                    diagnosticTimer.Stop();
+                    renderThread.Join(500);
+
+                    double seconds = sw.Elapsed.TotalSeconds;
+                    int paints = editor.DebugPaintCount - paintBefore;
                     Console.WriteLine(
-                        $"[HOSTED]   t+{++diagnosticTick}s paints={editor.DebugPaintCount} " +
-                        $"lastPaintAgeMs={(editor.DebugClockNowMs - editor.DebugLastPaintAtMs):F0} " +
-                        $"frames={pacerDiagnostics} paintMs={editor.DebugPaintMilliseconds:F2} " +
-                        $"scrollMs={editor.DebugScrollMs:F2} panesMs={editor.DebugPanesMs:F2} " +
-                        $"fillMs={editor.DebugFillMs:F2} eventsMs={editor.DebugEventsMs:F2} " +
-                        $"chromeMs={editor.DebugChromeMs:F2} progressMs={editor.DebugProgressMs:F2} " +
-                        $"selectMs={editor.DebugSelectMs:F2} notes={editor.DebugNoteDraws} " +
-                        $"cacheMisses={GraphicsWrapper.DebugCacheMisses} " +
-                        $"drawImageCalls={GraphicsWrapper.DebugDrawImageCalls} " +
-                        $"uncached={GraphicsWrapper.DebugUncachedDraws}");
-                };
-                diagnosticTimer.Start();
-
-                // Warmup + measurement inside a real message loop. DoEvents cannot
-                // drain the queue while the paced BeginInvoke producer keeps it fed -
-                // the first call never returns - so run the loop properly and stop it
-                // from a timer instead.
-                var runTimer = new System.Threading.Timer(_ =>
-                {
-                    running = false;
-                    try { form.BeginInvoke(new Action(() => form.Close())); }
-                    catch (InvalidOperationException) { }
-                }, null, 4800, System.Threading.Timeout.Infinite);
-
-                Application.Run(form);
-                sw.Stop();
-                runTimer.Dispose();
-                diagnosticTimer.Stop();
-                renderThread.Join(500);
-
-                double seconds = sw.Elapsed.TotalSeconds;
-                int paints = editor.DebugPaintCount - paintBefore;
-                Console.WriteLine(
-                    $"[HOSTED] split={split,-5} follow={follow,-5} hz={refreshHz} paints={paints,5}  fps={paints / seconds,6:F1}  " +
-                    $"paintMs={editor.DebugPaintMilliseconds,5:F2}  wall={seconds:F2}s");
-                form.Close();
+                        $"[HOSTED] split={split,-5} follow={follow,-5} hz={refreshHz} paints={paints,5}  fps={paints / seconds,6:F1}  " +
+                        $"paintMs={editor.DebugPaintMilliseconds,5:F2}  wall={seconds:F2}s");
+                    form.Close();
+                }
             }
         }
 

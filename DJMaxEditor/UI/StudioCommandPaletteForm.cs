@@ -36,6 +36,8 @@ namespace DJMaxEditor.UI
         private readonly Button _reassign;
         private readonly Button _reset;
         private readonly Button _resetAll;
+        private readonly Font _shortcutCellFont;
+        private readonly Font _statusCellFont;
         private StudioCommandPaletteEntry[] _visibleEntries =
             new StudioCommandPaletteEntry[0];
         private bool _capturingShortcut;
@@ -49,6 +51,8 @@ namespace DJMaxEditor.UI
 
             _registry = registry;
             _activeContext = activeContext;
+            _shortcutCellFont = StudioDesignSystem.UtilityFont(8.5f);
+            _statusCellFont = StudioDesignSystem.UtilityFont(7.5f);
 
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = StudioDesignSystem.Void;
@@ -503,8 +507,8 @@ namespace DJMaxEditor.UI
                         : (entry.IsAvailable ? "READY" : "UNAVAILABLE"));
                 DataGridViewRow row = _commandList.Rows[index];
                 row.Tag = entry;
-                row.Cells[2].Style.Font = StudioDesignSystem.UtilityFont(8.5f);
-                row.Cells[3].Style.Font = StudioDesignSystem.UtilityFont(7.5f);
+                row.Cells[2].Style.Font = _shortcutCellFont;
+                row.Cells[3].Style.Font = _statusCellFont;
                 row.Cells[3].Style.ForeColor = entry.HasShortcutConflict
                     ? StudioDesignSystem.FaultRed
                     : (entry.IsAvailable
@@ -655,6 +659,16 @@ namespace DJMaxEditor.UI
             {
                 Close();
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _shortcutCellFont?.Dispose();
+                _statusCellFont?.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         private static string FormatShortcut(Keys shortcut)

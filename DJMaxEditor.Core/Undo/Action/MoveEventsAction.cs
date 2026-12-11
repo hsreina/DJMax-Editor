@@ -110,18 +110,43 @@ namespace DJMaxEditor.Undo.Action
 
         private void Apply(bool forward)
         {
-            foreach (EventMove move in _moves)
+            var removals = new Dictionary<uint, List<EventData>>();
+            var additions = new Dictionary<uint, List<EventData>>();
+
+            for (int i = 0; i < _moves.Count; i++)
             {
-                TrackData current = _model.Tracks.GetTrackForEvent(move.Item);
-                current?.RemoveEvent(move.Item);
+                EventMove move = _moves[i];
+                uint currentTrackId = move.Item.TrackId;
+                if (!removals.TryGetValue(currentTrackId, out var removeList))
+                {
+                    removeList = new List<EventData>();
+                    removals[currentTrackId] = removeList;
+                }
+                removeList.Add(move.Item);
+
+                uint destTrackId = forward ? move.DestinationTrack : move.SourceTrack;
+                if (!additions.TryGetValue(destTrackId, out var addList))
+                {
+                    addList = new List<EventData>();
+                    additions[destTrackId] = addList;
+                }
+                addList.Add(move.Item);
             }
 
-            foreach (EventMove move in _moves)
+            foreach (var kv in removals)
             {
-                uint track = forward ? move.DestinationTrack : move.SourceTrack;
-                int tick = forward ? move.DestinationTick : move.SourceTick;
-                move.Item.VirtualTick = tick;
-                _model.Tracks.GetTrackAtIndex(track).AddEvent(move.Item);
+                _model.Tracks.GetTrackAtIndex(kv.Key)?.RemoveEvents(kv.Value);
+            }
+
+            for (int i = 0; i < _moves.Count; i++)
+            {
+                EventMove move = _moves[i];
+                move.Item.VirtualTick = forward ? move.DestinationTick : move.SourceTick;
+            }
+
+            foreach (var kv in additions)
+            {
+                _model.Tracks.GetTrackAtIndex(kv.Key)?.AddEvents(kv.Value);
             }
         }
     }

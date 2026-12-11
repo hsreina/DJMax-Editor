@@ -27,8 +27,16 @@ namespace DJMaxEditor.Controls.TimelineV2
         {
             get
             {
-                return SourceEvent.EventType == EventType.None ||
-                    !Enum.IsDefined(typeof(EventType), SourceEvent.EventType);
+                switch (SourceEvent.EventType)
+                {
+                    case EventType.Note:
+                    case EventType.Volume:
+                    case EventType.Tempo:
+                    case EventType.Beat:
+                        return false;
+                    default:
+                        return true;
+                }
             }
         }
 

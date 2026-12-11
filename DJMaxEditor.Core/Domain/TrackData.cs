@@ -37,9 +37,10 @@ namespace DJMaxEditor.DJMax
                 List<EventData> ordered = m_orderedEvents;
                 if (m_orderDirty || !IsOrderedByVirtualTick(ordered))
                 {
-                    ordered = m_events.OrderBy(x => x.Tick).ToList();
+                    ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
                     m_orderedEvents = ordered;
                     m_orderDirty = false;
+                    _maxTick = ordered.Count == 0 ? 0 : ordered[ordered.Count - 1].Tick;
                 }
                 return ordered;
             }
@@ -116,10 +117,19 @@ namespace DJMaxEditor.DJMax
         /// <param name="eventData"></param>
         public void AddEvent(EventData eventData)
         {
+            if (eventData == null)
+            {
+                return;
+            }
+
             eventData.TrackId = Idx;
             m_events.Add(eventData);
             UpdateOrderedList();
-            UpdateMaxTick();
+            int tick = eventData.Tick;
+            if (m_events.Count == 1 || tick > _maxTick)
+            {
+                _maxTick = tick;
+            }
             TriggerEventAdded(eventData);
         }
 
@@ -129,10 +139,19 @@ namespace DJMaxEditor.DJMax
             if (eventData == null) return;
             var additions = eventData.Where(x => x != null).ToList();
             if (additions.Count == 0) return;
-            foreach (var item in additions) item.TrackId = Idx;
+            bool wasEmpty = m_events.Count == 0;
+            foreach (var item in additions)
+            {
+                item.TrackId = Idx;
+                int tick = item.Tick;
+                if (wasEmpty || tick > _maxTick)
+                {
+                    _maxTick = tick;
+                    wasEmpty = false;
+                }
+            }
             m_events.AddRange(additions);
             UpdateOrderedList();
-            UpdateMaxTick();
             TriggerEventAdded(null);
         }
 
@@ -142,10 +161,66 @@ namespace DJMaxEditor.DJMax
         /// <param name="eventData"></param>
         public void RemoveEvent(EventData eventData)
         {
-            m_events.Remove(eventData);
+            if (eventData == null || !m_events.Remove(eventData))
+            {
+                return;
+            }
+            UpdateOrderedList();
+            if (m_events.Count == 0)
+            {
+                _maxTick = 0;
+            }
+            else if (eventData.Tick >= _maxTick)
+            {
+                UpdateMaxTick();
+            }
+            TriggerEventRemoved(eventData);
+        }
+
+        /// <summary>Remove many events with one sort/notification.</summary>
+        public void RemoveEvents(IEnumerable<EventData> eventData)
+        {
+            if (eventData == null || m_events.Count == 0)
+            {
+                return;
+            }
+
+            var toRemove = new HashSet<EventData>();
+            bool affectsMax = false;
+            foreach (var item in eventData)
+            {
+                if (item != null && toRemove.Add(item) && item.Tick >= _maxTick)
+                {
+                    affectsMax = true;
+                }
+            }
+            if (toRemove.Count == 0)
+            {
+                return;
+            }
+
+            int removed = m_events.RemoveAll(toRemove.Contains);
+            if (removed == 0)
+            {
+                return;
+            }
+
+            UpdateOrderedList();
+            if (m_events.Count == 0)
+            {
+                _maxTick = 0;
+            }
+            else if (affectsMax)
+            {
+                UpdateMaxTick();
+            }
+            TriggerEventRemoved(null);
+        }
+
+        internal void NotifyEventsModified()
+        {
             UpdateOrderedList();
             UpdateMaxTick();
-            TriggerEventRemoved(eventData);
         }
 
         private string m_trackName = null;
@@ -156,7 +231,7 @@ namespace DJMaxEditor.DJMax
 
         private bool m_orderDirty;
 
-        private int _maxTick = 1;
+        private int _maxTick = 0;
 
         private static bool IsOrderedByVirtualTick(List<EventData> ordered)
         {

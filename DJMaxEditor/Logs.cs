@@ -1,7 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 
 namespace DJMaxEditor
 {
@@ -15,11 +12,14 @@ namespace DJMaxEditor
         {
             try
             {
-                string str = String.Format(content, args);
-                if (OnLogWrite != null)
+                string str = content ?? string.Empty;
+                if (args != null && args.Length > 0)
                 {
-                    OnLogWrite(str);
+                    str = String.Format(str, args);
                 }
+
+                AddWriteDelegate handler = OnLogWrite;
+                handler?.Invoke(str);
             }
             catch (Exception e)
             {

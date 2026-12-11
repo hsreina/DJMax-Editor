@@ -1,43 +1,57 @@
-﻿using System;
+﻿using System.Diagnostics;
 
-namespace DJMaxEditor 
+namespace DJMaxEditor
 {
-    public sealed class CustomTimer 
+    public sealed class CustomTimer
     {
-        public long StartupTime = DateTime.Now.Ticks;
+        private readonly Stopwatch _stopwatch;
 
-        public CustomTimer() { }
+        public long StartupTime { get; private set; }
 
-        public void Reset() 
+        public CustomTimer()
         {
-            StartupTime = DateTime.Now.Ticks;
+            _stopwatch = Stopwatch.StartNew();
+            StartupTime = Stopwatch.GetTimestamp();
         }
 
-        public uint GetMsTime_u() 
+        public void Reset()
         {
-            return (uint)((ulong)(DateTime.Now.Ticks - StartupTime) / 10000UL);
+            _stopwatch.Restart();
+            StartupTime = Stopwatch.GetTimestamp();
         }
 
-        public long GetMsTime() 
+        public uint GetMsTime_u()
         {
-            return (DateTime.Now.Ticks - StartupTime) / 10000L;
+            return (uint)_stopwatch.ElapsedMilliseconds;
         }
 
-        public uint GetTimeIntervalue_u(uint cur, uint prev) 
+        public long GetMsTime()
+        {
+            return _stopwatch.ElapsedMilliseconds;
+        }
+
+        public double GetMsTimePrecise()
+        {
+            return _stopwatch.Elapsed.TotalMilliseconds;
+        }
+
+        public uint GetTimeIntervalue_u(uint cur, uint prev)
         {
             if (prev <= cur)
             {
                 return cur - prev;
             }
-            else
-            {
-                return (uint)(cur + 4294967296UL - prev);
-            }            
+            return (uint)(cur + 4294967296UL - prev);
         }
 
-        public long GetTimeIntervalue(long cur, long prev) 
+        public long GetTimeIntervalue(long cur, long prev)
         {
-          return cur - prev;
+            return cur >= prev ? cur - prev : 0L;
+        }
+
+        public double GetTimeIntervaluePrecise(double cur, double prev)
+        {
+            return cur >= prev ? cur - prev : 0.0;
         }
     }
 }

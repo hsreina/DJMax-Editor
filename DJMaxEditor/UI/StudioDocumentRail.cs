@@ -30,6 +30,7 @@ namespace DJMaxEditor.UI
             new List<KeyValuePair<ToolStripMenuItem, EventSelectMode.SpecialEventKind>>();
         private readonly Button _zoomButton;
         private readonly ToolTip _toolTip;
+        private readonly List<Image> _ownedImages = new List<Image>();
 
         public StudioDocumentRail()
         {
@@ -375,6 +376,10 @@ namespace DJMaxEditor.UI
 
         private Button CreateIconButton(Image image, string toolTipText)
         {
+            if (image != null)
+            {
+                _ownedImages.Add(image);
+            }
             Button button = StudioDesignSystem.CreateDeckButton(string.Empty);
             button.Height = 28;
             button.Margin = new Padding(2, 3, 2, 3);
@@ -383,6 +388,39 @@ namespace DJMaxEditor.UI
             button.ImageAlign = ContentAlignment.MiddleCenter;
             _toolTip.SetToolTip(button, toolTipText);
             return button;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (var pair in _selectFilterItems)
+                {
+                    pair.Key.Image = null;
+                }
+                _selectFilterItems.Clear();
+
+                if (_openButton != null) _openButton.Image = null;
+                if (_saveButton != null) _saveButton.Image = null;
+                if (_saveAsButton != null) _saveAsButton.Image = null;
+                if (_undoButton != null) _undoButton.Image = null;
+                if (_redoButton != null) _redoButton.Image = null;
+                if (_followButton != null) _followButton.Image = null;
+                if (_selectFilterButton != null) _selectFilterButton.Image = null;
+                if (_selectFilterMenuButton != null) _selectFilterMenuButton.Image = null;
+
+                _workspaceMenu?.Dispose();
+                _selectFilterMenu?.Dispose();
+                _toolTip?.Dispose();
+                _selectFilterCheckIcon?.Dispose();
+
+                for (int i = 0; i < _ownedImages.Count; i++)
+                {
+                    _ownedImages[i].Dispose();
+                }
+                _ownedImages.Clear();
+            }
+            base.Dispose(disposing);
         }
 
         private static Bitmap ScaleIcon(Bitmap master)

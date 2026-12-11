@@ -50,8 +50,7 @@ namespace DJMaxEditor.Editor
         public void Bind(EditorDocumentContext document)
         {
             if (document == null) throw new ArgumentNullException("document");
-            bool alreadyBound = _document != null &&
-                object.ReferenceEquals(_document.Model, document.Model);
+            bool alreadyBound = object.ReferenceEquals(_document, document);
             _document = document;
             if (!alreadyBound)
             {
@@ -73,9 +72,8 @@ namespace DJMaxEditor.Editor
             const int leftMargin = 150;
             var pos = virtualTick > leftMargin ? virtualTick - leftMargin : virtualTick;
             float zoom = _editor.GetZoom();
-            int laneHeight = EventsRenderer.VirtualTrackheight;
-            int laneTop = Math.Max(0, (trackIndex - 1) * laneHeight);
-            _editor.ScrollTo((int)(pos * zoom), (int)(laneTop * zoom));
+            _editor.UpdateScrollbars();
+            _editor.ScrollToTrack((int)(pos * zoom), trackIndex);
             _editor.UpdateScrollbars();
             _editor.Redraw();
         }

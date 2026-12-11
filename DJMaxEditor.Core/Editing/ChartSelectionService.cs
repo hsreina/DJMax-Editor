@@ -36,9 +36,10 @@ namespace DJMaxEditor.Editor
             var replacement = new List<EventData>();
             if (events != null)
             {
+                var seen = new HashSet<EventData>();
                 foreach (EventData item in events)
                 {
-                    if (item != null && !replacement.Contains(item))
+                    if (item != null && seen.Add(item))
                     {
                         replacement.Add(item);
                     }

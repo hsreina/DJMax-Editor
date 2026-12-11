@@ -471,13 +471,14 @@ namespace DJMaxEditor
             // 
             // saveFileDialog1
             // 
-            this.saveFileDialog1.CheckFileExists = true;
-            this.saveFileDialog1.ValidateNames = false;
+            this.saveFileDialog1.CheckFileExists = false;
+            this.saveFileDialog1.OverwritePrompt = true;
+            this.saveFileDialog1.ValidateNames = true;
             // 
             // UpdateTimer
             // 
-            this.UpdateTimer.Enabled = true;
-            this.UpdateTimer.Interval = 5;
+            this.UpdateTimer.Enabled = false;
+            this.UpdateTimer.Interval = 50;
             this.UpdateTimer.Tick += new System.EventHandler(this.UpdateTimer_Tick);
             // 
             // LongIntervaleTimer
@@ -657,8 +658,8 @@ namespace DJMaxEditor
             // 
             // PlayerTimer
             // 
-            this.PlayerTimer.Enabled = true;
-            this.PlayerTimer.Interval = 8;
+            this.PlayerTimer.Enabled = false;
+            this.PlayerTimer.Interval = 16;
             this.PlayerTimer.Tick += new System.EventHandler(this.PlayerTimer_Tick);
             // 
             // dockPanel

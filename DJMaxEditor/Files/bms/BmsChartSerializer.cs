@@ -55,7 +55,8 @@ namespace DJMaxEditor.Files.bms
                     {
                         double ratio;
                         if (!double.TryParse(content, NumberStyles.Float, CultureInfo.InvariantCulture, out ratio) ||
-                            ratio <= 0)
+                            double.IsNaN(ratio) || double.IsInfinity(ratio) ||
+                            ratio <= 0 || ratio > 1000.0)
                             throw Malformed(lineNumber, "invalid #mmm02 measure length");
                         metadata.MeasureLengthRatios[measure] = ratio;
                         continue;
@@ -454,12 +455,19 @@ namespace DJMaxEditor.Files.bms
         private static int[] BuildMeasureStarts(BmsMetadata metadata, int count)
         {
             var starts = new int[Math.Max(2, count + 1)];
+            long running = 0;
             for (int measure = 0; measure < starts.Length - 1; measure++)
             {
                 double ratio;
-                if (!metadata.MeasureLengthRatios.TryGetValue(measure, out ratio)) ratio = 1;
-                starts[measure + 1] = starts[measure] +
-                    Math.Max(1, (int)Math.Round(VirtualMeasure * ratio, MidpointRounding.AwayFromZero));
+                if (!metadata.MeasureLengthRatios.TryGetValue(measure, out ratio) ||
+                    double.IsNaN(ratio) || double.IsInfinity(ratio) || ratio <= 0)
+                {
+                    ratio = 1;
+                }
+                double scaled = Math.Round(VirtualMeasure * ratio, MidpointRounding.AwayFromZero);
+                long delta = scaled >= int.MaxValue ? int.MaxValue : Math.Max(1L, (long)scaled);
+                running = Math.Min((long)int.MaxValue, running + delta);
+                starts[measure + 1] = (int)running;
             }
             return starts;
         }
@@ -469,17 +477,26 @@ namespace DJMaxEditor.Files.bms
             var result = new List<OutputMeasure>();
             int start = 0;
             int measure = 0;
+            int maxRatioMeasure = metadata.MeasureLengthRatios.Keys.DefaultIfEmpty(0).Max();
             do
             {
+                if (measure > 999)
+                {
+                    throw new InvalidOperationException("Classic BMS supports measures 000 through 999.");
+                }
                 double ratio;
-                if (!metadata.MeasureLengthRatios.TryGetValue(measure, out ratio)) ratio = 1;
-                int length = Math.Max(1,
-                    (int)Math.Round(VirtualMeasure * ratio, MidpointRounding.AwayFromZero));
+                if (!metadata.MeasureLengthRatios.TryGetValue(measure, out ratio) ||
+                    double.IsNaN(ratio) || double.IsInfinity(ratio) || ratio <= 0)
+                {
+                    ratio = 1;
+                }
+                double scaled = Math.Round(VirtualMeasure * ratio, MidpointRounding.AwayFromZero);
+                int length = scaled >= int.MaxValue ? int.MaxValue : Math.Max(1, (int)scaled);
                 result.Add(new OutputMeasure(start, length));
-                start += length;
+                long nextStart = (long)start + length;
+                start = nextStart > int.MaxValue ? int.MaxValue : (int)nextStart;
                 measure++;
-                if (measure > 999) throw new InvalidOperationException("Classic BMS supports measures 000 through 999.");
-            } while (start <= maxVirtual || measure <= metadata.MeasureLengthRatios.Keys.DefaultIfEmpty(0).Max());
+            } while (start <= maxVirtual || measure <= maxRatioMeasure);
             result.Add(new OutputMeasure(start, VirtualMeasure));
             return result;
         }
@@ -640,14 +657,16 @@ namespace DJMaxEditor.Files.bms
         private static double ParseDouble(string value, double fallback)
         {
             double parsed;
-            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed)
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) &&
+                   !double.IsNaN(parsed) && !double.IsInfinity(parsed)
                 ? parsed : fallback;
         }
 
         private static double ParsePositiveDouble(string value, int line, string command)
         {
             double parsed;
-            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) || parsed <= 0)
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ||
+                double.IsNaN(parsed) || double.IsInfinity(parsed) || parsed <= 0)
                 throw Malformed(line, command + " must be a positive number");
             return parsed;
         }
@@ -659,6 +678,10 @@ namespace DJMaxEditor.Files.bms
 
         private static string FormatNumber(double value)
         {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                value = 0;
+            }
             return value.ToString("0.##########", CultureInfo.InvariantCulture);
         }
 

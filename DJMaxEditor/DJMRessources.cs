@@ -5,8 +5,6 @@ namespace DJMaxEditor
 {
     public static class DJMRessources
     {
-        public static readonly IntPtr GNote_Basic = ((Bitmap)Resources.Note_Basic).GetHbitmap(Color.FromArgb(0, 0, 0, 0));
-
         public static readonly Bitmap longnoteline = Resources.longnoteline;
 
         public static readonly Bitmap longnote = Resources.longnote;

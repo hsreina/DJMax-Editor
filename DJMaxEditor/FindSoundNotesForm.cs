@@ -30,6 +30,7 @@ namespace DJMaxEditor
 
         private List<EventData> _matches = new List<EventData>();
         private int _lastMatchIndex = -1;
+        private bool _suppressSearchTextChanged;
 
         public FindSoundNotesForm(
             Func<PlayerData> getModel,
@@ -156,7 +157,13 @@ namespace DJMaxEditor
             AcceptButton = _findNext;
             CancelButton = _closeButton;
 
-            _search.TextChanged += delegate { RefreshMatches(); };
+            _search.TextChanged += delegate
+            {
+                if (!_suppressSearchTextChanged)
+                {
+                    RefreshMatches(resetCursor: true);
+                }
+            };
             _findNext.Click += delegate { FindNext(); };
             _findPrevious.Click += delegate { FindPrevious(); };
             _closeButton.Click += delegate { Close(); };
@@ -180,7 +187,7 @@ namespace DJMaxEditor
             Activated += delegate
             {
                 RefreshInstruments();
-                RefreshMatches();
+                RefreshMatches(resetCursor: false);
             };
             Shown += delegate
             {
@@ -190,7 +197,7 @@ namespace DJMaxEditor
 
             StudioTheme.ApplyToForm(this);
             RefreshInstruments();
-            RefreshMatches();
+            RefreshMatches(resetCursor: true);
         }
 
         private void RefreshInstruments()
@@ -199,24 +206,38 @@ namespace DJMaxEditor
             var names = model == null
                 ? new string[0]
                 : model.Instruments
-                    .Where(instrument => !string.IsNullOrEmpty(instrument.Name))
+                    .Where(instrument => instrument != null && !string.IsNullOrEmpty(instrument.Name))
                     .Select(instrument => instrument.Name)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
                     .ToArray();
 
             string current = _search.Text;
-            _search.BeginUpdate();
-            _search.Items.Clear();
-            _search.Items.AddRange(names);
-            _search.EndUpdate();
-            _search.Text = current;
+            _suppressSearchTextChanged = true;
+            try
+            {
+                _search.BeginUpdate();
+                _search.Items.Clear();
+                _search.Items.AddRange(names);
+                _search.EndUpdate();
+                _search.Text = current;
+            }
+            finally
+            {
+                _suppressSearchTextChanged = false;
+            }
         }
 
-        private void RefreshMatches()
+        private void RefreshMatches(bool resetCursor)
         {
+            EventData previousMatch = (!resetCursor && _lastMatchIndex >= 0 && _lastMatchIndex < _matches.Count)
+                ? _matches[_lastMatchIndex]
+                : null;
+
             _matches = SoundNoteSearch.FindNotesByInstrumentName(_getModel(), _search.Text);
-            _lastMatchIndex = -1;
+            _lastMatchIndex = previousMatch != null
+                ? _matches.FindIndex(ev => ReferenceEquals(ev, previousMatch))
+                : -1;
 
             var model = _getModel();
             _results.Rows.Clear();

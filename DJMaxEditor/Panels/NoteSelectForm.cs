@@ -34,14 +34,16 @@ namespace DJMaxEditor.Panels
 
             basicNote.NotePreview = new Bitmap(size, size);
 
-            var g = Graphics.FromImage(basicNote.NotePreview);
+            using (var g = Graphics.FromImage(basicNote.NotePreview))
+            {
+                var gw = m_gw;
+                gw.UpdateGraphics(g);
 
-            var gw = m_gw;
-            gw.UpdateGraphics(g);
-
-            float scale = 0.5f * size / _SupportSize.Y;
-            g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
-            m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
+                float scale = 0.5f * size / _SupportSize.Y;
+                g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
+                m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
+                gw.UpdateGraphics(null);
+            }
             basicNote.EventData = eventData;
 
             return basicNote;
@@ -78,6 +80,7 @@ namespace DJMaxEditor.Panels
             }
             _lastPreviewSize = size;
 
+            DisposeNotePreviews();
             m_notes.Clear();
 
             foreach (var keyvalue in m_templates)
@@ -90,6 +93,18 @@ namespace DJMaxEditor.Panels
             }
 
             AvailableNotesList.DataSource = m_notes;
+        }
+
+        private void DisposeNotePreviews()
+        {
+            for (int i = 0; i < m_notes.Count; i++)
+            {
+                if (m_notes[i]?.NotePreview != null)
+                {
+                    m_notes[i].NotePreview.Dispose();
+                    m_notes[i].NotePreview = null;
+                }
+            }
         }
 
         private int ComputePreviewSize(int count)
@@ -122,7 +137,10 @@ namespace DJMaxEditor.Panels
 
         public void SelectEvent(byte index) 
         {
-            AvailableNotesList.Rows[index].Selected = true; ;
+            if (index < AvailableNotesList.Rows.Count)
+            {
+                AvailableNotesList.Rows[index].Selected = true;
+            }
         }
 
         private Rectangle dragBoxFromMouseDown;
@@ -226,11 +244,29 @@ namespace DJMaxEditor.Panels
             // Get the row index of the item the mouse is below. 
             rowIndexOfItemUnderMouseToDrop = AvailableNotesList.HitTest(clientPoint.X, clientPoint.Y).RowIndex;
 
-            // If the drag operation was a move then remove and insert the row.
-            if (e.Effect == DragDropEffects.Move) {
-                DataGridViewRow rowToMove = e.Data.GetData(typeof(DataGridViewRow)) as DataGridViewRow;
-                AvailableNotesList.Rows.RemoveAt(rowIndexFromMouseDown);
-                AvailableNotesList.Rows.Insert(rowIndexOfItemUnderMouseToDrop, rowToMove);
+            // If the drag operation was a move then reorder the bound data source safely.
+            if (e.Effect == DragDropEffects.Move &&
+                rowIndexFromMouseDown >= 0 && rowIndexFromMouseDown < m_notes.Count &&
+                rowIndexOfItemUnderMouseToDrop >= 0 && rowIndexOfItemUnderMouseToDrop < m_notes.Count &&
+                rowIndexFromMouseDown != rowIndexOfItemUnderMouseToDrop)
+            {
+                NoteListContent item = m_notes[rowIndexFromMouseDown];
+                m_notes.RemoveAt(rowIndexFromMouseDown);
+                m_notes.Insert(rowIndexOfItemUnderMouseToDrop, item);
+
+                if (rowIndexFromMouseDown < m_templates.Count &&
+                    rowIndexOfItemUnderMouseToDrop <= m_templates.Count)
+                {
+                    var template = m_templates[rowIndexFromMouseDown];
+                    m_templates.RemoveAt(rowIndexFromMouseDown);
+                    m_templates.Insert(Math.Min(rowIndexOfItemUnderMouseToDrop, m_templates.Count), template);
+                }
+
+                if (rowIndexOfItemUnderMouseToDrop < AvailableNotesList.Rows.Count)
+                {
+                    AvailableNotesList.ClearSelection();
+                    AvailableNotesList.Rows[rowIndexOfItemUnderMouseToDrop].Selected = true;
+                }
             }
         }
     }

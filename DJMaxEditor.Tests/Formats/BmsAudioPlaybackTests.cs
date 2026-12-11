@@ -1,8 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using DJMaxEditor.DJMax;
+using DJMaxEditor.Files.bms;
 
 namespace DJMaxEditor.Tests
 {
@@ -73,21 +77,153 @@ namespace DJMaxEditor.Tests
                     File.Delete(wavePath);
                 }
             });
+
+            Test("Bms_PlayDoesNotSkipNotesAtExactStartOrSeekTick", () =>
+            {
+                const string source =
+                    "#BPM 120\r\n" +
+                    "#BPM01 180\r\n" +
+                    "#WAV01 start.wav\r\n" +
+                    "#WAV02 bgm_a.wav\r\n" +
+                    "#WAV03 bgm_b.wav\r\n" +
+                    "#WAV04 lane.wav\r\n" +
+                    "#00011:0100\r\n" +
+                    "#00101:0200\r\n" +
+                    "#00101:0300\r\n" +
+                    "#00111:0400\r\n" +
+                    "#00108:0100\r\n" +
+                    "#00201:0200\r\n";
+
+                PlayerData chart = BmsChartSerializer.Parse(source);
+                var player = new Player();
+                var fired = new List<Tuple<int, ushort>>();
+                player.OnEvent = (ev, track, type, pan) =>
+                {
+                    if (type == EventType.Note && ev.Instrument != null)
+                    {
+                        fired.Add(Tuple.Create(ev.Tick, ev.Instrument.InsNum));
+                    }
+                };
+                player.LoadPlayerData(chart);
+
+                // Starting at tick 0 must still fire notes at tick 0 on the first Update().
+                player.Play(0);
+                player.Update();
+                AssertTrue(fired.Any(x => x.Item1 == 0 && x.Item2 == 1),
+                    "Play(0) skipped note located at tick 0");
+
+                // Seeking directly onto measure 1 (tick 192) must skip tick 0 but fire all
+                // three simultaneous notes sitting at tick 192 (two BGM layers + lane note).
+                fired.Clear();
+                player.Play(192);
+                player.Update();
+                AssertTrue(!fired.Any(x => x.Item1 < 192),
+                    "Play(192) fired a note strictly before the seek point");
+                AssertTrue(fired.Any(x => x.Item1 == 192 && x.Item2 == 2),
+                    "Play(192) skipped first BGM note at exact seek tick");
+                AssertTrue(fired.Any(x => x.Item1 == 192 && x.Item2 == 3),
+                    "Play(192) skipped second simultaneous BGM note at exact seek tick");
+                AssertTrue(fired.Any(x => x.Item1 == 192 && x.Item2 == 4),
+                    "Play(192) skipped playable lane note at exact seek tick");
+            });
+
+            Test("Bms_CollectSoundingVoicesRestoresLongBgmBehindShorterBgmNotes", () =>
+            {
+                const string source =
+                    "#BPM 120\r\n" +
+                    "#WAV01 mr_full.ogg\r\n" +
+                    "#WAV02 short_a.ogg\r\n" +
+                    "#WAV03 short_b.ogg\r\n" +
+                    "#WAV04 long_pad.ogg\r\n" +
+                    "#00101:01000200\r\n" +
+                    "#00201:0300\r\n" +
+                    "#00201:0400\r\n" +
+                    "#00301:0200\r\n";
+
+                PlayerData chart = BmsChartSerializer.Parse(source);
+                var lengths = new Dictionary<uint, uint>
+                {
+                    { 1, 104000 }, // mr_full.ogg at tick 192 (2000ms) -> still playing at tick 576 (6000ms), offset 4000ms
+                    { 2, 300 },    // short_a.ogg at tick 288 (3000ms) -> already finished at 6000ms
+                    { 3, 200 },    // short_b.ogg at tick 384 (4000ms) -> already finished at 6000ms
+                    { 4, 5000 }    // long_pad.ogg at tick 384 (4000ms) -> still playing at 6000ms, offset 2000ms
+                };
+
+                List<MainForm.RestoredVoice> voices = MainForm.CollectSoundingVoices(
+                    chart,
+                    576,
+                    id => lengths.ContainsKey(id) ? lengths[id] : 0);
+
+                AssertTrue(voices.Count == 2,
+                    "expected 2 still-sounding voices on BMS BGM track, got " + voices.Count);
+
+                MainForm.RestoredVoice mr = voices.Single(v => v.SoundIndex == 1);
+                AssertTrue(Math.Abs((int)mr.OffsetMilliseconds - 4000) <= 2,
+                    "expected mr_full offset ~4000ms, got " + mr.OffsetMilliseconds);
+
+                MainForm.RestoredVoice pad = voices.Single(v => v.SoundIndex == 4);
+                AssertTrue(Math.Abs((int)pad.OffsetMilliseconds - 2000) <= 2,
+                    "expected long_pad offset ~2000ms, got " + pad.OffsetMilliseconds);
+            });
+
+            Test("Bms_AudioLoadSoundFallsBackToOpenMemoryOnNonAnsiPath", () =>
+            {
+                string fmodDirectory = FindReleaseFmodDirectory();
+                AssertTrue(fmodDirectory != null,
+                    "FMOD test runtime was not built (build the solution in Release)");
+                SetDllDirectory(fmodDirectory);
+                string previousDirectory = Environment.CurrentDirectory;
+                Environment.CurrentDirectory = Path.GetFullPath(Path.Combine(fmodDirectory, @"..\.."));
+
+                // Include characters unrepresentable in Windows ANSI code pages so FMOD's
+                // narrow-string path open fails and exercises the OPENMEMORY fallback.
+                string wavePath = Path.Combine(Path.GetTempPath(),
+                    "djmax-openmem-\uD83C\uDFB5-" + Guid.NewGuid().ToString("N") + ".wav");
+                WriteSilentWave(wavePath, 44100 * 2);
+
+                var audio = new AudioPlayerFmodEx();
+                try
+                {
+                    AssertTrue(audio.LoadSound(1, wavePath),
+                        "OPENMEMORY fallback did not load valid audio at non-ANSI path");
+                    uint lengthMs = audio.GetSoundLengthMilliseconds(1);
+                    AssertTrue(Math.Abs((int)lengthMs - 2000) <= 20,
+                        "expected decoded length ~2000ms, got " + lengthMs);
+                }
+                finally
+                {
+                    audio.StopAllSounds();
+                    Environment.CurrentDirectory = previousDirectory;
+                    if (File.Exists(wavePath)) File.Delete(wavePath);
+                }
+            });
         }
 
-        // Walks up from the test output until the Release build's fmod folder is found, so
-        // the test does not depend on how many directory levels the output folder is below
-        // the repo root.
+        // Checks the test output's own libs\fmod copy first so Debug and Release runs
+        // both work without requiring a separate Release build; falls back to walking up
+        // to the repo's Release/Debug output folders.
         private static string FindReleaseFmodDirectory()
         {
+            string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "libs", "fmod");
+            if (File.Exists(Path.Combine(local, "fmodex.dll")))
+            {
+                return local;
+            }
+
             var directory = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
             while (directory != null)
             {
-                string candidate = Path.Combine(
+                string releaseCandidate = Path.Combine(
                     directory.FullName, "DJMaxEditor", "bin", "Release", "libs", "fmod");
-                if (File.Exists(Path.Combine(candidate, "fmodex.dll")))
+                if (File.Exists(Path.Combine(releaseCandidate, "fmodex.dll")))
                 {
-                    return candidate;
+                    return releaseCandidate;
+                }
+                string debugCandidate = Path.Combine(
+                    directory.FullName, "DJMaxEditor", "bin", "Debug", "libs", "fmod");
+                if (File.Exists(Path.Combine(debugCandidate, "fmodex.dll")))
+                {
+                    return debugCandidate;
                 }
                 directory = directory.Parent;
             }

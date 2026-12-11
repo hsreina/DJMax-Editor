@@ -235,32 +235,22 @@ namespace DJMaxEditor.Tests
                 }
             });
 
-            Test("StudioDocumentRail_SeparatesDocumentSurfaceAndCapabilityState", () =>
+            Test("StudioDocumentRail_SeparatesDocumentAndSurfaceState", () =>
             {
                 using (var rail = new StudioDocumentRail())
                 {
-                    rail.ShowDocument(
-                        "sonof_pop_3.pt",
-                        "TIMELINE V2",
-                        "PTFF ENCRYPTED",
-                        "EDITABLE",
-                        false);
+                    rail.ShowDocument("sonof_pop_3.pt", "TIMELINE V2");
 
                     AssertTrue(rail.DocumentName == "sonof_pop_3.pt",
                         "document rail lost the chart name");
                     AssertTrue(rail.SurfaceName == "TIMELINE V2",
                         "document rail lost the active surface");
-                    AssertTrue(rail.CapabilityText == "EDITABLE",
-                        "document rail lost the capability state");
-                    AssertTrue(!rail.IsLocked, "editable document rail appears locked");
 
-                    rail.ShowDocument(
-                        "locked.pt",
-                        "TIMELINE V1",
-                        "RESPECT V",
-                        "READ ONLY",
-                        true);
-                    AssertTrue(rail.IsLocked, "read-only document rail did not expose its lock");
+                    rail.ShowDocument("locked.pt", "TIMELINE V1");
+                    AssertTrue(rail.DocumentName == "locked.pt",
+                        "document rail did not update chart name");
+                    AssertTrue(rail.SurfaceName == "TIMELINE V1",
+                        "document rail did not switch surface state");
                 }
             });
 
@@ -288,15 +278,14 @@ namespace DJMaxEditor.Tests
                     AssertTrue(rail.WorkspacePresets.SequenceEqual(new[]
                     {
                         StudioWorkspacePreset.Editing,
-                        StudioWorkspacePreset.Preview,
                         StudioWorkspacePreset.Compact
-                    }), "workspace rail is missing a production preset");
+                    }), "workspace rail presets did not match Editing/Compact");
 
                     StudioWorkspacePreset? requested = null;
                     rail.WorkspaceRequested += (sender, args) =>
                         requested = args.Preset;
-                    rail.RequestWorkspace(StudioWorkspacePreset.Preview);
-                    AssertTrue(requested == StudioWorkspacePreset.Preview,
+                    rail.RequestWorkspace(StudioWorkspacePreset.Compact);
+                    AssertTrue(requested == StudioWorkspacePreset.Compact,
                         "workspace request was not routed to the shell");
                 }
             });

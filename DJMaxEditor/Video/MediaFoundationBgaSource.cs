@@ -146,6 +146,12 @@ namespace DJMaxEditor.Video
 
         public bool Open(string path, out string error)
         {
+            if (_disposed)
+            {
+                error = "BGA source has been disposed.";
+                return false;
+            }
+
             Close();
 
             if (string.IsNullOrWhiteSpace(path))
@@ -245,7 +251,7 @@ namespace DJMaxEditor.Video
 
         public bool TryGetFrame(TimeSpan position, BgaFrameBuffer destination)
         {
-            if (destination == null || _reader == null)
+            if (_disposed || destination == null || _reader == null)
             {
                 return false;
             }
@@ -269,6 +275,12 @@ namespace DJMaxEditor.Video
                 return;
             }
             _disposed = true;
+            Close();
+            GC.SuppressFinalize(this);
+        }
+
+        ~MediaFoundationBgaSource()
+        {
             Close();
         }
 
@@ -438,8 +450,8 @@ namespace DJMaxEditor.Video
                 return;
             }
 
-            long low = _heldTicks != NoTimestamp ? _heldTicks : 0;
-            long high = ticks;
+            long low = (_heldTicks != NoTimestamp && _heldTicks < ticks) ? _heldTicks : 0L;
+            long high = Math.Max(0L, ticks);
             long best = NoTimestamp;
             long precision = NominalFrameSpanTicks;
 
@@ -468,6 +480,11 @@ namespace DJMaxEditor.Video
                 {
                     TrySetPosition(best);
                 }
+                return;
+            }
+
+            if ((_readerTicks == NoTimestamp || ticks < _readerTicks) && TrySetPosition(0L))
+            {
                 return;
             }
 
@@ -606,16 +623,25 @@ namespace DJMaxEditor.Video
 
         private bool CopyFrame(Sample sample, BgaFrameBuffer destination)
         {
-            if (_width <= 0 || _height <= 0)
+            if (sample == null || destination == null || _width <= 0 || _height <= 0 ||
+                sample.BufferCount <= 0)
             {
                 return false;
             }
 
             destination.Resize(_width, _height);
+            if (destination.Pixels == null || destination.Width != _width || destination.Height != _height)
+            {
+                return false;
+            }
 
             MediaBuffer buffer = sample.BufferCount == 1
                 ? sample.GetBufferByIndex(0)
                 : sample.ConvertToContiguousBuffer();
+            if (buffer == null)
+            {
+                return false;
+            }
 
             try
             {
@@ -624,8 +650,7 @@ namespace DJMaxEditor.Video
                 IntPtr data = buffer.Lock(out maxLength, out currentLength);
                 try
                 {
-                    CopyRowsFromMemoryOrder(data, _defaultStride, destination);
-                    return true;
+                    return CopyRowsFromMemoryOrder(data, currentLength, _defaultStride, destination);
                 }
                 finally
                 {
@@ -638,33 +663,58 @@ namespace DJMaxEditor.Video
             }
         }
 
-        private static void CopyRowsFromMemoryOrder(IntPtr data, int stride, BgaFrameBuffer destination)
+        private static bool CopyRowsFromMemoryOrder(IntPtr data, int currentLength, int stride, BgaFrameBuffer destination)
         {
+            if (data == IntPtr.Zero || currentLength <= 0 || stride == int.MinValue ||
+                destination == null || destination.Pixels == null ||
+                destination.Height <= 0 || destination.Stride <= 0)
+            {
+                return false;
+            }
+
             // IMFMediaBuffer.Lock after the RGB32 video-processor path hands back a linear
             // top-down buffer. MF_MT_DEFAULT_STRIDE can still be negative (bottom-up media
             // type); using that sign to reverse rows flips a picture that was already upright
             // (closer.mp4 logged "stride -5120" and rendered upside-down). Pitch is |stride|.
-            int sourceStride = Math.Abs(stride);
+            long sourceStride = Math.Abs((long)stride);
             if (sourceStride == 0)
             {
                 sourceStride = destination.Stride;
             }
 
-            if (sourceStride == destination.Stride)
+            int rowBytes = (int)Math.Min(sourceStride, (long)destination.Stride);
+            if (rowBytes <= 0)
             {
-                Marshal.Copy(data, destination.Pixels, 0, destination.Stride * destination.Height);
-                return;
+                return false;
             }
 
-            int rowBytes = Math.Min(sourceStride, destination.Stride);
+            long requiredBytes = ((long)(destination.Height - 1) * sourceStride) + rowBytes;
+            if ((long)currentLength < requiredBytes)
+            {
+                return false;
+            }
+
+            long destTotalBytes = (long)destination.Stride * destination.Height;
+            if (destination.Pixels.Length < destTotalBytes)
+            {
+                return false;
+            }
+
+            if (sourceStride == destination.Stride)
+            {
+                Marshal.Copy(data, destination.Pixels, 0, (int)destTotalBytes);
+                return true;
+            }
+
             for (int y = 0; y < destination.Height; y++)
             {
                 Marshal.Copy(
-                    IntPtr.Add(data, y * sourceStride),
+                    IntPtr.Add(data, (int)(y * sourceStride)),
                     destination.Pixels,
                     y * destination.Stride,
                     rowBytes);
             }
+            return true;
         }
 
         private static string DescribeHResult(Result result, string fallback)

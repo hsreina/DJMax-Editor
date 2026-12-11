@@ -14,6 +14,7 @@ namespace DJMaxEditor.Video
     {
         private readonly BgaFrameBuffer _frame = new BgaFrameBuffer();
         private IBgaSource _source;
+        private bool _ownsSource;
         private Bitmap _bitmap;
         private TimeSpan _onScreen = TimeSpan.MinValue;
         private string _error;
@@ -22,11 +23,25 @@ namespace DJMaxEditor.Video
         public IBgaSource Source
         {
             get { return _source; }
+            set
+            {
+                if (_disposed || ReferenceEquals(_source, value))
+                {
+                    return;
+                }
+                if (_source != null && _ownsSource)
+                {
+                    _source.Dispose();
+                }
+                _source = value;
+                _ownsSource = false;
+                Forget();
+            }
         }
 
         public bool IsOpen
         {
-            get { return _source != null && _source.IsOpen; }
+            get { return !_disposed && _source != null && _source.IsOpen; }
         }
 
         /// <summary>The frame currently decoded, or null when nothing is on screen.</summary>
@@ -75,11 +90,18 @@ namespace DJMaxEditor.Video
 
         public bool TryOpen(string path, out string error)
         {
+            if (_disposed)
+            {
+                error = "BGA player has been disposed.";
+                return false;
+            }
+
             Forget();
 
             if (_source == null)
             {
                 _source = new MediaFoundationBgaSource();
+                _ownsSource = true;
             }
 
             if (!_source.Open(path, out error))
@@ -95,31 +117,42 @@ namespace DJMaxEditor.Video
 
         public void Seek(TimeSpan position)
         {
+            SeekChanged(position);
+        }
+
+        public bool SeekChanged(TimeSpan position)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
             IBgaSource source = _source;
             if (source == null || !source.IsOpen)
             {
-                return;
+                return false;
             }
 
             if (position < TimeSpan.Zero)
             {
+                bool hadFrame = _bitmap != null || _onScreen != TimeSpan.MinValue;
                 BlankFrame();
-                return;
+                return hadFrame;
             }
 
             if (CurrentFrameStillCovers(position, source))
             {
-                return;
+                return false;
             }
 
             if (!source.TryGetFrame(position, _frame))
             {
-                return;
+                return false;
             }
 
             if (_frame.Timestamp == _onScreen || !_frame.HasFrame)
             {
-                return;
+                return false;
             }
 
             if (_bitmap == null ||
@@ -131,6 +164,7 @@ namespace DJMaxEditor.Video
 
             WriteFrameToBitmap();
             _onScreen = _frame.Timestamp;
+            return true;
         }
 
         public void Clear()
@@ -152,8 +186,12 @@ namespace DJMaxEditor.Video
             Clear();
             if (_source != null)
             {
-                _source.Dispose();
+                if (_ownsSource)
+                {
+                    _source.Dispose();
+                }
                 _source = null;
+                _ownsSource = false;
             }
         }
 

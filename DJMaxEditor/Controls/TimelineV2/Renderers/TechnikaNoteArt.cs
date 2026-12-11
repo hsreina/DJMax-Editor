@@ -26,8 +26,38 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
         private static readonly Image RepeatHeadImage = CreateImage(RepeatHeadPng);
         private static readonly Image RepeatImage = CreateImage(RepeatPng);
         private static readonly Image HoldHeadImage = CreateImage(HoldHeadPng);
-        private static readonly Dictionary<int, Image> ScaledImages =
-            new Dictionary<int, Image>();
+        private struct ScaledArtKey : IEquatable<ScaledArtKey>
+        {
+            private readonly int _assetId;
+            private readonly int _size;
+
+            public ScaledArtKey(int assetId, int size)
+            {
+                _assetId = assetId;
+                _size = size;
+            }
+
+            public bool Equals(ScaledArtKey other)
+            {
+                return _assetId == other._assetId && _size == other._size;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is ScaledArtKey && Equals((ScaledArtKey)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                return (_assetId * 397) ^ _size;
+            }
+        }
+
+        private const int MaxScaledArtEntries = 128;
+        private const int MaxScaledArtDimension = 512;
+
+        private static readonly Dictionary<ScaledArtKey, Image> ScaledImages =
+            new Dictionary<ScaledArtKey, Image>();
         private static readonly object ScaledImagesLock = new object();
 
         internal static byte[] GetPngBytes(TechnikaNoteKind kind)
@@ -154,9 +184,10 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             return true;
         }
 
-        private static Image ScaledImageFor(TechnikaNoteKind kind, int size)
+        internal static Image ScaledImageFor(TechnikaNoteKind kind, int size)
         {
-            int key = (AssetIdFor(kind) * 64) + size;
+            int clampedSize = Math.Max(4, Math.Min(MaxScaledArtDimension, size));
+            var key = new ScaledArtKey(AssetIdFor(kind), clampedSize);
             lock (ScaledImagesLock)
             {
                 Image scaled;
@@ -165,7 +196,16 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     return scaled;
                 }
 
-                scaled = ScaleImage(ImageFor(kind), size);
+                if (ScaledImages.Count >= MaxScaledArtEntries)
+                {
+                    foreach (Image entry in ScaledImages.Values)
+                    {
+                        entry?.Dispose();
+                    }
+                    ScaledImages.Clear();
+                }
+
+                scaled = ScaleImage(ImageFor(kind), clampedSize);
                 ScaledImages.Add(key, scaled);
                 return scaled;
             }

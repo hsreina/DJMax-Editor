@@ -9,8 +9,6 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
     {
         public NullThemeRenderer()
         {
-            _stringFormat.Alignment = StringAlignment.Center;
-            _stringFormat.LineAlignment = StringAlignment.Center;
         }
 
         public override void DrawZones(GraphicsWrapper g, int trackIndex, int trackX, int trackY, int width, int height, Rectangle bounds)
@@ -133,13 +131,17 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
             }
 
 
-            g.DrawString(text, this.m_textFont, Brushes.Black, centerX + SHADOW_DISTANCE, centerY + SHADOW_DISTANCE, _stringFormat);
-            g.DrawString(text, this.m_textFont, Brushes.White, centerX, centerY, _stringFormat);
+            g.DrawString(text, TextFont, Brushes.Black, centerX + SHADOW_DISTANCE, centerY + SHADOW_DISTANCE, CenteredFormat);
+            g.DrawString(text, TextFont, Brushes.White, centerX, centerY, CenteredFormat);
         }
 
-        private Font m_textFont = new Font("Tahoma", 20, FontStyle.Bold);
+        private static readonly Font TextFont = new Font("Tahoma", 20, FontStyle.Bold);
 
-        private StringFormat _stringFormat = new StringFormat();
+        private static readonly StringFormat CenteredFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center
+        };
 
         private const int RECTANGLE_WIDTH = 118;
 

@@ -71,7 +71,9 @@ namespace DJMaxEditor.DJMax
             private set;
         }
 
-        public int VirtualMaxTick => MaxTick * EventData.VirtualTickSize;
+        public const int MaxSafeTick = int.MaxValue / EventData.VirtualTickSize;
+
+        public int VirtualMaxTick => Math.Min(Math.Max(0, MaxTick), MaxSafeTick) * EventData.VirtualTickSize;
 
         public int VirtualCurrentTick { get; private set; } = 0;
 
@@ -88,7 +90,22 @@ namespace DJMaxEditor.DJMax
         public int CurrentTick
         {
             get => VirtualCurrentTick / EventData.VirtualTickSize;
-            set => VirtualCurrentTick = value * EventData.VirtualTickSize;
+            set
+            {
+                long scaled = (long)value * EventData.VirtualTickSize;
+                if (scaled < 0)
+                {
+                    VirtualCurrentTick = 0;
+                }
+                else if (scaled > int.MaxValue)
+                {
+                    VirtualCurrentTick = int.MaxValue;
+                }
+                else
+                {
+                    VirtualCurrentTick = (int)scaled;
+                }
+            }
         }
 
         /// <summary>Playback and canvas end — same as <see cref="HeaderEndTick"/>.</summary>
@@ -145,9 +162,10 @@ namespace DJMaxEditor.DJMax
         {
             int end = Tracks != null ? Math.Max(0, Tracks.MaxTick) : 0;
 
-            if (m_headerEndTick > (uint)end)
+            uint clampedHeader = m_headerEndTick > (uint)MaxSafeTick ? (uint)MaxSafeTick : m_headerEndTick;
+            if (clampedHeader > (uint)end)
             {
-                end = (int)m_headerEndTick;
+                end = (int)clampedHeader;
             }
 
             int fromDuration = EndTickFromTrackDuration();
@@ -156,7 +174,7 @@ namespace DJMaxEditor.DJMax
                 end = fromDuration;
             }
 
-            return end;
+            return Math.Min(end, MaxSafeTick);
         }
 
         /// <summary>
@@ -164,7 +182,9 @@ namespace DJMaxEditor.DJMax
         /// </summary>
         private int EndTickFromTrackDuration()
         {
-            if (TrackDuration <= 0f || Tempo <= 0f)
+            if (TrackDuration <= 0f || Tempo <= 0f ||
+                float.IsNaN(TrackDuration) || float.IsInfinity(TrackDuration) ||
+                float.IsNaN(Tempo) || float.IsInfinity(Tempo))
             {
                 return 0;
             }
@@ -173,6 +193,11 @@ namespace DJMaxEditor.DJMax
             if (double.IsNaN(ticks) || double.IsInfinity(ticks) || ticks <= 0.0)
             {
                 return 0;
+            }
+
+            if (ticks >= MaxSafeTick)
+            {
+                return MaxSafeTick;
             }
 
             return (int)Math.Ceiling(ticks);

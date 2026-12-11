@@ -17,8 +17,14 @@ namespace DJMaxEditor
 
         // Every format that has an open handler (Files/*/*OpenFile.cs). .bmson is intentionally
         // absent: the editor can only save it, not open it.
-        private static readonly string[] Extensions =
+        private static readonly string[] SupportedExtensions =
             { ".pt", ".bytes", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech" };
+
+        // Only rhythm-chart-specific extensions receive a default ProgID redirect; generic
+        // extensions (.xml, .bytes) are advertised via Applications\<exe>\SupportedTypes for
+        // "Open with" without hijacking the user's system default handler.
+        private static readonly string[] DedicatedDefaultExtensions =
+            { ".pt", ".bms", ".bme", ".bml", ".pms", ".tech" };
 
         public static void EnsureRegistered()
         {
@@ -26,19 +32,33 @@ namespace DJMaxEditor
             {
                 bool changed = false;
                 string exe = Assembly.GetExecutingAssembly().Location;
+                if (string.IsNullOrEmpty(exe))
+                {
+                    return;
+                }
+
+                string exeName = Path.GetFileName(exe);
+                if (string.IsNullOrEmpty(exeName))
+                {
+                    return;
+                }
+
                 string command = "\"" + exe + "\" \"%1\"";
                 string icon = "\"" + exe + "\",0";
 
                 using (var progid = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ProgId))
                 {
-                    EnsureValue(progid, null, ProgIdDescription, ref changed);
-                    using (var defaultIcon = progid.CreateSubKey("DefaultIcon"))
+                    if (progid != null)
                     {
-                        EnsureValue(defaultIcon, null, icon, ref changed);
-                    }
-                    using (var openCommand = progid.CreateSubKey(@"shell\open\command"))
-                    {
-                        EnsureValue(openCommand, null, command, ref changed);
+                        EnsureValue(progid, null, ProgIdDescription, ref changed);
+                        using (var defaultIcon = progid.CreateSubKey("DefaultIcon"))
+                        {
+                            EnsureValue(defaultIcon, null, icon, ref changed);
+                        }
+                        using (var openCommand = progid.CreateSubKey(@"shell\open\command"))
+                        {
+                            EnsureValue(openCommand, null, command, ref changed);
+                        }
                     }
                 }
 
@@ -46,25 +66,31 @@ namespace DJMaxEditor
                 // "Open with" list for every format, and the command is what a UserChoice
                 // routed to this exe actually runs.
                 using (var app = Registry.CurrentUser.CreateSubKey(
-                    @"Software\Classes\Applications\" + Path.GetFileName(exe)))
+                    @"Software\Classes\Applications\" + exeName))
                 {
-                    EnsureValue(app, "FriendlyAppName", "DJMax Editor", ref changed);
-                    using (var openCommand = app.CreateSubKey(@"shell\open\command"))
+                    if (app != null)
                     {
-                        EnsureValue(openCommand, null, command, ref changed);
-                    }
-                    using (var defaultIcon = app.CreateSubKey("DefaultIcon"))
-                    {
-                        EnsureValue(defaultIcon, null, icon, ref changed);
-                    }
-                    using (var supported = app.CreateSubKey("SupportedTypes"))
-                    {
-                        foreach (var ext in Extensions)
+                        EnsureValue(app, "FriendlyAppName", "DJMax Editor", ref changed);
+                        using (var openCommand = app.CreateSubKey(@"shell\open\command"))
                         {
-                            if (supported.GetValue(ext) == null)
+                            EnsureValue(openCommand, null, command, ref changed);
+                        }
+                        using (var defaultIcon = app.CreateSubKey("DefaultIcon"))
+                        {
+                            EnsureValue(defaultIcon, null, icon, ref changed);
+                        }
+                        using (var supported = app.CreateSubKey("SupportedTypes"))
+                        {
+                            if (supported != null)
                             {
-                                supported.SetValue(ext, String.Empty, RegistryValueKind.String);
-                                changed = true;
+                                foreach (var ext in SupportedExtensions)
+                                {
+                                    if (supported.GetValue(ext) == null)
+                                    {
+                                        supported.SetValue(ext, String.Empty, RegistryValueKind.String);
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -73,7 +99,7 @@ namespace DJMaxEditor
                 // UserChoices made while the exe was still named DJMaxEditor.exe point at the
                 // Applications\DJMaxEditor.exe key, whose command may reference a stale copy of
                 // the editor; re-point it at this exe to repair double-click for all of them.
-                if (!String.Equals(Path.GetFileName(exe), "DJMaxEditor.exe", StringComparison.OrdinalIgnoreCase))
+                if (!String.Equals(exeName, "DJMaxEditor.exe", StringComparison.OrdinalIgnoreCase))
                 {
                     using (var legacy = Registry.CurrentUser.OpenSubKey(
                         @"Software\Classes\Applications\DJMaxEditor.exe", true))
@@ -88,7 +114,7 @@ namespace DJMaxEditor
                     }
                 }
 
-                foreach (var ext in Extensions)
+                foreach (var ext in DedicatedDefaultExtensions)
                 {
                     using (var extKey = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ext))
                     {
@@ -111,6 +137,10 @@ namespace DJMaxEditor
 
         private static void EnsureValue(RegistryKey key, string name, string value, ref bool changed)
         {
+            if (key == null)
+            {
+                return;
+            }
             object current = key.GetValue(name);
             if (!String.Equals(current as string, value, StringComparison.Ordinal))
             {

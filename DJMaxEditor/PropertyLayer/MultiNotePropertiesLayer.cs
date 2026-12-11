@@ -90,16 +90,6 @@ namespace DJMaxEditor.PropertyLayer
             }
         }
 
-        [DisplayName("Volume")]
-        public byte Volume {
-            get {
-                return (byte)CommonValue(item => item.Volume);
-            }
-            set {
-                _edits.SetSelectionVolume(value);
-            }
-        }
-
         [DisplayName("Sound")]
         public string Sound {
             get {

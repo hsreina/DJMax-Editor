@@ -12,6 +12,7 @@ namespace DJMaxEditor.Diagnostics
     /// </summary>
     public static class DiagnosticLog
     {
+        private const long MaxLogBytes = 2L * 1024L * 1024L;
         private static readonly object Gate = new object();
         private static string _path;
 
@@ -19,15 +20,55 @@ namespace DJMaxEditor.Diagnostics
         {
             get
             {
-                if (_path == null)
+                lock (Gate)
                 {
-                    string dir;
-                    try { dir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location); }
-                    catch { dir = null; }
-                    if (string.IsNullOrEmpty(dir)) dir = Directory.GetCurrentDirectory();
-                    _path = Path.Combine(dir, "djmaxeditor-diagnostics.log");
+                    if (_path == null)
+                    {
+                        _path = ResolveWritableLogPath();
+                    }
+                    return _path;
                 }
-                return _path;
+            }
+        }
+
+        private static string ResolveWritableLogPath()
+        {
+            string exeDir = null;
+            try { exeDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location); }
+            catch { }
+
+            if (!string.IsNullOrEmpty(exeDir) && CanWriteDirectory(exeDir))
+            {
+                return Path.Combine(exeDir, "djmaxeditor-diagnostics.log");
+            }
+
+            try
+            {
+                string localAppData = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "DJMaxEditor");
+                Directory.CreateDirectory(localAppData);
+                return Path.Combine(localAppData, "djmaxeditor-diagnostics.log");
+            }
+            catch
+            {
+                return Path.Combine(Path.GetTempPath(), "djmaxeditor-diagnostics.log");
+            }
+        }
+
+        private static bool CanWriteDirectory(string directory)
+        {
+            try
+            {
+                string probe = Path.Combine(directory, ".diag-" + Guid.NewGuid().ToString("N") + ".tmp");
+                using (File.Create(probe, 1, FileOptions.DeleteOnClose))
+                {
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -38,12 +79,34 @@ namespace DJMaxEditor.Diagnostics
             {
                 lock (Gate)
                 {
-                    File.AppendAllText(LogPath, line + Environment.NewLine, Encoding.UTF8);
+                    string path = LogPath;
+                    RotateIfOversized(path);
+                    File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
                 }
             }
             catch
             {
                 // Diagnostics must never take down the app; swallow logging IO errors only.
+            }
+        }
+
+        private static void RotateIfOversized(string path)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length >= MaxLogBytes)
+                {
+                    string backup = path + ".1";
+                    if (File.Exists(backup))
+                    {
+                        File.Delete(backup);
+                    }
+                    File.Move(path, backup);
+                }
+            }
+            catch
+            {
             }
         }
 

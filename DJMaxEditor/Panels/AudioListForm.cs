@@ -176,7 +176,7 @@ namespace DJMaxEditor
             DialogResult result = openFileDialog1.ShowDialog(this);
             if (result == DialogResult.OK)
             {
-                OnInstrumentChanged.Invoke(this, currentSelection, openFileDialog1.FileName);
+                OnInstrumentChanged?.Invoke(this, currentSelection, openFileDialog1.FileName);
             }
         }
     }

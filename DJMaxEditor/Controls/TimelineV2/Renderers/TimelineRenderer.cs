@@ -14,19 +14,40 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
         private readonly ItemRenderer _items = new ItemRenderer();
         private readonly PlayheadRenderer _playhead = new PlayheadRenderer();
         private readonly MinimapRenderer _minimap = new MinimapRenderer();
+        private readonly GraphicsWrapper _zoneWrapper = new GraphicsWrapper();
+        private readonly SolidBrush _headerBackground = new SolidBrush(TimelineRenderTheme.Header);
+        private readonly Pen _headerBorder = new Pen(TimelineRenderTheme.HeaderBorder);
+        private readonly SolidBrush _headerText = new SolidBrush(TimelineRenderTheme.Text);
+        private readonly Font _headerFont = UI.StudioDesignSystem.BodyFont(8f);
+        private readonly SolidBrush _readOnlyBackground = new SolidBrush(Color.FromArgb(235, TimelineRenderTheme.ReadOnly));
+        private readonly SolidBrush _readOnlyText = new SolidBrush(UI.StudioDesignSystem.Frost);
+        private readonly Font _readOnlyFont = UI.StudioDesignSystem.BodyFont(8f, FontStyle.Bold);
         private Bitmap _staticFrame;
         private StaticFrameKey _staticFrameKey;
+        private object _lastVisibleItemsRef;
         private bool _hasStaticFrame;
 
         public int StaticFrameRebuildCount { get; private set; }
 
         public void Render(Graphics graphics, TimelineFrame frame)
         {
+            graphics.CompositingQuality = CompositingQuality.HighSpeed;
             graphics.SmoothingMode = SmoothingMode.None;
-            StaticFrameKey key = StaticFrameKey.Create(frame);
-            if (!_hasStaticFrame || !_staticFrameKey.Equals(key))
+            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            graphics.PixelOffsetMode = PixelOffsetMode.None;
+
+            bool fastHit = _hasStaticFrame &&
+                frame.StaticContentVersion != 0 &&
+                ReferenceEquals(frame.VisibleItems, _lastVisibleItemsRef) &&
+                _staticFrameKey.MatchesFast(frame);
+
+            if (!fastHit)
             {
-                RebuildStaticFrame(frame, key);
+                StaticFrameKey key = StaticFrameKey.Create(frame);
+                if (!_hasStaticFrame || !_staticFrameKey.Equals(key))
+                {
+                    RebuildStaticFrame(frame, key);
+                }
             }
 
             graphics.DrawImageUnscaled(_staticFrame, 0, 0);
@@ -40,6 +61,18 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 _staticFrame.Dispose();
                 _staticFrame = null;
             }
+            _grid.Dispose();
+            _ruler.Dispose();
+            _items.Dispose();
+            _playhead.Dispose();
+            _headerBackground.Dispose();
+            _headerBorder.Dispose();
+            _headerText.Dispose();
+            _headerFont.Dispose();
+            _readOnlyBackground.Dispose();
+            _readOnlyText.Dispose();
+            _readOnlyFont.Dispose();
+            _lastVisibleItemsRef = null;
             _hasStaticFrame = false;
         }
 
@@ -64,13 +97,17 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 RenderStatic(graphics, frame);
             }
             _staticFrameKey = key;
+            _lastVisibleItemsRef = frame.VisibleItems;
             _hasStaticFrame = true;
             StaticFrameRebuildCount++;
         }
 
         private void RenderStatic(Graphics graphics, TimelineFrame frame)
         {
+            graphics.CompositingQuality = CompositingQuality.HighSpeed;
             graphics.SmoothingMode = SmoothingMode.None;
+            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            graphics.PixelOffsetMode = PixelOffsetMode.None;
             graphics.Clear(TimelineRenderTheme.Canvas);
 
             var marks = TimelineRulerCalculator.Build(
@@ -88,7 +125,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             _minimap.Render(graphics, frame);
         }
 
-        private static void RenderZones(Graphics graphics, TimelineFrame frame)
+        private void RenderZones(Graphics graphics, TimelineFrame frame)
         {
             if (frame.ZoneTheme == null) return;
 
@@ -101,8 +138,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     Math.Max(1, frame.Width - frame.Coordinates.HeaderWidth),
                     Math.Max(1, frame.CanvasBottom - frame.Coordinates.RulerHeight));
                 graphics.SetClip(bounds);
-                var wrapper = new GraphicsWrapper();
-                wrapper.UpdateGraphics(graphics);
+                _zoneWrapper.UpdateGraphics(graphics);
 
                 for (int rowIndex = frame.FirstVisibleRow;
                     rowIndex < frame.Rows.Count;
@@ -111,7 +147,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     int y = frame.Coordinates.RowToY(rowIndex, frame.FirstVisibleRow);
                     if (y >= frame.CanvasBottom) break;
                     frame.ZoneTheme.DrawZones(
-                        wrapper,
+                        _zoneWrapper,
                         rowIndex,
                         frame.Coordinates.HeaderWidth,
                         y,
@@ -119,6 +155,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                         frame.Coordinates.RowHeight,
                         bounds);
                 }
+                _zoneWrapper.UpdateGraphics(null);
             }
             finally
             {
@@ -126,54 +163,43 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             }
         }
 
-        private static void RenderHeaders(Graphics graphics, TimelineFrame frame)
+        private void RenderHeaders(Graphics graphics, TimelineFrame frame)
         {
-            using (var background = new SolidBrush(TimelineRenderTheme.Header))
-            using (var border = new Pen(TimelineRenderTheme.HeaderBorder))
-            using (var text = new SolidBrush(TimelineRenderTheme.Text))
-            using (var font = UI.StudioDesignSystem.BodyFont(8f))
-            {
-                graphics.FillRectangle(
-                    background,
-                    0,
-                    frame.Coordinates.RulerHeight,
-                    frame.Coordinates.HeaderWidth,
-                    frame.CanvasBottom - frame.Coordinates.RulerHeight);
-                graphics.DrawLine(
-                    border,
-                    frame.Coordinates.HeaderWidth - 1,
-                    0,
-                    frame.Coordinates.HeaderWidth - 1,
-                    frame.CanvasBottom);
+            graphics.FillRectangle(
+                _headerBackground,
+                0,
+                frame.Coordinates.RulerHeight,
+                frame.Coordinates.HeaderWidth,
+                frame.CanvasBottom - frame.Coordinates.RulerHeight);
+            graphics.DrawLine(
+                _headerBorder,
+                frame.Coordinates.HeaderWidth - 1,
+                0,
+                frame.Coordinates.HeaderWidth - 1,
+                frame.CanvasBottom);
 
-                for (int rowIndex = frame.FirstVisibleRow; rowIndex < frame.Rows.Count; rowIndex++)
-                {
-                    int y = frame.Coordinates.RowToY(rowIndex, frame.FirstVisibleRow);
-                    if (y >= frame.CanvasBottom) break;
-                    graphics.DrawString(frame.Rows[rowIndex].Name, font, text, 8, y + 7);
-                    graphics.DrawLine(border, 0, y + frame.Coordinates.RowHeight - 1,
-                        frame.Coordinates.HeaderWidth, y + frame.Coordinates.RowHeight - 1);
-                }
+            for (int rowIndex = frame.FirstVisibleRow; rowIndex < frame.Rows.Count; rowIndex++)
+            {
+                int y = frame.Coordinates.RowToY(rowIndex, frame.FirstVisibleRow);
+                if (y >= frame.CanvasBottom) break;
+                graphics.DrawString(frame.Rows[rowIndex].Name, _headerFont, _headerText, 8, y + 7);
+                graphics.DrawLine(_headerBorder, 0, y + frame.Coordinates.RowHeight - 1,
+                    frame.Coordinates.HeaderWidth, y + frame.Coordinates.RowHeight - 1);
             }
         }
 
-        private static void RenderReadOnlyState(Graphics graphics, TimelineFrame frame)
+        private void RenderReadOnlyState(Graphics graphics, TimelineFrame frame)
         {
             if (!frame.IsReadOnly) return;
 
-            using (var background = new SolidBrush(Color.FromArgb(235, TimelineRenderTheme.ReadOnly)))
-            using (var text = new SolidBrush(UI.StudioDesignSystem.Frost))
-            using (var font = UI.StudioDesignSystem.BodyFont(8f, FontStyle.Bold))
-            {
-                var size = graphics.MeasureString(frame.LockLabel, font);
-                var rectangle = new RectangleF(
-                    frame.Width - size.Width - 22,
-                    6,
-                    size.Width + 14,
-                    size.Height + 4);
-                graphics.FillRectangle(background, rectangle);
-                graphics.DrawString(frame.LockLabel, font, text, rectangle.X + 7, rectangle.Y + 2);
-            }
+            var size = graphics.MeasureString(frame.LockLabel, _readOnlyFont);
+            var rectangle = new RectangleF(
+                frame.Width - size.Width - 22,
+                6,
+                size.Width + 14,
+                size.Height + 4);
+            graphics.FillRectangle(_readOnlyBackground, rectangle);
+            graphics.DrawString(frame.LockLabel, _readOnlyFont, _readOnlyText, rectangle.X + 7, rectangle.Y + 2);
         }
 
         private struct StaticFrameKey : IEquatable<StaticFrameKey>
@@ -193,7 +219,29 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             private int _zoneThemeId;
             private int _eventDisplayMode;
             private int _isReadOnly;
+            private long _staticContentVersion;
             private int _contentHash;
+
+            internal bool MatchesFast(TimelineFrame frame)
+            {
+                return _staticContentVersion != 0 &&
+                    _staticContentVersion == frame.StaticContentVersion &&
+                    _width == frame.Width &&
+                    _height == frame.Height &&
+                    _firstVisibleRow == frame.FirstVisibleRow &&
+                    _rowHeight == frame.Coordinates.RowHeight &&
+                    _headerWidth == frame.Coordinates.HeaderWidth &&
+                    _rulerHeight == frame.Coordinates.RulerHeight &&
+                    _originTickBits == BitConverter.DoubleToInt64Bits(frame.Viewport.OriginTick) &&
+                    _pixelsPerTickBits == BitConverter.DoubleToInt64Bits(frame.Viewport.PixelsPerTick) &&
+                    _ticksPerMeasure == frame.TicksPerMeasure &&
+                    _beatsPerMeasure == frame.BeatsPerMeasure &&
+                    _quantizeDivision == frame.QuantizeDivision &&
+                    _eventThemeId == ReferenceId(frame.EventTheme) &&
+                    _zoneThemeId == ReferenceId(frame.ZoneTheme) &&
+                    _eventDisplayMode == (int)frame.EventDisplayMode &&
+                    _isReadOnly == (frame.IsReadOnly ? 1 : 0);
+            }
 
             internal static StaticFrameKey Create(TimelineFrame frame)
             {
@@ -216,7 +264,8 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     _zoneThemeId = ReferenceId(frame.ZoneTheme),
                     _eventDisplayMode = (int)frame.EventDisplayMode,
                     _isReadOnly = frame.IsReadOnly ? 1 : 0,
-                    _contentHash = ComputeContentHash(frame)
+                    _staticContentVersion = frame.StaticContentVersion,
+                    _contentHash = frame.StaticContentVersion != 0 ? 0 : ComputeContentHash(frame)
                 };
             }
 
@@ -237,6 +286,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     _zoneThemeId == other._zoneThemeId &&
                     _eventDisplayMode == other._eventDisplayMode &&
                     _isReadOnly == other._isReadOnly &&
+                    _staticContentVersion == other._staticContentVersion &&
                     _contentHash == other._contentHash;
             }
 

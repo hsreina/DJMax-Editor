@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using DJMaxEditor.DJMax;
@@ -25,8 +26,17 @@ namespace DJMaxEditor.Preview
             new TechnikaPlayfieldRenderer();
         private readonly BgaPlayer _bga = new BgaPlayer();
         private readonly BgaClockMap _bgaClock = new BgaClockMap();
+        private readonly SolidBrush _bgaDimBrush = new SolidBrush(Color.FromArgb(180, 0, 0, 0));
+        private readonly SolidBrush _genericDeckBrush = new SolidBrush(StudioDesignSystem.Deck);
+        private readonly Pen _genericBorderPen = new Pen(StudioDesignSystem.Border);
+        private readonly Pen _genericLanePen = new Pen(Color.FromArgb(100, StudioDesignSystem.Border));
+        private readonly Pen _genericGlowPen = new Pen(Color.FromArgb(58, StudioDesignSystem.BeatViolet), 8f);
+        private readonly Pen _genericLinePen = new Pen(StudioDesignSystem.BeatViolet, 2f);
+        private readonly SolidBrush _genericActiveBrush = new SolidBrush(StudioDesignSystem.PulseCyan);
+        private readonly SolidBrush _genericMutedBrush = new SolidBrush(StudioDesignSystem.Muted);
         private bool _bgaEnabled = true;
         private int _bgaAttachGeneration;
+        private CancellationTokenSource _bgaAttachCts;
         private string _bgaPath;
 
         public GameplayPreviewControl()
@@ -138,13 +148,16 @@ namespace DJMaxEditor.Preview
         }
 
         /// <summary>The dropdown pick: the chosen set was decoded and pre-warmed on a loader
-        /// thread, so this is the cheap swap. A no-op when the id is unchanged.</summary>
-        internal void ApplySpriteStyle(TechnikaSpriteStyle style, TechnikaNoteSprites sprites)
+        /// thread, so this is the cheap swap. Returns true when ownership of <paramref name="sprites"/>
+        /// was accepted; false when the id is unchanged so the caller can dispose the unused set.</summary>
+        internal bool ApplySpriteStyle(TechnikaSpriteStyle style, TechnikaNoteSprites sprites)
         {
             if (_technikaRenderer.SetSpriteStyle(style, sprites))
             {
                 Invalidate();
+                return true;
             }
+            return false;
         }
 
         /// <summary>The playback position the current frame was built at, or 0 before a
@@ -234,6 +247,22 @@ namespace DJMaxEditor.Preview
 
         public void Bind(EditorDocumentContext document)
         {
+            BindCore(document, _profile, _scrollSpeed);
+        }
+
+        internal void Bind(
+            EditorDocumentContext document,
+            GameplayPreviewProfile profile,
+            double scrollSpeed)
+        {
+            BindCore(document, profile, Math.Max(0.25, Math.Min(4.0, scrollSpeed)));
+        }
+
+        private void BindCore(
+            EditorDocumentContext document,
+            GameplayPreviewProfile profile,
+            double scrollSpeed)
+        {
             if (_document != null)
             {
                 _document.Model.Tracks.EventAdded -= ChartTopologyChanged;
@@ -242,6 +271,8 @@ namespace DJMaxEditor.Preview
             }
 
             _document = document;
+            _profile = profile;
+            _scrollSpeed = scrollSpeed;
             if (_document != null)
             {
                 _document.Model.Tracks.EventAdded += ChartTopologyChanged;
@@ -272,8 +303,13 @@ namespace DJMaxEditor.Preview
             }
             else
             {
-                _frame = _projection.CreateRenderableFrame(
-                    _document.Model.CurrentTick, _scrollSpeed);
+                int integerTick = _document.Model.CurrentTick;
+                double smoothNativeTick = _document.Model.SmoothVirtualCurrentTick / EventData.VirtualTickSize;
+                double exactTick = (smoothNativeTick >= integerTick && smoothNativeTick < integerTick + 1.0)
+                    ? smoothNativeTick
+                    : integerTick;
+                _frame = _projection.CreateRenderableFrameExact(
+                    exactTick, integerTick, _scrollSpeed);
             }
             SyncBga();
             Invalidate();
@@ -282,13 +318,17 @@ namespace DJMaxEditor.Preview
         /// <summary>Opens a BGA file for the backdrop. Returns false when the decoder rejects it.</summary>
         public async Task<bool> LoadBgaAsync(string path)
         {
-            if (string.IsNullOrEmpty(path))
+            if (IsDisposed || Disposing || string.IsNullOrEmpty(path))
             {
                 return false;
             }
 
+            CancelPendingBgaAttach();
             _bgaPath = path;
-            int generation = ++_bgaAttachGeneration;
+            int generation = _bgaAttachGeneration;
+            var cts = new CancellationTokenSource();
+            _bgaAttachCts = cts;
+            CancellationToken token = cts.Token;
             string playable = path;
 
             if (BgaSourceResolver.RequiresTranscode(path))
@@ -297,13 +337,13 @@ namespace DJMaxEditor.Preview
                 string failure = null;
                 await Task.Run(() =>
                 {
-                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure))
+                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
                     {
                         resolved = null;
                     }
                 }).ConfigureAwait(true);
 
-                if (generation != _bgaAttachGeneration)
+                if (IsDisposed || Disposing || generation != _bgaAttachGeneration || token.IsCancellationRequested)
                 {
                     return false;
                 }
@@ -318,7 +358,7 @@ namespace DJMaxEditor.Preview
                 playable = resolved;
             }
 
-            if (generation != _bgaAttachGeneration)
+            if (IsDisposed || Disposing || generation != _bgaAttachGeneration || token.IsCancellationRequested)
             {
                 return false;
             }
@@ -337,7 +377,7 @@ namespace DJMaxEditor.Preview
 
         public void ClearBga()
         {
-            _bgaAttachGeneration++;
+            CancelPendingBgaAttach();
             _bgaPath = null;
             _bga.Clear();
             _bgaClock.Clear();
@@ -345,17 +385,46 @@ namespace DJMaxEditor.Preview
             RaiseBgaChanged();
         }
 
+        private void CancelPendingBgaAttach()
+        {
+            _bgaAttachGeneration++;
+            CancellationTokenSource cts = _bgaAttachCts;
+            _bgaAttachCts = null;
+            if (cts != null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                cts.Dispose();
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                CancelPendingBgaAttach();
                 if (_document != null)
                 {
                     _document.Model.Tracks.EventAdded -= ChartTopologyChanged;
                     _document.Model.Tracks.EventRemoved -= ChartTopologyChanged;
                     _document.UndoManager.OnUndoRedo -= DocumentUndoRedo;
+                    _document = null;
                 }
+                _technikaRenderer.Dispose();
                 _bga.Dispose();
+                _bgaDimBrush.Dispose();
+                _genericDeckBrush.Dispose();
+                _genericBorderPen.Dispose();
+                _genericLanePen.Dispose();
+                _genericGlowPen.Dispose();
+                _genericLinePen.Dispose();
+                _genericActiveBrush.Dispose();
+                _genericMutedBrush.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -370,6 +439,7 @@ namespace DJMaxEditor.Preview
         {
             base.OnPaint(e);
             Graphics graphics = e.Graphics;
+            graphics.CompositingQuality = CompositingQuality.HighSpeed;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.Clear(StudioDesignSystem.Void);
 
@@ -404,7 +474,7 @@ namespace DJMaxEditor.Preview
 
         private void AttachBgaForDocument(EditorDocumentContext document)
         {
-            _bgaAttachGeneration++;
+            CancelPendingBgaAttach();
             _bga.Clear();
             _bgaPath = null;
             _bgaClock.Clear();
@@ -417,7 +487,7 @@ namespace DJMaxEditor.Preview
 
             ReloadBgaClock(document.Model);
 
-            string discovered = DiscoverBgaPath(document);
+            string discovered = BgaAttachmentHelper.DiscoverBgaPath(document);
             if (!string.IsNullOrEmpty(discovered))
             {
                 _ = LoadBgaAsync(discovered);
@@ -451,7 +521,7 @@ namespace DJMaxEditor.Preview
             }
 
             _bgaClock.Load(model);
-            _bgaClock.Offset = ResolveBgaOffset(model, _bgaClock);
+            _bgaClock.Offset = BgaAttachmentHelper.ResolveBgaOffset(model, _bgaClock);
         }
 
         private void RaiseBgaChanged()
@@ -463,64 +533,7 @@ namespace DJMaxEditor.Preview
             }
         }
 
-        private static string DiscoverBgaPath(EditorDocumentContext document)
-        {
-            if (document == null)
-            {
-                return null;
-            }
-
-            PlayerData model = document.Model;
-            TechMetadata tech = model != null ? model.TechMetadata : null;
-            if (tech != null && !string.IsNullOrEmpty(tech.Bga) &&
-                !string.IsNullOrEmpty(document.SourcePath))
-            {
-                try
-                {
-                    string folder = Path.GetDirectoryName(document.SourcePath);
-                    string candidate = Path.Combine(folder ?? string.Empty, tech.Bga);
-                    if (File.Exists(candidate))
-                    {
-                        return candidate;
-                    }
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            return BgaSourceResolver.FindForChart(document.SourcePath);
-        }
-
-        /// <summary>
-        /// TECHMANIA <c>bgaOffset</c> delays (+) / advances (-) the video. When the chart
-        /// already carries an Attr-100 VideoStart (including the one tech import drops on
-        /// track 17 at bgaOffset ticks), that marker alone owns sync — applying Offset on
-        /// top double-shifts the picture.
-        /// </summary>
-        private static TimeSpan ResolveBgaOffset(PlayerData model, BgaClockMap clock)
-        {
-            if (clock != null && clock.HasVideoStartMarker)
-            {
-                return TimeSpan.Zero;
-            }
-
-            if (model == null || model.TechMetadata == null)
-            {
-                return TimeSpan.Zero;
-            }
-
-            double seconds = model.TechMetadata.BgaOffset;
-            if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds == 0.0)
-            {
-                return TimeSpan.Zero;
-            }
-
-            // TimeForVirtualTick adds Offset; positive bgaOffset must delay → negate.
-            return TimeSpan.FromSeconds(-seconds);
-        }
-
-        private static void DrawGenericBga(Graphics graphics, Rectangle viewport, Image frame)
+        private void DrawGenericBga(Graphics graphics, Rectangle viewport, Image frame)
         {
             if (frame == null)
             {
@@ -534,15 +547,12 @@ namespace DJMaxEditor.Preview
             }
 
             var previous = graphics.InterpolationMode;
-            graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            graphics.InterpolationMode = InterpolationMode.Bilinear;
             GraphicsState clip = graphics.Save();
             graphics.SetClip(viewport);
             graphics.DrawImage(frame, dest);
             graphics.Restore(clip);
-            using (var dim = new SolidBrush(Color.FromArgb(180, 0, 0, 0)))
-            {
-                graphics.FillRectangle(dim, viewport);
-            }
+            graphics.FillRectangle(_bgaDimBrush, viewport);
             graphics.InterpolationMode = previous;
         }
 
@@ -619,36 +629,27 @@ namespace DJMaxEditor.Preview
 
         private void DrawGenericFrame(Graphics graphics, Rectangle viewport)
         {
-            using (var deck = new SolidBrush(StudioDesignSystem.Deck))
-            using (var border = new Pen(StudioDesignSystem.Border))
-            using (var lanePen = new Pen(Color.FromArgb(100, StudioDesignSystem.Border)))
-            {
-                graphics.FillRectangle(deck, viewport);
-                graphics.DrawRectangle(border, viewport);
-                DrawLaneGrid(graphics, viewport, Math.Min(32, _projection.LaneCount), lanePen);
-            }
+            graphics.FillRectangle(_genericDeckBrush, viewport);
+            graphics.DrawRectangle(_genericBorderPen, viewport);
+            DrawLaneGrid(graphics, viewport, Math.Min(32, _projection.LaneCount), _genericLanePen);
 
             int playhead = viewport.Left + viewport.Width / 2;
-            using (var glow = new Pen(Color.FromArgb(58, StudioDesignSystem.BeatViolet), 8f))
-            using (var line = new Pen(StudioDesignSystem.BeatViolet, 2f))
-            {
-                graphics.DrawLine(glow, playhead, viewport.Top, playhead, viewport.Bottom);
-                graphics.DrawLine(line, playhead, viewport.Top, playhead, viewport.Bottom);
-            }
+            graphics.DrawLine(_genericGlowPen, playhead, viewport.Top, playhead, viewport.Bottom);
+            graphics.DrawLine(_genericLinePen, playhead, viewport.Top, playhead, viewport.Bottom);
 
-            foreach (ProjectedGameplayNote note in _frame.Notes)
+            int size = Math.Max(6, (int)Math.Round(12 * _noteZoom));
+            int half = size / 2;
+            var frameNotes = _frame.Notes;
+            for (int i = 0; i < frameNotes.Count; i++)
             {
+                ProjectedGameplayNote note = frameNotes[i];
                 if (note.X <= 0.04 || note.X >= 0.96) continue;
                 int x = viewport.Left + (int)Math.Round(note.X * viewport.Width);
                 int y = viewport.Top + (int)Math.Round(note.Y * viewport.Height);
-                int size = Math.Max(6, (int)Math.Round(12 * _noteZoom));
-                Color color = note.State == GameplayPreviewNoteState.Active
-                    ? StudioDesignSystem.PulseCyan
-                    : StudioDesignSystem.Muted;
-                using (var brush = new SolidBrush(color))
-                {
-                    graphics.FillEllipse(brush, x - size / 2, y - size / 2, size, size);
-                }
+                SolidBrush brush = note.State == GameplayPreviewNoteState.Active
+                    ? _genericActiveBrush
+                    : _genericMutedBrush;
+                graphics.FillEllipse(brush, x - half, y - half, size, size);
             }
         }
 

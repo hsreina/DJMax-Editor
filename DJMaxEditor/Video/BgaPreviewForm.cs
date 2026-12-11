@@ -2,11 +2,11 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using DJMaxEditor.DJMax;
 using DJMaxEditor.Editor;
-using DJMaxEditor.Files.Tech;
 using DJMaxEditor.UI;
 using WeifenLuo.WinFormsUI.Docking;
 
@@ -22,13 +22,18 @@ namespace DJMaxEditor.Video
         private readonly Label _status;
         private readonly Button _loadButton;
         private readonly Button _clearButton;
-        private readonly Timer _syncTimer;
+        private readonly System.Windows.Forms.Timer _syncTimer;
         private readonly BgaClockMap _clock = new BgaClockMap();
+        private readonly Font _titleFont;
+        private readonly Font _utilityFont;
 
         private EditorDocumentContext _document;
         private Func<int> _playheadVirtualTick;
         private string _bgaPath;
         private int _attachGeneration;
+        private CancellationTokenSource _attachCts;
+        private readonly Stopwatch _syncClock = Stopwatch.StartNew();
+        private long _lastPlaybackPushMs = -1000;
         private int _lastSyncedVirtualTick = int.MinValue;
 
         public BgaPreviewForm()
@@ -41,6 +46,9 @@ namespace DJMaxEditor.Video
             TabText = "BGA Preview";
             Text = "BGA Preview";
 
+            _titleFont = StudioDesignSystem.DisplayFont(10f);
+            _utilityFont = StudioDesignSystem.UtilityFont(8f);
+
             var header = new Panel
             {
                 BackColor = StudioDesignSystem.Deck,
@@ -52,7 +60,7 @@ namespace DJMaxEditor.Video
             var title = new Label
             {
                 AutoSize = true,
-                Font = StudioDesignSystem.DisplayFont(10f),
+                Font = _titleFont,
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(10, 6),
                 Text = "BGA"
@@ -61,7 +69,7 @@ namespace DJMaxEditor.Video
             _status = new Label
             {
                 AutoEllipsis = true,
-                Font = StudioDesignSystem.UtilityFont(8f),
+                Font = _utilityFont,
                 ForeColor = StudioDesignSystem.Muted,
                 Location = new Point(10, 28),
                 Size = new Size(280, 20),
@@ -71,7 +79,7 @@ namespace DJMaxEditor.Video
             _loadButton = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Font = StudioDesignSystem.UtilityFont(8f),
+                Font = _utilityFont,
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(300, 10),
                 Size = new Size(52, 24),
@@ -84,7 +92,7 @@ namespace DJMaxEditor.Video
             _clearButton = new Button
             {
                 FlatStyle = FlatStyle.Flat,
-                Font = StudioDesignSystem.UtilityFont(8f),
+                Font = _utilityFont,
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(356, 10),
                 Size = new Size(52, 24),
@@ -109,10 +117,14 @@ namespace DJMaxEditor.Video
             Controls.Add(_preview);
             Controls.Add(header);
 
-            _syncTimer = new Timer { Interval = 33 };
+            _syncTimer = new System.Windows.Forms.Timer { Interval = 33 };
             _syncTimer.Tick += OnSyncTick;
             VisibleChanged += delegate
             {
+                if (IsDisposed)
+                {
+                    return;
+                }
                 if (Visible)
                 {
                     _syncTimer.Start();
@@ -130,6 +142,12 @@ namespace DJMaxEditor.Video
         /// </summary>
         public void Bind(EditorDocumentContext document, Func<int> playheadVirtualTick)
         {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            UnbindDocumentEvents();
             _document = document;
             _playheadVirtualTick = playheadVirtualTick;
             _lastSyncedVirtualTick = int.MinValue;
@@ -142,16 +160,75 @@ namespace DJMaxEditor.Video
                 return;
             }
 
-            PlayerData model = document.Model;
-            _clock.Load(model);
-            _clock.Offset = ResolveBgaOffset(model, _clock);
+            SubscribeDocumentEvents(document);
+            ReloadClockFromDocument();
 
-            string discovered = DiscoverPath(document);
+            string discovered = BgaAttachmentHelper.DiscoverBgaPath(document);
             if (!string.IsNullOrEmpty(discovered))
             {
                 _bgaPath = discovered;
                 _ = AttachAsync(_bgaPath);
             }
+        }
+
+        private void SubscribeDocumentEvents(EditorDocumentContext document)
+        {
+            if (document?.Model?.Tracks != null)
+            {
+                document.Model.Tracks.EventAdded += OnDocumentChartMutated;
+                document.Model.Tracks.EventRemoved += OnDocumentChartMutated;
+            }
+            if (document?.UndoManager != null)
+            {
+                document.UndoManager.OnUndoRedo += OnDocumentUndoRedo;
+            }
+        }
+
+        private void UnbindDocumentEvents()
+        {
+            if (_document?.Model?.Tracks != null)
+            {
+                _document.Model.Tracks.EventAdded -= OnDocumentChartMutated;
+                _document.Model.Tracks.EventRemoved -= OnDocumentChartMutated;
+            }
+            if (_document?.UndoManager != null)
+            {
+                _document.UndoManager.OnUndoRedo -= OnDocumentUndoRedo;
+            }
+        }
+
+        private void OnDocumentChartMutated(object sender, EventArgs e)
+        {
+            ReloadClockAndResync();
+        }
+
+        private void OnDocumentUndoRedo(object sender, UndoManager.Action action)
+        {
+            ReloadClockAndResync();
+        }
+
+        private void ReloadClockFromDocument()
+        {
+            PlayerData model = _document?.Model;
+            if (model == null)
+            {
+                _clock.Clear();
+                return;
+            }
+
+            _clock.Load(model);
+            _clock.Offset = BgaAttachmentHelper.ResolveBgaOffset(model, _clock);
+        }
+
+        private void ReloadClockAndResync()
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+            ReloadClockFromDocument();
+            _lastSyncedVirtualTick = int.MinValue;
+            SyncNow();
         }
 
         public void SyncNow()
@@ -173,12 +250,11 @@ namespace DJMaxEditor.Video
                 return;
             }
 
+            _lastPlaybackPushMs = _syncClock.ElapsedMilliseconds;
             int virtualTick = ReadPlayhead();
-            if (virtualTick == _lastSyncedVirtualTick &&
-                _preview.Source != null && _preview.Source.IsOpen)
+            if (virtualTick == _lastSyncedVirtualTick)
             {
-                // Still push during playback so sub-frame timing stays live even when the
-                // integer virtual tick has not advanced yet.
+                return;
             }
             _lastSyncedVirtualTick = virtualTick;
             if (_preview.Source != null && _preview.Source.IsOpen)
@@ -190,6 +266,12 @@ namespace DJMaxEditor.Video
         private void OnSyncTick(object sender, EventArgs e)
         {
             if (!Visible || IsDisposed)
+            {
+                return;
+            }
+
+            // Skip timer polling while the playback render pump is already driving BGA sync.
+            if (_syncClock.ElapsedMilliseconds - _lastPlaybackPushMs < 40)
             {
                 return;
             }
@@ -268,23 +350,42 @@ namespace DJMaxEditor.Video
             }
         }
 
-        private void ResetAttachment()
+        private void CancelPendingAttach()
         {
             _attachGeneration++;
+            if (_attachCts != null)
+            {
+                try { _attachCts.Cancel(); } catch { }
+                _attachCts.Dispose();
+                _attachCts = null;
+            }
+        }
+
+        private void ResetAttachment()
+        {
+            CancelPendingAttach();
             _bgaPath = null;
             _preview.Clear();
-            _status.Text = "NO VIDEO LOADED";
-            _status.ForeColor = StudioDesignSystem.Muted;
+            if (!IsDisposed)
+            {
+                _status.Text = "NO VIDEO LOADED";
+                _status.ForeColor = StudioDesignSystem.Muted;
+            }
         }
 
         private async Task AttachAsync(string path)
         {
-            if (string.IsNullOrEmpty(path))
+            if (IsDisposed || string.IsNullOrEmpty(path))
             {
                 return;
             }
 
-            int generation = ++_attachGeneration;
+            CancelPendingAttach();
+            int generation = _attachGeneration;
+            var cts = new CancellationTokenSource();
+            _attachCts = cts;
+            CancellationToken token = cts.Token;
+
             string playable = path;
             bool converted = false;
 
@@ -298,13 +399,13 @@ namespace DJMaxEditor.Video
                 Stopwatch clock = Stopwatch.StartNew();
                 await Task.Run(() =>
                 {
-                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure))
+                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
                     {
                         resolved = null;
                     }
                 }).ConfigureAwait(true);
 
-                if (generation != _attachGeneration)
+                if (IsDisposed || generation != _attachGeneration)
                 {
                     return;
                 }
@@ -324,7 +425,7 @@ namespace DJMaxEditor.Video
                 playable = resolved;
             }
 
-            if (generation != _attachGeneration)
+            if (IsDisposed || generation != _attachGeneration)
             {
                 return;
             }
@@ -345,63 +446,16 @@ namespace DJMaxEditor.Video
             SyncNow();
         }
 
-        private static string DiscoverPath(EditorDocumentContext document)
-        {
-            if (document == null)
-            {
-                return null;
-            }
-
-            PlayerData model = document.Model;
-            TechMetadata tech = model != null ? model.TechMetadata : null;
-            if (tech != null && !string.IsNullOrEmpty(tech.Bga) &&
-                !string.IsNullOrEmpty(document.SourcePath))
-            {
-                try
-                {
-                    string folder = Path.GetDirectoryName(document.SourcePath);
-                    string candidate = Path.Combine(folder ?? string.Empty, tech.Bga);
-                    if (File.Exists(candidate))
-                    {
-                        return candidate;
-                    }
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            return BgaSourceResolver.FindForChart(document.SourcePath);
-        }
-
-        private static TimeSpan ResolveBgaOffset(PlayerData model, BgaClockMap clock)
-        {
-            if (clock != null && clock.HasVideoStartMarker)
-            {
-                return TimeSpan.Zero;
-            }
-
-            if (model == null || model.TechMetadata == null)
-            {
-                return TimeSpan.Zero;
-            }
-
-            double seconds = model.TechMetadata.BgaOffset;
-            if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds == 0.0)
-            {
-                return TimeSpan.Zero;
-            }
-
-            // TimeForVirtualTick adds Offset; positive bgaOffset must delay → negate.
-            return TimeSpan.FromSeconds(-seconds);
-        }
-
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                CancelPendingAttach();
+                UnbindDocumentEvents();
                 _syncTimer.Stop();
                 _syncTimer.Dispose();
+                _titleFont.Dispose();
+                _utilityFont.Dispose();
             }
             base.Dispose(disposing);
         }

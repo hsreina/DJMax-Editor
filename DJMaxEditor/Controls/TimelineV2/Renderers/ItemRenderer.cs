@@ -9,9 +9,13 @@ using DJMaxEditor.DJMax;
 
 namespace DJMaxEditor.Controls.TimelineV2.Renderers
 {
-    public sealed class ItemRenderer
+    public sealed class ItemRenderer : IDisposable
     {
+        private const int MaxLabelImages = 256;
+        private const int DenseBatchCapacity = 512;
+
         private readonly FallbackArtRenderer _fallback = new FallbackArtRenderer();
+        private readonly GraphicsWrapper _themeWrapper = new GraphicsWrapper();
         private readonly SolidBrush _noteBrush = new SolidBrush(TimelineRenderTheme.Note);
         private readonly SolidBrush _automationBrush =
             new SolidBrush(TimelineRenderTheme.Automation);
@@ -23,14 +27,83 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             UI.StudioDesignSystem.UtilityFont(6.5f);
         private readonly Dictionary<string, Bitmap> _labelImages =
             new Dictionary<string, Bitmap>();
+        private readonly Rectangle[] _rectBatch = new Rectangle[DenseBatchCapacity];
+        private Bitmap _measureBitmap;
+        private Graphics _measureGraphics;
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _noteBrush.Dispose();
+            _automationBrush.Dispose();
+            _labelBackground.Dispose();
+            _labelText.Dispose();
+            _labelFont.Dispose();
+            _measureGraphics?.Dispose();
+            _measureGraphics = null;
+            _measureBitmap?.Dispose();
+            _measureBitmap = null;
+            ClearLabelCache();
+        }
+
+        private void ClearLabelCache()
+        {
+            foreach (Bitmap bmp in _labelImages.Values)
+            {
+                bmp?.Dispose();
+            }
+            _labelImages.Clear();
+        }
 
         public void Render(Graphics graphics, TimelineFrame frame)
         {
-            foreach (TimelineItem item in frame.VisibleItems)
+            var visibleItems = frame.VisibleItems;
+            int itemCount = visibleItems.Count;
+            if (itemCount == 0)
             {
-                if (item.RowIndex < frame.FirstVisibleRow) continue;
-                int y = frame.Coordinates.RowToY(item.RowIndex, frame.FirstVisibleRow);
-                if (y >= frame.CanvasBottom) continue;
+                return;
+            }
+
+            int firstVisibleRow = frame.FirstVisibleRow;
+            int canvasBottom = frame.CanvasBottom;
+            int rowHeight = frame.Coordinates.RowHeight;
+            int halfRow = rowHeight / 2;
+            float noteScale = rowHeight / 28f;
+            int glyphWidth = Math.Max(7, (int)Math.Round(7 * noteScale));
+            int glyphHeight = Math.Max(12, (int)Math.Round(12 * noteScale));
+            int halfGlyphWidth = glyphWidth / 2;
+            int halfGlyphHeight = glyphHeight / 2;
+
+            // Dense fast path (> 2500 visible items): theme art and labels are skipped anyway,
+            // so batch runs of same-brush rectangles into FillRectangles calls (~500x fewer GDI+ calls).
+            if (itemCount > 2500)
+            {
+                RenderDenseBatched(
+                    graphics,
+                    frame,
+                    visibleItems,
+                    firstVisibleRow,
+                    canvasBottom,
+                    halfRow,
+                    glyphWidth,
+                    glyphHeight,
+                    halfGlyphWidth,
+                    halfGlyphHeight);
+                return;
+            }
+
+            int authenticSize = Math.Min(48, Math.Max(14, rowHeight - 4));
+            for (int i = 0; i < itemCount; i++)
+            {
+                TimelineItem item = visibleItems[i];
+                if (item.RowIndex < firstVisibleRow) continue;
+                int y = frame.Coordinates.RowToY(item.RowIndex, firstVisibleRow);
+                if (y >= canvasBottom) continue;
 
                 if (item.IsUnknown)
                 {
@@ -40,10 +113,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
 
                 int startX = (int)frame.Viewport.ScreenXAtTick(item.StartTick);
                 int endX = (int)frame.Viewport.ScreenXAtTick(item.EndTick);
-                int centerY = y + (frame.Coordinates.RowHeight / 2);
-                float noteScale = frame.Coordinates.RowHeight / 28f;
-                int glyphWidth = Math.Max(7, (int)Math.Round(7 * noteScale));
-                int glyphHeight = Math.Max(12, (int)Math.Round(12 * noteScale));
+                int centerY = y + halfRow;
                 SolidBrush itemBrush = item.SourceEvent.EventType == EventType.Note
                     ? _noteBrush
                     : _automationBrush;
@@ -68,16 +138,13 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 {
                     graphics.FillRectangle(
                         itemBrush,
-                        startX - (glyphWidth / 2),
-                        centerY - (glyphHeight / 2),
+                        startX - halfGlyphWidth,
+                        centerY - halfGlyphHeight,
                         glyphWidth,
                         glyphHeight);
                     RenderThemeArt(graphics, frame, item, startX, centerY);
                 }
 
-                int authenticSize = Math.Min(
-                    48,
-                    Math.Max(14, frame.Coordinates.RowHeight - 4));
                 RenderCompactLabel(
                     graphics,
                     frame,
@@ -86,8 +153,100 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                     centerY,
                     usedAuthenticTechnikaArt
                         ? (authenticSize / 2) + 2
-                        : (glyphWidth / 2) + 2);
+                        : halfGlyphWidth + 2);
             }
+        }
+
+        private void RenderDenseBatched(
+            Graphics graphics,
+            TimelineFrame frame,
+            IReadOnlyList<TimelineItem> visibleItems,
+            int firstVisibleRow,
+            int canvasBottom,
+            int halfRow,
+            int glyphWidth,
+            int glyphHeight,
+            int halfGlyphWidth,
+            int halfGlyphHeight)
+        {
+            int batchCount = 0;
+            SolidBrush activeBrush = null;
+            var viewport = frame.Viewport;
+            var coordinates = frame.Coordinates;
+
+            for (int i = 0, count = visibleItems.Count; i < count; i++)
+            {
+                TimelineItem item = visibleItems[i];
+                if (item.RowIndex < firstVisibleRow) continue;
+                int y = coordinates.RowToY(item.RowIndex, firstVisibleRow);
+                if (y >= canvasBottom) continue;
+
+                if (item.IsUnknown)
+                {
+                    FlushBatch(graphics, activeBrush, ref batchCount);
+                    _fallback.Render(graphics, frame, item);
+                    continue;
+                }
+
+                SolidBrush itemBrush = item.SourceEvent.EventType == EventType.Note
+                    ? _noteBrush
+                    : _automationBrush;
+                if (!ReferenceEquals(itemBrush, activeBrush))
+                {
+                    FlushBatch(graphics, activeBrush, ref batchCount);
+                    activeBrush = itemBrush;
+                }
+
+                int startX = (int)viewport.ScreenXAtTick(item.StartTick);
+                int endX = (int)viewport.ScreenXAtTick(item.EndTick);
+                int centerY = y + halfRow;
+                int durationWidth = endX - startX;
+                if (durationWidth > 1)
+                {
+                    if (batchCount >= DenseBatchCapacity)
+                    {
+                        FlushBatch(graphics, activeBrush, ref batchCount);
+                    }
+                    _rectBatch[batchCount++] = new Rectangle(startX, centerY - 2, durationWidth, 4);
+                }
+
+                if (batchCount >= DenseBatchCapacity)
+                {
+                    FlushBatch(graphics, activeBrush, ref batchCount);
+                }
+                _rectBatch[batchCount++] = new Rectangle(
+                    startX - halfGlyphWidth,
+                    centerY - halfGlyphHeight,
+                    glyphWidth,
+                    glyphHeight);
+            }
+
+            FlushBatch(graphics, activeBrush, ref batchCount);
+        }
+
+        private void FlushBatch(Graphics graphics, SolidBrush brush, ref int count)
+        {
+            if (count <= 0 || brush == null)
+            {
+                count = 0;
+                return;
+            }
+
+            if (count == DenseBatchCapacity)
+            {
+                graphics.FillRectangles(brush, _rectBatch);
+            }
+            else if (count == 1)
+            {
+                graphics.FillRectangle(brush, _rectBatch[0]);
+            }
+            else
+            {
+                var tail = new Rectangle[count];
+                Array.Copy(_rectBatch, tail, count);
+                graphics.FillRectangles(brush, tail);
+            }
+            count = 0;
         }
 
         private static bool RenderAuthenticTechnikaArt(
@@ -115,7 +274,7 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 frame.Coordinates.RowHeight);
         }
 
-        private static void RenderThemeArt(
+        private void RenderThemeArt(
             Graphics graphics,
             TimelineFrame frame,
             TimelineItem item,
@@ -138,14 +297,14 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 graphics.TranslateTransform(startX, centerY);
                 float scale = 0.2f * (frame.Coordinates.RowHeight / 28f);
                 graphics.ScaleTransform(scale, scale);
-                var wrapper = new GraphicsWrapper();
-                wrapper.UpdateGraphics(graphics);
+                _themeWrapper.UpdateGraphics(graphics);
                 frame.EventTheme.RenderEventData(
-                    wrapper,
+                    _themeWrapper,
                     item.SourceEvent,
                     new Rectangle(-59, -22, 118, 45),
                     0,
                     0);
+                _themeWrapper.UpdateGraphics(null);
             }
             finally
             {
@@ -204,19 +363,32 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 return image;
             }
 
-            int width;
-            using (var measure = new Bitmap(1, 1))
-            using (Graphics graphics = Graphics.FromImage(measure))
+            if (_labelImages.Count >= MaxLabelImages)
             {
-                width = (int)Math.Ceiling(
-                    graphics.MeasureString(label, _labelFont).Width) + 4;
+                ClearLabelCache();
             }
 
-            image = new Bitmap(width, 14, PixelFormat.Format32bppPArgb);
-            using (Graphics graphics = Graphics.FromImage(image))
+            if (_measureGraphics == null)
             {
-                graphics.FillRectangle(_labelBackground, 0, 0, width, 14);
-                graphics.DrawString(label, _labelFont, _labelText, 2, 0);
+                _measureBitmap = new Bitmap(1, 1, PixelFormat.Format32bppPArgb);
+                _measureGraphics = Graphics.FromImage(_measureBitmap);
+            }
+            int width = Math.Max(1, (int)Math.Ceiling(
+                _measureGraphics.MeasureString(label, _labelFont).Width) + 4);
+
+            image = new Bitmap(width, 14, PixelFormat.Format32bppPArgb);
+            try
+            {
+                using (Graphics graphics = Graphics.FromImage(image))
+                {
+                    graphics.FillRectangle(_labelBackground, 0, 0, width, 14);
+                    graphics.DrawString(label, _labelFont, _labelText, 2, 0);
+                }
+            }
+            catch
+            {
+                image.Dispose();
+                throw;
             }
             _labelImages.Add(label, image);
             return image;

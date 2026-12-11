@@ -4,8 +4,29 @@ using System.Drawing;
 
 namespace DJMaxEditor.Controls.TimelineV2.Renderers
 {
-    public sealed class GridRenderer
+    public sealed class GridRenderer : IDisposable
     {
+        private readonly SolidBrush _canvasBrush = new SolidBrush(TimelineRenderTheme.Canvas);
+        private readonly SolidBrush _canvasAltBrush = new SolidBrush(TimelineRenderTheme.CanvasAlternate);
+        private readonly Pen _minorPen = new Pen(TimelineRenderTheme.GridMinor);
+        private readonly Pen _majorPen = new Pen(TimelineRenderTheme.GridMajor);
+        private readonly Pen _quantizePen = new Pen(Color.FromArgb(42, TimelineRenderTheme.GridMinor));
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _canvasBrush.Dispose();
+            _canvasAltBrush.Dispose();
+            _minorPen.Dispose();
+            _majorPen.Dispose();
+            _quantizePen.Dispose();
+        }
+
         public void Render(Graphics graphics, TimelineFrame frame, IReadOnlyList<TimelineRulerMark> marks)
         {
             for (int rowIndex = frame.FirstVisibleRow; rowIndex < frame.Rows.Count; rowIndex++)
@@ -13,21 +34,15 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
                 int y = frame.Coordinates.RowToY(rowIndex, frame.FirstVisibleRow);
                 if (y >= frame.CanvasBottom) break;
 
-                using (var brush = new SolidBrush(
-                    rowIndex % 2 == 0 ? TimelineRenderTheme.Canvas : TimelineRenderTheme.CanvasAlternate))
-                {
-                    graphics.FillRectangle(
-                        brush,
-                        frame.Coordinates.HeaderWidth,
-                        y,
-                        frame.Width - frame.Coordinates.HeaderWidth,
-                        frame.Coordinates.RowHeight);
-                }
-                using (var line = new Pen(TimelineRenderTheme.GridMinor))
-                {
-                    graphics.DrawLine(line, 0, y + frame.Coordinates.RowHeight - 1,
-                        frame.Width, y + frame.Coordinates.RowHeight - 1);
-                }
+                SolidBrush brush = rowIndex % 2 == 0 ? _canvasBrush : _canvasAltBrush;
+                graphics.FillRectangle(
+                    brush,
+                    frame.Coordinates.HeaderWidth,
+                    y,
+                    frame.Width - frame.Coordinates.HeaderWidth,
+                    frame.Coordinates.RowHeight);
+                graphics.DrawLine(_minorPen, 0, y + frame.Coordinates.RowHeight - 1,
+                    frame.Width, y + frame.Coordinates.RowHeight - 1);
             }
 
             RenderQuantizeLines(graphics, frame);
@@ -35,17 +50,12 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
             foreach (TimelineRulerMark mark in marks)
             {
                 int x = (int)frame.Viewport.ScreenXAtTick(mark.Tick);
-                Color color = mark.Kind == TimelineRulerMarkKind.Measure
-                    ? TimelineRenderTheme.GridMajor
-                    : TimelineRenderTheme.GridMinor;
-                using (var pen = new Pen(color))
-                {
-                    graphics.DrawLine(pen, x, frame.Coordinates.RulerHeight, x, frame.CanvasBottom);
-                }
+                Pen pen = mark.Kind == TimelineRulerMarkKind.Measure ? _majorPen : _minorPen;
+                graphics.DrawLine(pen, x, frame.Coordinates.RulerHeight, x, frame.CanvasBottom);
             }
         }
 
-        private static void RenderQuantizeLines(Graphics graphics, TimelineFrame frame)
+        private void RenderQuantizeLines(Graphics graphics, TimelineFrame frame)
         {
             if (frame.TicksPerMeasure <= 0 || frame.QuantizeDivision <= 0)
             {
@@ -60,20 +70,17 @@ namespace DJMaxEditor.Controls.TimelineV2.Renderers
 
             double firstTick = Math.Floor(
                 frame.Viewport.VisibleTimeRange.StartTick / interval) * interval;
-            using (var pen = new Pen(Color.FromArgb(42, TimelineRenderTheme.GridMinor)))
+            for (double tick = firstTick;
+                tick <= frame.Viewport.VisibleTimeRange.EndTick;
+                tick += interval)
             {
-                for (double tick = firstTick;
-                    tick <= frame.Viewport.VisibleTimeRange.EndTick;
-                    tick += interval)
-                {
-                    int x = (int)frame.Viewport.ScreenXAtTick(tick);
-                    graphics.DrawLine(
-                        pen,
-                        x,
-                        frame.Coordinates.RulerHeight,
-                        x,
-                        frame.CanvasBottom);
-                }
+                int x = (int)frame.Viewport.ScreenXAtTick(tick);
+                graphics.DrawLine(
+                    _quantizePen,
+                    x,
+                    frame.Coordinates.RulerHeight,
+                    x,
+                    frame.CanvasBottom);
             }
         }
     }

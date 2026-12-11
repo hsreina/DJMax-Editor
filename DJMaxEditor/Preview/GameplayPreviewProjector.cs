@@ -203,6 +203,10 @@ namespace DJMaxEditor.Preview
     {
         private readonly ushort _ticksPerMeasure;
         private readonly int _beatsPerScan;
+        private readonly List<ProjectedGameplayNote> _notesList;
+        private readonly bool _isSortedByPulse;
+        private readonly int _maxExtendPulses;
+        private readonly double _maxHitFlashLife;
 
         internal GameplayPreviewProjection(
             GameplayPreviewProfile profile,
@@ -247,8 +251,47 @@ namespace DJMaxEditor.Preview
                 ? (BeatsPerScan * 60.0) / tempo
                 : 0.0;
             ScrollDirection = scrollDirection;
-            Notes = new List<ProjectedGameplayNote>(notes).AsReadOnly();
+            _notesList = new List<ProjectedGameplayNote>(notes);
+            Notes = _notesList.AsReadOnly();
             Diagnostics = new List<string>(diagnostics).AsReadOnly();
+
+            bool sorted = true;
+            int prevPulse = int.MinValue;
+            int maxExtend = 0;
+            double maxFlashLife = 0.0;
+            for (int i = 0; i < _notesList.Count; i++)
+            {
+                ProjectedGameplayNote n = _notesList[i];
+                if (n.Pulse < prevPulse)
+                {
+                    sorted = false;
+                }
+                prevPulse = n.Pulse;
+
+                if (GameplayPreviewNoteKinds.HasHoldTrail(n.Kind) && n.DurationPulse > maxExtend)
+                {
+                    maxExtend = n.DurationPulse;
+                }
+                if (n.ResolveThroughPulse > n.Pulse)
+                {
+                    int resolveExtend = n.ResolveThroughPulse - n.Pulse;
+                    if (resolveExtend > maxExtend)
+                    {
+                        maxExtend = resolveExtend;
+                    }
+                }
+                if (profile == GameplayPreviewProfile.Technika)
+                {
+                    double life = TechnikaHitEffectProfile.For(n.Kind).Life;
+                    if (life > maxFlashLife)
+                    {
+                        maxFlashLife = life;
+                    }
+                }
+            }
+            _isSortedByPulse = sorted;
+            _maxExtendPulses = maxExtend;
+            _maxHitFlashLife = maxFlashLife;
         }
 
         public GameplayPreviewProfile Profile { get; private set; }
@@ -299,7 +342,19 @@ namespace DJMaxEditor.Preview
         /// </summary>
         public GameplayPreviewFrame CreateRenderableFrame(int currentTick, double scrollSpeed)
         {
-            return CreateFrame(currentTick, true, scrollSpeed);
+            return CreateFrame(currentTick, currentTick, true, scrollSpeed);
+        }
+
+        /// <summary>
+        /// High-refresh-rate variant accepting a sub-tick floating position so the scanline
+        /// and approach animations sweep smoothly at 144/240 Hz without integer tick stepping.
+        /// </summary>
+        public GameplayPreviewFrame CreateRenderableFrameExact(
+            double exactTick,
+            int displayTick,
+            double scrollSpeed)
+        {
+            return CreateFrame(exactTick, displayTick, true, scrollSpeed);
         }
 
         private GameplayPreviewFrame CreateFrame(
@@ -307,11 +362,21 @@ namespace DJMaxEditor.Preview
             bool renderableOnly,
             double scrollSpeed)
         {
+            return CreateFrame(currentTick, currentTick, renderableOnly, scrollSpeed);
+        }
+
+        private GameplayPreviewFrame CreateFrame(
+            double exactTick,
+            int currentTick,
+            bool renderableOnly,
+            double scrollSpeed)
+        {
             int ticks = Math.Max(1, (int)_ticksPerMeasure);
-            double currentScan = Profile == GameplayPreviewProfile.Technika
-                ? (4.0 * currentTick) / (ticks * Math.Max(1, _beatsPerScan))
-                : currentTick / (double)ticks;
-            if (renderableOnly && Profile == GameplayPreviewProfile.Technika)
+            bool isTechnika = Profile == GameplayPreviewProfile.Technika;
+            double currentScan = isTechnika
+                ? (4.0 * exactTick) / (ticks * Math.Max(1, _beatsPerScan))
+                : exactTick / ticks;
+            if (renderableOnly && isTechnika)
             {
                 // Scroll speed drives the sweep: the scan position advances at this
                 // many times the musical rate. Notes never move - their scan index,
@@ -320,69 +385,71 @@ namespace DJMaxEditor.Preview
             }
             int currentIntScan = (int)Math.Floor(currentScan);
             double currentPhase = currentScan - currentIntScan;
-            var notes = new List<ProjectedGameplayNote>(Notes.Count);
+            int totalNotes = _notesList.Count;
+            var notes = new List<ProjectedGameplayNote>(
+                renderableOnly ? Math.Min(totalNotes, 64) : totalNotes);
 
-            foreach (ProjectedGameplayNote topology in Notes)
+            double hitFlashScans = isTechnika
+                ? TechnikaHitFlash.ScansFor(ScanSeconds)
+                : 0.0;
+            double pulsesPerScan = 240.0 * Math.Max(1, _beatsPerScan);
+
+            int startIndex = 0;
+            double maxHeadPulse = double.PositiveInfinity;
+            if (renderableOnly && isTechnika && _isSortedByPulse && totalNotes > 32)
             {
-                if (Profile == GameplayPreviewProfile.Technika)
+                double minHeadPulse = ((currentIntScan - (hitFlashScans * _maxHitFlashLife)) * pulsesPerScan)
+                    - _maxExtendPulses - 1.0;
+                maxHeadPulse = (currentIntScan + 2) * pulsesPerScan;
+                startIndex = LowerBoundByPulse(minHeadPulse);
+            }
+
+            for (int i = startIndex; i < totalNotes; i++)
+            {
+                ProjectedGameplayNote topology = _notesList[i];
+                if (isTechnika)
                 {
-                    double pulsesPerScan = 240.0 * Math.Max(1, _beatsPerScan);
+                    if (topology.Pulse >= maxHeadPulse)
+                    {
+                        break;
+                    }
+
                     double headFloatScan = topology.Pulse / pulsesPerScan;
-                    double tailFloatScan = GameplayPreviewNoteKinds.HasHoldTrail(topology.Kind)
-                        ? (topology.Pulse + topology.DurationPulse) / pulsesPerScan
-                        : headFloatScan;
-
-                    if (renderableOnly && !IsInRenderableWindow(
-                            currentIntScan, headFloatScan, tailFloatScan))
-                    {
-                        continue;
-                    }
-                }
-                else if (renderableOnly)
-                {
-                    // Generic rendering maps two measures around the playhead into
-                    // the viewport, so notes outside that range cannot contribute
-                    // pixels.
-                    if (Math.Abs(topology.Source.Tick - currentTick) > ticks * 2)
-                    {
-                        continue;
-                    }
-                }
-
-                ProjectedGameplayNote note = topology.Copy();
-                if (Profile == GameplayPreviewProfile.Technika)
-                {
-                    double pulsesPerScan = 240.0 * Math.Max(1, _beatsPerScan);
-                    // Only a hold answers for its tail: every note carries a keysound-length
-                    // duration, so reading the raw tail for a tap would keep it lit behind
-                    // the sweep until its sample "ends". A tap is Resolved the instant the
-                    // sweep clears its head — except a RepeatHead, whose ResolveThroughPulse
-                    // reaches the last tick of its series so the head stays until the run ends.
-                    double noteFloatScan = topology.Pulse / pulsesPerScan;
                     double endFloatScan = GameplayPreviewNoteKinds.HasHoldTrail(topology.Kind)
                         ? (topology.Pulse + topology.DurationPulse) / pulsesPerScan
-                        : noteFloatScan;
+                        : headFloatScan;
                     if (topology.ResolveThroughPulse > topology.Pulse)
                     {
                         endFloatScan = Math.Max(
                             endFloatScan,
                             topology.ResolveThroughPulse / pulsesPerScan);
                     }
-                    double distance = currentScan - noteFloatScan;
+                    double tailFloatScan = endFloatScan;
+                    if (hitFlashScans > 0.0)
+                    {
+                        double flashLife = hitFlashScans *
+                            TechnikaHitEffectProfile.For(topology.Kind).Life;
+                        if (flashLife > 0.0)
+                        {
+                            tailFloatScan = Math.Max(tailFloatScan, headFloatScan + flashLife);
+                        }
+                    }
+
+                    if (renderableOnly && !IsInRenderableWindow(
+                            currentIntScan, headFloatScan, tailFloatScan))
+                    {
+                        continue;
+                    }
+
+                    ProjectedGameplayNote note = topology.Copy();
+                    double distance = currentScan - headFloatScan;
 
                     if (currentScan > endFloatScan)
                     {
-                        // Resolved the moment the sweep is past it, not at the end of the
-                        // scan it sits in - the end-of-scan test left every note the line
-                        // had already crossed sitting on the field at full brightness until
-                        // the handover.
                         note.State = GameplayPreviewNoteState.Resolved;
                     }
                     else if (topology.ScanIndex < currentIntScan)
                     {
-                        // Head behind, tail still ahead: a hold spanning into this scan or
-                        // the next. It is still being played, so Active - the renderer draws
-                        // the visible scans' worth of its body and skips the head it passed.
                         note.State = GameplayPreviewNoteState.Active;
                     }
                     else if (topology.ScanIndex == currentIntScan)
@@ -400,29 +467,53 @@ namespace DJMaxEditor.Preview
                         note.State = GameplayPreviewNoteState.Inactive;
                     }
 
-                    // The approach glow measures from the (possibly sped-up) sweep,
-                    // so it fires as the faster line closes on the note.
                     note.ApproachScanDistance = distance;
                     note.ApproachVisible = distance >= -0.5 && distance <= 0;
                     note.ApproachProgress = note.ApproachVisible
                         ? Math.Max(0, Math.Min(1, (distance + 0.5) / 0.5))
                         : 0;
+                    notes.Add(note);
                 }
                 else
                 {
-                    int distance = note.Source.Tick - currentTick;
+                    double distance = topology.Source.Tick - exactTick;
+                    if (renderableOnly && Math.Abs(distance) > ticks * 2)
+                    {
+                        continue;
+                    }
+
+                    ProjectedGameplayNote note = topology.Copy();
                     note.State = Math.Abs(distance) <= Math.Max(1, ticks / 16)
                         ? GameplayPreviewNoteState.Active
                         : distance < 0
                             ? GameplayPreviewNoteState.Resolved
                             : GameplayPreviewNoteState.Prepare;
                     note.X = Math.Max(0.05, Math.Min(0.95,
-                        0.5 + (distance / (double)(ticks * 2))));
+                        0.5 + (distance / (ticks * 2.0))));
+                    notes.Add(note);
                 }
-                notes.Add(note);
             }
 
             return new GameplayPreviewFrame(currentTick, currentScan, notes.AsReadOnly());
+        }
+
+        private int LowerBoundByPulse(double minPulse)
+        {
+            int low = 0;
+            int high = _notesList.Count;
+            while (low < high)
+            {
+                int mid = low + ((high - low) >> 1);
+                if (_notesList[mid].Pulse < minPulse)
+                {
+                    low = mid + 1;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+            return low;
         }
 
         private bool IsInRenderableWindow(
@@ -836,7 +927,7 @@ namespace DJMaxEditor.Preview
 
             for (int lane = 0; lane < openByLane.Length; lane++)
             {
-                if (openByLane[lane])
+                if (openByLane[lane] && !endSeenByLane[lane])
                 {
                     diagnostics.Add("Unclosed repeat series on lane " + lane + ".");
                 }

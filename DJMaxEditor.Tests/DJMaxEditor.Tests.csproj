@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Headless console test harness for the DJMax Editor format/detection/parse work.
-    It references the already-built main assembly (DJMaxEditor.exe) so it exercises the real,
-    registered code paths. It targets net461/x86 to match the editor's runtime exactly.
-    Run: build the main project first, then build+run this. Exit code == number of failed tests.
+    Headless console test harness for the DJMax Editor format/detection/parse/UI work.
+    It references the main DJMaxEditor project directly so Debug and Release runs always
+    exercise the freshly built assembly. Targets net48/x86 to match the editor runtime.
+    Exit code == number of failed tests.
   -->
 
   <PropertyGroup>
@@ -13,22 +13,17 @@
     <PlatformTarget>x86</PlatformTarget>
     <AssemblyName>DJMaxEditor.Tests</AssemblyName>
     <RootNamespace>DJMaxEditor.Tests</RootNamespace>
-    <EditorAssemblyPath Condition="'$(EditorAssemblyPath)' == '' and Exists('..\DJMaxEditor\bin\Release\DJMaxEditor.exe')">..\DJMaxEditor\bin\Release\DJMaxEditor.exe</EditorAssemblyPath>
-    <EditorAssemblyPath Condition="'$(EditorAssemblyPath)' == '' and Exists('..\DJMaxEditor\bin\Debug\DJMaxEditor.exe')">..\DJMaxEditor\bin\Debug\DJMaxEditor.exe</EditorAssemblyPath>
-    <EditorAssemblyPath Condition="'$(EditorAssemblyPath)' == ''">..\DJMaxEditor\bin\Release\DJMaxEditor.exe</EditorAssemblyPath>
     <LangVersion>7.3</LangVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <AssemblyTitle>DJMaxEditor.Tests</AssemblyTitle>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DJMaxEditor.Core\DJMaxEditor.Core.csproj" />
-    <Reference Include="DJMaxEditor">
-      <HintPath>$(EditorAssemblyPath)</HintPath>
-      <Private>true</Private>
-    </Reference>
+    <ProjectReference Include="..\DJMaxEditor\DJMaxEditor.csproj" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
 

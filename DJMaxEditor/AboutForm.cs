@@ -15,22 +15,14 @@ namespace DJMaxEditor {
         public AboutForm() {
             InitializeComponent();
 
-            //label1.Parent = label2.Parent = pictureBox1;
-            //label1.BackColor = label2.BackColor = Color.Transparent;
-
-            var version = Assembly.GetEntryAssembly().GetName().Version;
+            Assembly assembly = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
+            Version version = assembly?.GetName()?.Version ?? new Version(1, 0, 0, 0);
 
             var buildDateTime = new DateTime(2000, 1, 1).Add(new TimeSpan(
-            TimeSpan.TicksPerDay * version.Build + // days since 1 January 2000
-            TimeSpan.TicksPerSecond * 2 * version.Revision)); // seconds since midnight, (multiply by 2 to get original)
+                TimeSpan.TicksPerDay * Math.Max(0, version.Build) +
+                TimeSpan.TicksPerSecond * 2L * Math.Max(0, version.Revision)));
 
             label1.Text = "DJMax Editor - build " + buildDateTime.ToString();
-
-            System.Reflection.Assembly assembly = System.Reflection.Assembly.GetExecutingAssembly();
-            FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(assembly.Location);
-
-            //this.label3.Text = String.Format("Version {0}", version.ToString());
-
         }
 
         private void button1_Click(object sender, EventArgs e) {
@@ -47,7 +39,18 @@ namespace DJMaxEditor {
 
         private void linkLabel1_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
-            Process.Start(@"https://github.com/hsreina/DJMax-editor");
+            try
+            {
+                using (Process.Start(new ProcessStartInfo(@"https://github.com/hsreina/DJMax-editor")
+                {
+                    UseShellExecute = true
+                }))
+                {
+                }
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 }

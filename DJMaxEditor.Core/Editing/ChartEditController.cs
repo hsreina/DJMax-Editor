@@ -73,7 +73,7 @@ namespace DJMaxEditor.Editor
 
         public EventData CreateEvent(EventData template, uint trackIndex, int virtualTick)
         {
-            if (!_document.Capabilities.CanEdit ||
+            if (!CanEditDocument() ||
                 template == null ||
                 virtualTick < 0 ||
                 trackIndex >= _document.Model.Tracks.Count)
@@ -199,7 +199,10 @@ namespace DJMaxEditor.Editor
 
         public bool SetSelectionTempo(float tempo)
         {
-            if (!CanMutateSelection())
+            if (!CanMutateSelection() ||
+                float.IsNaN(tempo) ||
+                float.IsInfinity(tempo) ||
+                tempo <= 0f)
             {
                 return false;
             }
@@ -320,7 +323,12 @@ namespace DJMaxEditor.Editor
 
         internal bool AddEvents(IEnumerable<EventData> events)
         {
-            if (!_document.Capabilities.CanEdit || events == null)
+            return AddEvents(events, null);
+        }
+
+        internal bool AddEvents(IEnumerable<EventData> events, List<InstrumentData> addedInstruments)
+        {
+            if (!CanEditDocument() || events == null)
             {
                 return false;
             }
@@ -341,14 +349,19 @@ namespace DJMaxEditor.Editor
                 return false;
             }
 
-            _undo.ExecAction(new AddEventAction(_document.Model, additions));
+            _undo.ExecAction(new AddEventAction(_document.Model, additions, addedInstruments));
             _document.Selection.Replace(additions);
             return true;
         }
 
+        private bool CanEditDocument()
+        {
+            return DocumentMutationGuard.CanMutate(_document.Model, true, out _);
+        }
+
         private bool CanMutateSelection()
         {
-            return _document.Capabilities.CanEdit &&
+            return CanEditDocument() &&
                 _document.Selection.Count > 0;
         }
     }

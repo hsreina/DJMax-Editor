@@ -74,7 +74,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
                     num2x = vx;
                 }
 
-                DrawString(g, text, m_infoFont2, brush, num2x + 40, trackY + height - 50);
+                DrawString(g, text, InfoFont2, brush, num2x + 40, trackY + height - 50);
             }
         }
 
@@ -82,8 +82,6 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
         {
             return new KeyValuePair<string, EventData>(name, eventData);
         }
-
-        private Font m_infoFont2 = new Font("Tahoma", 20, FontStyle.Bold);
 
         public DisplayMode m_displayMode { get; protected set; }
 

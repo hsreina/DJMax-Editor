@@ -109,6 +109,10 @@ namespace DJMaxEditor.Preview
         /// with room to spare, and stops a mistaken pick from walking a whole drive.</summary>
         private const int MainGameSearchDepth = 8;
 
+        private static readonly object InstalledProbeLock = new object();
+        private static bool _installedProbeCompleted;
+        private static string _cachedInstalledTechnika3Root;
+
         /// <summary>Builds the catalog against the persisted user setting.</summary>
         public static IList<TechnikaSpriteStyle> Build()
         {
@@ -232,7 +236,21 @@ namespace DJMaxEditor.Preview
                     return null;
                 }
 
-                string current = Path.GetFullPath(path);
+                string full = Path.GetFullPath(path);
+                // Also descend into Resource\MainGame or MainGame when the user picks
+                // an unpacked Technika 3 root or its Resource folder directly.
+                string childMainGame = Path.Combine(full, MainGameFolder);
+                if (LooksLikeMainGame(childMainGame))
+                {
+                    return childMainGame;
+                }
+                string nestedMainGame = Path.Combine(full, MainGameResource, MainGameFolder);
+                if (LooksLikeMainGame(nestedMainGame))
+                {
+                    return nestedMainGame;
+                }
+
+                string current = full;
                 for (int depth = 0; depth < MainGameSearchDepth && current != null; depth++)
                 {
                     if (LooksLikeMainGame(current))
@@ -320,10 +338,37 @@ namespace DJMaxEditor.Preview
         /// </summary>
         private static string ProbeInstalledTechnika3()
         {
-            string[] drives;
+            lock (InstalledProbeLock)
+            {
+                if (_installedProbeCompleted)
+                {
+                    if (_cachedInstalledTechnika3Root != null &&
+                        Directory.Exists(_cachedInstalledTechnika3Root))
+                    {
+                        return _cachedInstalledTechnika3Root;
+                    }
+                    if (_cachedInstalledTechnika3Root == null)
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            string found = ProbeFixedDrivesForTechnika3();
+            lock (InstalledProbeLock)
+            {
+                _cachedInstalledTechnika3Root = found;
+                _installedProbeCompleted = true;
+            }
+            return found;
+        }
+
+        private static string ProbeFixedDrivesForTechnika3()
+        {
+            DriveInfo[] drives;
             try
             {
-                drives = Directory.GetLogicalDrives();
+                drives = DriveInfo.GetDrives();
             }
             catch (IOException)
             {
@@ -334,9 +379,27 @@ namespace DJMaxEditor.Preview
                 return null;
             }
 
-            foreach (string drive in drives)
+            foreach (DriveInfo drive in drives)
             {
-                string common = Path.Combine(drive, "SteamLibrary", "steamapps", "common");
+                string rootPath;
+                try
+                {
+                    if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                    {
+                        continue;
+                    }
+                    rootPath = drive.RootDirectory.FullName;
+                }
+                catch (IOException)
+                {
+                    continue;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                string common = Path.Combine(rootPath, "SteamLibrary", "steamapps", "common");
                 string[] installs;
                 try
                 {

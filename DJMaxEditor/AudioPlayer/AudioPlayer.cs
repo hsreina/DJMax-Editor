@@ -1,6 +1,8 @@
+using System;
+
 namespace DJMaxEditor
 {
-    public interface IAudioPlayer
+    public interface IAudioPlayer : IDisposable
     {
         bool LoadSound(uint index, string name, int mode = 0);
 
@@ -33,5 +35,7 @@ namespace DJMaxEditor
         void MarkSoundContextLoaded(string key);
 
         void ReleaseSoundContext(string key);
+
+        void RenameSoundContext(string oldKey, string newKey);
     }
 }

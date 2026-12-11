@@ -1,9 +1,10 @@
+using System;
 using DJMaxEditor.Controls.Editor;
 using System.Drawing;
 
 namespace DJMaxEditor 
 {
-    internal class ProgressBar 
+    internal class ProgressBar : IDisposable
     {
         /// <summary>
         /// Current position, in virtual ticks at sub-tick precision: the playhead line is
@@ -19,7 +20,6 @@ namespace DJMaxEditor
         public ProgressBar()
         {
             m_brush1 = new SolidBrush(Color.FromArgb(255, 255, 38, 38));
-            m__rect = new Rectangle(0, 0, 0, 0);
             Position = 0;
             Width = 3;
         }
@@ -31,6 +31,10 @@ namespace DJMaxEditor
         /// <param name="viewablePixels"></param>
         public void Render(GraphicsWrapper g, Rectangle viewablePixels)
         {
+            if (m_brush1 == null)
+            {
+                return;
+            }
             g.FillRectangle(m_brush1, new RectangleF(
                 (float)(Position - (Width / 2.0)),
                 viewablePixels.Y,
@@ -38,14 +42,18 @@ namespace DJMaxEditor
                 viewablePixels.Height));
         }
 
+        public void Dispose()
+        {
+            if (m_brush1 != null)
+            {
+                m_brush1.Dispose();
+                m_brush1 = null;
+            }
+        }
+
         /// <summary>
         /// The brush to track the ProgressBar
         /// </summary>
-        private readonly Brush m_brush1;
-
-        /// <summary>
-        /// Rectangle of the ProgressBar
-        /// </summary>
-        private readonly Rectangle m__rect;
+        private Brush m_brush1;
     }
 }

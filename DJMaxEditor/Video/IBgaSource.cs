@@ -64,9 +64,11 @@ namespace DJMaxEditor.Video
             get { return Pixels != null && Timestamp != TimeSpan.MinValue; }
         }
 
+        public const int MaxDimension = 16384;
+
         public void Resize(int width, int height)
         {
-            if (width <= 0 || height <= 0)
+            if (width <= 0 || height <= 0 || width > MaxDimension || height > MaxDimension)
             {
                 return;
             }
@@ -76,10 +78,23 @@ namespace DJMaxEditor.Video
                 return;
             }
 
+            int nextStride;
+            int nextByteCount;
+            try
+            {
+                nextStride = checked(width * 4);
+                nextByteCount = checked(nextStride * height);
+            }
+            catch (OverflowException)
+            {
+                return;
+            }
+
+            byte[] nextPixels = new byte[nextByteCount];
             Width = width;
             Height = height;
-            Stride = width * 4;
-            Pixels = new byte[Stride * height];
+            Stride = nextStride;
+            Pixels = nextPixels;
             Timestamp = TimeSpan.MinValue;
         }
 

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Threading;
 using FMODEX;
 
@@ -7,8 +8,25 @@ class FmodLoadTest
 {
     static int Main(string[] args)
     {
+        if (args == null || args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: FmodLoadTest.exe <audio_dir> <filelist_utf8.txt>");
+            return 2;
+        }
+
         string dir = args[0];
-        var files = File.ReadAllLines(args[1]); // list of ogg file names to test
+        if (!Directory.Exists(dir))
+        {
+            Console.Error.WriteLine("Audio directory not found: " + dir);
+            return 2;
+        }
+        if (!File.Exists(args[1]))
+        {
+            Console.Error.WriteLine("File list not found: " + args[1]);
+            return 2;
+        }
+
+        var files = File.ReadAllLines(args[1], Encoding.UTF8); // list of ogg file names to test
 
         FMODEX.System system = null;
         ERRCHECK(Factory.System_Create(ref system));
@@ -29,9 +47,15 @@ class FmodLoadTest
         ERRCHECK(system.init(256, INITFLAGS.NORMAL, (IntPtr)null));
 
         int fail = 0;
-        foreach (var f in files)
+        foreach (var rawLine in files)
         {
-            string path = Path.Combine(dir, f.Trim());
+            string f = rawLine == null ? string.Empty : rawLine.Trim();
+            if (f.Length == 0)
+            {
+                continue;
+            }
+
+            string path = Path.Combine(dir, f);
             FMODEX.Sound sound = null;
             RESULT r = system.createSound(
                 path,
@@ -52,22 +76,32 @@ class FmodLoadTest
             Console.WriteLine("{0,-18} {1} ({2})", f, status, len);
 
             // try actually playing it for real (decode path)
-            if (r == RESULT.OK)
+            if (r == RESULT.OK && sound != null)
             {
                 Channel chan = null;
-                RESULT pr = system.playSound(CHANNELINDEX.FREE, sound, false, ref chan);
-                if (pr != RESULT.OK)
+                try
                 {
-                    Console.WriteLine("   playSound FAIL: " + pr);
-                    fail++;
+                    RESULT pr = system.playSound(CHANNELINDEX.FREE, sound, false, ref chan);
+                    if (pr != RESULT.OK)
+                    {
+                        Console.WriteLine("   playSound FAIL: " + pr);
+                        fail++;
+                    }
+                    else
+                    {
+                        Thread.Sleep(120);
+                        bool playing = false;
+                        if (chan != null && chan.getPaused(ref playing) != RESULT.OK) { }
+                    }
                 }
-                else
+                finally
                 {
-                    Thread.Sleep(120);
-                    bool playing = false;
-                    if (chan.getPaused(ref playing) != RESULT.OK) { }
+                    if (chan != null)
+                    {
+                        chan.stop();
+                    }
+                    sound.release();
                 }
-                sound.release();
             }
         }
         system.update();

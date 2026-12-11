@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace DJMaxEditor.Video
 {
@@ -22,9 +24,17 @@ namespace DJMaxEditor.Video
             "DJMaxEditor", "bga-cache");
 
         private static readonly TimeSpan TranscodeTimeout = TimeSpan.FromMinutes(5);
+        private const int MaxSanitisedStemLength = 48;
+        private const int MaxStderrChars = 16 * 1024;
+        private const long MaxCacheBytes = 512L * 1024L * 1024L;
+        private const int MaxCacheFiles = 100;
 
         private static readonly string[] DiscoveryExtensions =
-            { ".mp4", ".bik", ".mkv", ".wmv", ".avi", ".mov" };
+            { ".mp4", ".bik", ".bik2", ".bk2", ".smk", ".mkv", ".wmv", ".avi", ".mov" };
+
+        private static readonly object FfmpegProbeLock = new object();
+        private static readonly ConcurrentDictionary<string, SemaphoreSlim> DestinationLocks =
+            new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
 
         private static string _ffmpegProbed;
         private static bool _ffmpegProbeDone;
@@ -32,17 +42,26 @@ namespace DJMaxEditor.Video
 
         public static string ExplicitFfmpegPath
         {
-            get { return _ffmpegOverride; }
+            get
+            {
+                lock (FfmpegProbeLock)
+                {
+                    return _ffmpegOverride;
+                }
+            }
             set
             {
                 string cleaned = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-                if (string.Equals(cleaned, _ffmpegOverride, StringComparison.OrdinalIgnoreCase))
+                lock (FfmpegProbeLock)
                 {
-                    return;
+                    if (string.Equals(cleaned, _ffmpegOverride, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                    _ffmpegOverride = cleaned;
+                    _ffmpegProbeDone = false;
+                    _ffmpegProbed = null;
                 }
-                _ffmpegOverride = cleaned;
-                _ffmpegProbeDone = false;
-                _ffmpegProbed = null;
             }
         }
 
@@ -167,12 +186,27 @@ namespace DJMaxEditor.Video
         /// </summary>
         internal static bool TryResolve(string path, out string playablePath, out string error)
         {
+            return TryResolve(path, out playablePath, out error, CancellationToken.None);
+        }
+
+        internal static bool TryResolve(
+            string path,
+            out string playablePath,
+            out string error,
+            CancellationToken cancellationToken)
+        {
             playablePath = path;
             error = null;
 
             if (!RequiresTranscode(path))
             {
                 return true;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                error = "cancelled";
+                return false;
             }
 
             if (!File.Exists(path))
@@ -186,9 +220,9 @@ namespace DJMaxEditor.Video
             {
                 error = Path.GetExtension(path).TrimStart('.').ToUpperInvariant() +
                     " video needs FFmpeg, " +
-                    (string.IsNullOrEmpty(_ffmpegOverride)
+                    (string.IsNullOrEmpty(ExplicitFfmpegPath)
                         ? "which was not found on PATH (place ffmpeg.exe beside the editor or on PATH)"
-                        : "and there is no file at the configured path");
+                        : "and there is no valid ffmpeg.exe at the configured path");
                 return false;
             }
 
@@ -203,58 +237,157 @@ namespace DJMaxEditor.Video
                 return false;
             }
 
-            if (File.Exists(cached) && new FileInfo(cached).Length > 0L)
+            if (IsValidCacheFile(cached))
             {
                 playablePath = cached;
                 return true;
             }
 
-            return Transcode(ffmpeg, path, cached, out playablePath, out error);
+            SemaphoreSlim gate = DestinationLocks.GetOrAdd(cached, _ => new SemaphoreSlim(1, 1));
+            try
+            {
+                gate.Wait(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                error = "cancelled";
+                return false;
+            }
+
+            try
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    error = "cancelled";
+                    return false;
+                }
+
+                if (IsValidCacheFile(cached))
+                {
+                    playablePath = cached;
+                    return true;
+                }
+
+                return Transcode(ffmpeg, path, cached, cancellationToken, out playablePath, out error);
+            }
+            finally
+            {
+                gate.Release();
+            }
         }
 
-        private static bool Transcode(string ffmpeg, string source, string destination,
-            out string playablePath, out string error)
+        private static bool IsValidCacheFile(string path)
+        {
+            try
+            {
+                return File.Exists(path) && new FileInfo(path).Length > 0L;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static bool Transcode(
+            string ffmpeg,
+            string source,
+            string destination,
+            CancellationToken cancellationToken,
+            out string playablePath,
+            out string error)
         {
             playablePath = source;
             error = null;
 
-            string partial = destination + ".part";
+            string partial = destination + "." + Guid.NewGuid().ToString("N") + ".part";
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                string destDir = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(destDir))
+                {
+                    Directory.CreateDirectory(destDir);
+                }
 
-                // net48 has no ArgumentList — build a quoted command line.
+                string fullSource = Path.GetFullPath(source);
+                string fullPartial = Path.GetFullPath(partial);
+
+                // Prefix input with file: so paths containing colons cannot be interpreted
+                // as FFmpeg protocols. Use full Windows CommandLineToArgvW quoting.
                 string arguments =
                     "-nostdin -hide_banner -loglevel error -y" +
-                    " -i " + Quote(source) +
+                    " -i " + Quote("file:" + fullSource) +
                     " -an -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p" +
-                    " -movflags +faststart -f mp4 " + Quote(partial);
+                    " -movflags +faststart -f mp4 " + Quote(fullPartial);
 
                 var startInfo = new ProcessStartInfo(ffmpeg, arguments)
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardError = true,
-                    RedirectStandardOutput = true,
+                    RedirectStandardOutput = false,
                 };
 
-                using (Process process = Process.Start(startInfo))
+                var stderrBuffer = new StringBuilder(512);
+                object stderrLock = new object();
+
+                using (Process process = new Process { StartInfo = startInfo })
                 {
-                    if (process == null)
+                    process.ErrorDataReceived += (sender, args) =>
+                    {
+                        if (args.Data == null)
+                        {
+                            return;
+                        }
+                        lock (stderrLock)
+                        {
+                            if (stderrBuffer.Length < MaxStderrChars)
+                            {
+                                stderrBuffer.AppendLine(args.Data);
+                            }
+                        }
+                    };
+
+                    if (!process.Start())
                     {
                         error = "FFmpeg did not start";
                         return false;
                     }
 
-                    string stderr = process.StandardError.ReadToEnd();
-                    process.StandardOutput.ReadToEnd();
+                    process.BeginErrorReadLine();
 
-                    if (!process.WaitForExit((int)TranscodeTimeout.TotalMilliseconds))
+                    Stopwatch timer = Stopwatch.StartNew();
+                    bool exited = false;
+                    while (timer.Elapsed < TranscodeTimeout)
+                    {
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            TryKill(process);
+                            error = "cancelled";
+                            return false;
+                        }
+
+                        if (process.WaitForExit(100))
+                        {
+                            exited = true;
+                            break;
+                        }
+                    }
+
+                    if (!exited)
                     {
                         TryKill(process);
                         error = "FFmpeg timed out after " +
                             TranscodeTimeout.TotalMinutes.ToString(CultureInfo.InvariantCulture) + " minutes";
                         return false;
+                    }
+
+                    // Flush remaining async stderr callbacks now that the process has exited.
+                    process.WaitForExit();
+
+                    string stderr;
+                    lock (stderrLock)
+                    {
+                        stderr = stderrBuffer.ToString();
                     }
 
                     if (process.ExitCode != 0)
@@ -272,9 +405,14 @@ namespace DJMaxEditor.Video
 
                 if (File.Exists(destination))
                 {
-                    File.Delete(destination);
+                    File.Replace(partial, destination, null);
                 }
-                File.Move(partial, destination);
+                else
+                {
+                    File.Move(partial, destination);
+                }
+
+                PruneCacheBestEffort(destination);
 
                 playablePath = destination;
                 return true;
@@ -290,13 +428,61 @@ namespace DJMaxEditor.Video
             }
         }
 
-        private static string Quote(string path)
+        internal static string Quote(string arg)
         {
-            if (string.IsNullOrEmpty(path))
+            if (arg == null)
             {
                 return "\"\"";
             }
-            return "\"" + path.Replace("\"", "\\\"") + "\"";
+
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\0' || c == '\r' || c == '\n')
+                {
+                    throw new ArgumentException("FFmpeg argument contains forbidden control characters.");
+                }
+            }
+
+            if (arg.Length == 0)
+            {
+                return "\"\"";
+            }
+
+            // Windows CommandLineToArgvW escaping: double backslashes before quotes and
+            // double trailing backslashes before the closing quote.
+            var sb = new StringBuilder(arg.Length + 8);
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes * 2);
+            }
+            sb.Append('"');
+            return sb.ToString();
         }
 
         private static string CachePathFor(string path)
@@ -331,54 +517,121 @@ namespace DJMaxEditor.Video
             }
 
             char[] invalid = Path.GetInvalidFileNameChars();
-            StringBuilder text = new StringBuilder(stem.Length);
+            StringBuilder text = new StringBuilder(Math.Min(stem.Length, MaxSanitisedStemLength));
             foreach (char character in stem)
             {
+                if (text.Length >= MaxSanitisedStemLength)
+                {
+                    break;
+                }
                 text.Append(Array.IndexOf(invalid, character) >= 0 ? '_' : character);
             }
 
             return text.ToString().Trim().TrimEnd('.');
         }
 
-        internal static string FindFfmpeg()
+        private static void PruneCacheBestEffort(string keepPath)
         {
-            if (_ffmpegProbeDone)
+            try
             {
-                return _ffmpegProbed;
-            }
+                if (!Directory.Exists(CacheRoot))
+                {
+                    return;
+                }
 
-            _ffmpegProbeDone = true;
-            _ffmpegProbed = ProbeFfmpeg();
-            return _ffmpegProbed;
+                var files = new DirectoryInfo(CacheRoot).GetFiles("*.mp4");
+                long totalBytes = 0;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    totalBytes += files[i].Length;
+                }
+
+                if (files.Length <= MaxCacheFiles && totalBytes <= MaxCacheBytes)
+                {
+                    return;
+                }
+
+                Array.Sort(files, (a, b) => a.LastAccessTimeUtc.CompareTo(b.LastAccessTimeUtc));
+                int remaining = files.Length;
+                for (int i = 0; i < files.Length && (remaining > MaxCacheFiles || totalBytes > MaxCacheBytes); i++)
+                {
+                    if (string.Equals(files[i].FullName, keepPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        long len = files[i].Length;
+                        files[i].Delete();
+                        totalBytes -= len;
+                        remaining--;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
-        private static string ProbeFfmpeg()
+        internal static string FindFfmpeg()
         {
-            string explicitPath = _ffmpegOverride;
+            lock (FfmpegProbeLock)
+            {
+                if (_ffmpegProbeDone)
+                {
+                    return _ffmpegProbed;
+                }
+
+                string probed = ProbeFfmpeg(_ffmpegOverride);
+                _ffmpegProbed = probed;
+                _ffmpegProbeDone = true;
+                return _ffmpegProbed;
+            }
+        }
+
+        private static bool IsValidFfmpegExecutable(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!Path.IsPathRooted(candidate))
+                {
+                    return false;
+                }
+                if (!string.Equals(Path.GetExtension(candidate), ".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                return File.Exists(candidate);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static string ProbeFfmpeg(string explicitPath)
+        {
             if (!string.IsNullOrEmpty(explicitPath))
             {
-                try
-                {
-                    return File.Exists(explicitPath) ? explicitPath : null;
-                }
-                catch (Exception)
-                {
-                    return null;
-                }
+                string trimmed = explicitPath.Trim().Trim('"');
+                return IsValidFfmpegExecutable(trimmed) ? trimmed : null;
             }
 
             List<string> candidates = new List<string>();
 
-            string pathVariable = Environment.GetEnvironmentVariable("PATH");
-            if (!string.IsNullOrEmpty(pathVariable))
+            // Prefer editor's own directory first to avoid PATH / CWD hijacking.
+            string ourFolder = Path.GetDirectoryName(typeof(BgaSourceResolver).Assembly.Location);
+            if (!string.IsNullOrEmpty(ourFolder))
             {
-                foreach (string directory in pathVariable.Split(Path.PathSeparator))
-                {
-                    if (!string.IsNullOrWhiteSpace(directory))
-                    {
-                        candidates.Add(Path.Combine(directory.Trim(), "ffmpeg.exe"));
-                    }
-                }
+                candidates.Add(Path.Combine(ourFolder, "ffmpeg.exe"));
             }
 
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -388,23 +641,42 @@ namespace DJMaxEditor.Video
             }
             candidates.Add(@"C:\ffmpeg\bin\ffmpeg.exe");
 
-            string ourFolder = Path.GetDirectoryName(typeof(BgaSourceResolver).Assembly.Location);
-            if (!string.IsNullOrEmpty(ourFolder))
+            string pathVariable = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathVariable))
             {
-                candidates.Add(Path.Combine(ourFolder, "ffmpeg.exe"));
+                foreach (string rawDirectory in pathVariable.Split(Path.PathSeparator))
+                {
+                    if (string.IsNullOrWhiteSpace(rawDirectory))
+                    {
+                        continue;
+                    }
+
+                    string directory = rawDirectory.Trim().Trim('"');
+                    if (string.IsNullOrWhiteSpace(directory))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        // Skip relative PATH entries (e.g. ".") to prevent CWD hijacking.
+                        if (!Path.IsPathRooted(directory))
+                        {
+                            continue;
+                        }
+                        candidates.Add(Path.Combine(directory, "ffmpeg.exe"));
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
             }
 
             foreach (string candidate in candidates)
             {
-                try
+                if (IsValidFfmpegExecutable(candidate))
                 {
-                    if (File.Exists(candidate))
-                    {
-                        return candidate;
-                    }
-                }
-                catch (Exception)
-                {
+                    return candidate;
                 }
             }
 
@@ -435,7 +707,10 @@ namespace DJMaxEditor.Video
         {
             try
             {
-                process.Kill();
+                if (!process.HasExited)
+                {
+                    process.Kill();
+                }
             }
             catch (Exception)
             {

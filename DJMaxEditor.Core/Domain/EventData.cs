@@ -38,13 +38,32 @@ namespace DJMaxEditor.DJMax
         public ushort Duration
         {
             get => (ushort)(VirtualDuration / VirtualTickSize);
-            set => VirtualDuration = (ushort)(value * VirtualTickSize);
+            set
+            {
+                int scaled = value * VirtualTickSize;
+                VirtualDuration = scaled >= ushort.MaxValue ? ushort.MaxValue : (ushort)scaled;
+            }
         }
 
         public int Tick
         {
             get => (VirtualTick / VirtualTickSize);
-            set => VirtualTick = (value * VirtualTickSize);
+            set
+            {
+                long scaled = (long)value * VirtualTickSize;
+                if (scaled < int.MinValue)
+                {
+                    VirtualTick = int.MinValue;
+                }
+                else if (scaled > int.MaxValue)
+                {
+                    VirtualTick = int.MaxValue;
+                }
+                else
+                {
+                    VirtualTick = (int)scaled;
+                }
+            }
         }
 
         public EventData()

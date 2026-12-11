@@ -5,7 +5,7 @@ using System.Drawing;
 
 namespace DJMaxEditor.Controls.Editor.Renderers
 {
-    internal class TracksRenderer
+    internal class TracksRenderer : IDisposable
     {
         public const int VirtualTrackheight = 120;
 
@@ -23,76 +23,130 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             m_trackRectangle = new Rectangle();
             m_oddTrackBrush = new SolidBrush(ColorScheme.oddTrackColor);
             m_evenTrackBrush = new SolidBrush(ColorScheme.evenTrackColor);
-            m_gridColor = new Pen(Color.FromArgb(
-                112,
-                UI.StudioDesignSystem.Border));
-            m_gridColorBeat = new Pen(Color.FromArgb(
-                176,
-                UI.StudioDesignSystem.PulseCyan));
+            // Pre-blend grid lines against the dark track background into opaque pens so
+            // grid rendering avoids per-pixel alpha compositing across the full viewport.
+            m_gridColor = new Pen(BlendOver(UI.StudioDesignSystem.Border, 112, ColorScheme.evenTrackColor));
+            m_gridColorBeat = new Pen(BlendOver(UI.StudioDesignSystem.PulseCyan, 176, ColorScheme.evenTrackColor));
             m_infoFont = UI.StudioDesignSystem.DisplayFont(16f);
             m_infoBrush = new SolidBrush(UI.StudioDesignSystem.Frost);
         }
 
-        public void RenderTracskList(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, int beatSize, int blockSize, int virtualMaxTick, Rectangle drawableZone)
+        private static Color BlendOver(Color fg, int alpha, Color bg)
+        {
+            int inv = 255 - alpha;
+            int r = (fg.R * alpha + bg.R * inv) / 255;
+            int g = (fg.G * alpha + bg.G * inv) / 255;
+            int b = (fg.B * alpha + bg.B * inv) / 255;
+            return Color.FromArgb(255, r, g, b);
+        }
+
+        public void RenderTracskList(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, int beatSize, int blockSize, int virtualMaxTick, Rectangle drawableZone, Rectangle? dirtyBounds = null)
+        {
+            RenderTrackBackgroundAndGrid(g, tracksList, bounds, beatSize, blockSize, virtualMaxTick, drawableZone, dirtyBounds);
+            RenderTrackChrome(g, tracksList, bounds, drawableZone, dirtyBounds);
+        }
+
+        public void RenderTrackBackgroundAndGrid(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, int beatSize, int blockSize, int virtualMaxTick, Rectangle drawableZone, Rectangle? dirtyBounds = null)
         {
             var phaseWatch = System.Diagnostics.Stopwatch.StartNew();
 
-            // Default color used for even tracks
-            g.FillRectangle(m_evenTrackBrush, bounds);
-
             var trackRectangle = m_trackRectangle;
             var virtualTrackheight = VirtualTrackheight;
+            Rectangle fillBounds = dirtyBounds ?? bounds;
+            int fillX = fillBounds.X;
+            int fillY = fillBounds.Y;
+            int fillWidth = fillBounds.Width;
+            int fillHeight = fillBounds.Height;
+            int fillRight = fillBounds.Right;
+            int fillBottom = fillBounds.Bottom;
+
+            // Single-pass opaque row fills (avoid painting even over the whole screen and
+            // then repainting every odd track on top).
+            int maxTrackBottom = fillY;
+            int minTrackTop = fillBottom;
+            int leftMarginEnd = Math.Min(fillRight, drawableZone.X);
+            if (leftMarginEnd > fillX)
+            {
+                g.FillRectangle(m_evenTrackBrush, fillX, fillY, leftMarginEnd - fillX, fillHeight);
+            }
+            int rightMarginStart = Math.Max(fillX, drawableZone.Right);
+            if (rightMarginStart < fillRight)
+            {
+                g.FillRectangle(m_evenTrackBrush, rightMarginStart, fillY, fillRight - rightMarginStart, fillHeight);
+            }
 
             foreach (var track in tracksList)
             {
                 int trackIndex = (int)track.Idx;
-                int trackX = trackRectangle.X = drawableZone.X;
-                int trackY = trackRectangle.Y = trackIndex * virtualTrackheight;
-                int trackWidth = trackRectangle.Width = drawableZone.Width;
-                int trackHeight = trackRectangle.Height = virtualTrackheight;
+                trackRectangle.X = drawableZone.X;
+                trackRectangle.Y = trackIndex * virtualTrackheight;
+                trackRectangle.Width = drawableZone.Width;
+                trackRectangle.Height = virtualTrackheight;
 
-                var viewableTrackRectangle = Rectangle.Intersect(trackRectangle, bounds);
+                var viewableTrackRectangle = Rectangle.Intersect(trackRectangle, fillBounds);
                 if (viewableTrackRectangle.IsEmpty)
                 {
                     continue;
                 }
 
-                var isOddTrack = (trackIndex & 1) == 1;
-                if (isOddTrack)
+                if (viewableTrackRectangle.Top < minTrackTop) minTrackTop = viewableTrackRectangle.Top;
+                if (viewableTrackRectangle.Bottom > maxTrackBottom) maxTrackBottom = viewableTrackRectangle.Bottom;
+
+                Brush rowBrush = (trackIndex & 1) == 1 ? m_oddTrackBrush : m_evenTrackBrush;
+                g.FillRectangle(rowBrush, viewableTrackRectangle);
+            }
+
+            if (minTrackTop > fillY && minTrackTop < fillBottom)
+            {
+                g.FillRectangle(m_evenTrackBrush, fillX, fillY, fillWidth, minTrackTop - fillY);
+            }
+            if (maxTrackBottom < fillBottom)
+            {
+                int trailY = Math.Max(fillY, maxTrackBottom);
+                g.FillRectangle(m_evenTrackBrush, fillX, trailY, fillWidth, fillBottom - trailY);
+            }
+
+            blockSize = Math.Max(1, blockSize);
+            beatSize = Math.Max(1, beatSize);
+
+            // Skip sub-4px crowded block lines when zoomed far out; draw crisp 1px lines
+            // instead of 4-edge rectangles, limited to the dirty horizontal span.
+            float scaleX = g.DeviceScaleX;
+            if (blockSize * scaleX >= 3.5f)
+            {
+                int blockFrom = (int)Math.Floor((double)fillX / blockSize) * blockSize;
+                if (blockFrom < fillX) blockFrom += blockSize;
+                var blockColor = m_gridColor;
+                for (int i = blockFrom; i <= fillRight; i += blockSize)
                 {
-                    g.FillRectangle(
-                        m_oddTrackBrush,
-                        viewableTrackRectangle
-                    );
+                    g.DrawLine(blockColor, i, fillY, i, fillBottom);
                 }
             }
 
-            int boundsX = bounds.X;
-            var boundsY = bounds.Y;
-            var boundsWidth = bounds.Width;
-            var boundsHeight = bounds.Height;
-
-            var blocksCount = boundsWidth / blockSize;
-            var blockFrom = ((boundsX / blockSize) + 1) * blockSize;
-            var blockTo = blockFrom + boundsWidth;
-            var blockColor = m_gridColor;
-            for (int i = blockFrom; i < blockTo; i += blockSize)
-            {                
-                g.DrawRectangle(blockColor, i, boundsY, 1, boundsHeight);
-            }
-
-            var beatsCount = boundsWidth / beatSize;
-            var beatFrom = ((boundsX / beatSize) + 1) * beatSize;
-            var beatTo = beatFrom + boundsWidth;
-            var beatColor = m_gridColorBeat;
-            for (int i = beatFrom; i < beatTo; i += beatSize)
+            if (beatSize * scaleX >= 2.0f)
             {
-                g.DrawRectangle(beatColor, i, boundsY, 1, boundsHeight);
+                int beatFrom = (int)Math.Floor((double)fillX / beatSize) * beatSize;
+                if (beatFrom < fillX) beatFrom += beatSize;
+                var beatColor = m_gridColorBeat;
+                for (int i = beatFrom; i <= fillRight; i += beatSize)
+                {
+                    g.DrawLine(beatColor, i, fillY, i, fillBottom);
+                }
             }
 
             phaseWatch.Stop();
             DebugFillMs += phaseWatch.Elapsed.TotalMilliseconds;
-            phaseWatch.Restart();
+        }
+
+        public void RenderTrackChrome(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, Rectangle drawableZone, Rectangle? dirtyBounds = null)
+        {
+            var phaseWatch = System.Diagnostics.Stopwatch.StartNew();
+            var trackRectangle = m_trackRectangle;
+            var virtualTrackheight = VirtualTrackheight;
+            Rectangle fillBounds = dirtyBounds ?? bounds;
+            int boundsX = bounds.X;
+            int boundsY = bounds.Y;
+            bool drawLeftLabels = fillBounds.X <= boundsX + 600;
 
             foreach (var track in tracksList)
             {
@@ -108,28 +162,28 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                     continue;
                 }
 
-                // Events are drawn separately, in device space (see
-                // RenderTrackEvents) - keeping the per-note blits on GDI+'s fast
-                // path is what keeps dense-chart playback at frame rate.
-                int trackNamePosX = viewableTrackRectangle.X;
-                int trackNamePosY = trackY;
-
-                if (trackNamePosX < boundsX)
+                if (drawLeftLabels)
                 {
-                    trackNamePosX = boundsX;
-                }
+                    int trackNamePosX = viewableTrackRectangle.X;
+                    int trackNamePosY = trackY;
 
-                if (trackNamePosY < boundsY)
-                {
-                    trackNamePosY = boundsY;
-                }
+                    if (trackNamePosX < boundsX)
+                    {
+                        trackNamePosX = boundsX;
+                    }
 
-                g.DrawString(
-                    track.DisplayedTrackName,
-                    m_infoFont,
-                    m_infoBrush,
-                    (float)trackNamePosX + 10,
-                    (float)trackNamePosY + 3);
+                    if (trackNamePosY < boundsY)
+                    {
+                        trackNamePosY = boundsY;
+                    }
+
+                    g.DrawString(
+                        track.DisplayedTrackName,
+                        m_infoFont,
+                        m_infoBrush,
+                        (float)trackNamePosX + 10,
+                        (float)trackNamePosY + 3);
+                }
 
                 m_zonesRenderer.DrawZones(g, trackIndex, trackX, trackY, trackWidth, trackHeight, viewableTrackRectangle);
             }
@@ -176,24 +230,52 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
                 int clipLeft = viewableTrackRectangle.Left;
                 int clipRight = viewableTrackRectangle.Right;
+                int centerY = trackY + (virtualTrackheight / 2);
+                int rectY = centerY - (EventsRenderer.VirtualNoteWidth / 2);
 
-                foreach (var eventData in track.Events)
+                var eventsList = track.Events as System.Collections.Generic.IList<EventData>;
+                if (eventsList != null)
                 {
-                    int eventX = eventData.VirtualTick;
-                    // Duration > 6 is the editor's long-note gate (same as GetEventRectangle):
-                    // a hold's body must keep the note in the cull window after the head
-                    // has scrolled off the left edge.
-                    int span = eventData.Duration > 6 ? eventData.VirtualDuration : 0;
-                    if (eventX - halfNote > clipRight)
+                    int count = eventsList.Count;
+                    for (int i = 0; i < count; i++)
                     {
-                        break;
+                        EventData eventData = eventsList[i];
+                        int eventX = eventData.VirtualTick;
+                        int span = eventData.Duration > 6 ? eventData.VirtualDuration : 0;
+                        if (eventX - halfNote > clipRight)
+                        {
+                            break;
+                        }
+                        if (eventX + span + halfNote < clipLeft)
+                        {
+                            continue;
+                        }
+                        DebugNoteDraws++;
+                        var eventRect = new Rectangle(
+                            eventX - halfNote,
+                            rectY,
+                            EventsRenderer.VirtualNoteWidth + span,
+                            EventsRenderer.VirtualNoteWidth);
+                        m_eventsRenderer.RenderEventDataAtInRect(g, eventData, eventRect, eventX, centerY);
                     }
-                    if (eventX + span + halfNote < clipLeft)
+                }
+                else
+                {
+                    foreach (var eventData in track.Events)
                     {
-                        continue;
+                        int eventX = eventData.VirtualTick;
+                        int span = eventData.Duration > 6 ? eventData.VirtualDuration : 0;
+                        if (eventX - halfNote > clipRight)
+                        {
+                            break;
+                        }
+                        if (eventX + span + halfNote < clipLeft)
+                        {
+                            continue;
+                        }
+                        DebugNoteDraws++;
+                        m_eventsRenderer.RenderEventData(g, eventData, viewableTrackRectangle, trackY);
                     }
-                    DebugNoteDraws++;
-                    m_eventsRenderer.RenderEventData(g, eventData, viewableTrackRectangle, trackY);
                 }
             }
         }
@@ -210,6 +292,23 @@ namespace DJMaxEditor.Controls.Editor.Renderers
         /// <summary>How many event visuals the last frame issued - the hosted
         /// benchmark prints this to separate call count from per-call cost.</summary>
         public int DebugNoteDraws { get; private set; }
+
+        public void Dispose()
+        {
+            if (m_disposed)
+            {
+                return;
+            }
+            m_disposed = true;
+            m_oddTrackBrush?.Dispose();
+            m_evenTrackBrush?.Dispose();
+            m_gridColor?.Dispose();
+            m_gridColorBeat?.Dispose();
+            m_infoFont?.Dispose();
+            m_infoBrush?.Dispose();
+        }
+
+        private bool m_disposed;
 
         private readonly ZonesRenderer m_zonesRenderer;
 
