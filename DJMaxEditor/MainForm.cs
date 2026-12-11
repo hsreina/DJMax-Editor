@@ -2730,14 +2730,16 @@ namespace DJMaxEditor
 
             // Stopped or seeked while paused: start from the parked playhead so keysound
             // checks can begin mid-chart (click empty timeline to move it). Playing: pause.
+            // After natural end the playhead still sits at MaxTick while Player.Reset()
+            // already zeroed the sequencer — start from 0 in that case.
             if (m_player.IsStopped || m_player.IsPaused)
             {
                 m_pausedNativeTick = -1;
                 int tick = GetPlayheadNativeTick();
-                if (m_playerData != null && m_playerData.MaxTick > 0 && tick >= m_playerData.MaxTick)
+                if (IsNativeTickAtOrPastEnd(tick))
                 {
                     tick = 0;
-                    ResetPlayheadToStart();
+                    SeekPlayheadAndMaybePlay(0, forcePlay: false);
                 }
                 m_audioPlayer.StopAllSounds();
                 m_player.Play(tick);
@@ -2801,6 +2803,20 @@ namespace DJMaxEditor
             int virtualTick = m_editorForm.ActiveSurface.PlayheadVirtualTick;
             int tick = virtualTick / EventData.VirtualTickSize;
             return tick < 0 ? 0 : tick;
+        }
+
+        /// <summary>
+        /// True when the playhead is at/past the authored end — the spot left after
+        /// natural song end, where pressing Play would instantly re-stop.
+        /// </summary>
+        private bool IsNativeTickAtOrPastEnd(int nativeTick)
+        {
+            if (m_playerData == null)
+            {
+                return false;
+            }
+            int maxTick = m_playerData.MaxTick;
+            return maxTick > 0 && nativeTick >= maxTick;
         }
 
         private void toolStripButton2_Click(object sender, EventArgs e)
@@ -3708,17 +3724,23 @@ namespace DJMaxEditor
             UpdateProgressLabel(force: false);
 
             bool playing = m_player.IsPlaying;
-            if (!playing)
+            if (playing && !m_playbackPumpWasPlaying)
             {
-                m_playbackPumpWasPlaying = false;
-                return;
-            }
-
-            if (!m_playbackPumpWasPlaying)
-            {
+                // (Re)start: drop the stale frame-time baseline so the first reading is honest.
                 m_lastPlaybackFrameMilliseconds = -1;
                 m_lastPlaybackVirtualTick = -1;
-                m_playbackPumpWasPlaying = true;
+            }
+            else if (!playing && m_playbackPumpWasPlaying && m_player.IsStopped &&
+                     IsNativeTickAtOrPastEnd(GetPlayheadNativeTick()))
+            {
+                // Natural end: Player.Reset() already zeroed the sequencer; snap the UI
+                // playhead to match so the next Play starts from the top.
+                SeekPlayheadAndMaybePlay(0, forcePlay: false);
+            }
+            m_playbackPumpWasPlaying = playing;
+            if (!playing)
+            {
+                return;
             }
 
             double exactTick = m_player.GetCurrentTickExact();
@@ -3813,9 +3835,9 @@ namespace DJMaxEditor
         }
 
         /// <summary>
-        /// Parks the playhead at <paramref name="virtualTick"/>. When already running
-        /// (or <paramref name="forcePlay"/>), restarts playback from that spot so KEY
-        /// sound calibration can jump around the chart without returning to tick 0.
+        /// Parks the playhead at <paramref name="virtualTick"/>. Only <paramref name="forcePlay"/>
+        /// (Go-To-Tick) or an already-running transport restarts audio from that spot —
+        /// a scrub while paused/stopped must not auto-play.
         /// Always pushes the BGA/preview to the same tick - the playback pump alone
         /// would leave the video stranded until the next timer tick (or forever while
         /// stopped).
@@ -3842,7 +3864,8 @@ namespace DJMaxEditor
 
             if (m_player.IsReady)
             {
-                bool restart = forcePlay || m_player.IsPlaying || m_player.IsPaused;
+                // Playing: restart from the new spot. Paused/stopped: park only.
+                bool restart = forcePlay || m_player.IsPlaying;
                 if (restart)
                 {
                     m_audioPlayer.StopAllSounds();
