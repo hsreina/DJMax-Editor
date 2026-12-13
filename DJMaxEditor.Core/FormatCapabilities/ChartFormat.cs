@@ -30,6 +30,11 @@ namespace DJMaxEditor.Files.FormatDetection
         /// </summary>
         TechmaniaTrack,
 
+        /// <summary>
+        /// EZ2ON REBOOT: R / EZ2DJ native binary EZFF (.ez v0.7/v0.8 + companion .ezi keysound index).
+        /// </summary>
+        Ez2OnEzff,
+
         /// <summary>A file that matches no known chart signature.</summary>
         Unknown,
 

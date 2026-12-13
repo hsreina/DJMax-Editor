@@ -57,6 +57,179 @@ namespace DJMaxEditor.Editor
             return true;
         }
 
+        /// <summary>
+        /// Moves an explicit list of events to validated target tracks/ticks as one atomic
+        /// undoable entry. Supports non-contiguous visual lane mappings (e.g. EZ2ON 8K BMS
+        /// channels 16,11..15,18,19) and horizontal mirroring across playable columns.
+        /// </summary>
+        public bool MoveEventsExplicit(IReadOnlyList<MoveEventsAction.EventMove> moves, object undoGroupKey = null)
+        {
+            if (moves == null || moves.Count == 0 || !CanEditDocument())
+            {
+                return false;
+            }
+
+            var validated = new List<MoveEventsAction.EventMove>(moves.Count);
+            int trackCount = _document.Model.Tracks.Count;
+            for (int i = 0; i < moves.Count; i++)
+            {
+                MoveEventsAction.EventMove move = moves[i];
+                if (move.Item == null ||
+                    move.DestinationTrack >= trackCount ||
+                    move.DestinationTick < 0)
+                {
+                    return false;
+                }
+                if (move.SourceTrack == move.DestinationTrack && move.SourceTick == move.DestinationTick)
+                {
+                    continue;
+                }
+                validated.Add(move);
+            }
+
+            if (validated.Count == 0)
+            {
+                return false;
+            }
+
+            _undo.ExecAction(new MoveEventsAction(_document.Model, validated, undoGroupKey));
+            return true;
+        }
+
+        public bool ResizeEventsExplicit(IReadOnlyList<ResizeEventsAction.EventResize> resizes, object undoGroupKey = null)
+        {
+            if (resizes == null || resizes.Count == 0 || !CanEditDocument())
+            {
+                return false;
+            }
+
+            var validated = new List<ResizeEventsAction.EventResize>(resizes.Count);
+            for (int i = 0; i < resizes.Count; i++)
+            {
+                ResizeEventsAction.EventResize resize = resizes[i];
+                if (resize == null || resize.Item == null || resize.Item.EventType != EventType.Note || resize.DestinationDuration == 0)
+                {
+                    return false;
+                }
+                if (resize.SourceDuration == resize.DestinationDuration)
+                {
+                    continue;
+                }
+                validated.Add(resize);
+            }
+
+            if (validated.Count == 0)
+            {
+                return false;
+            }
+
+            _undo.ExecAction(new ResizeEventsAction(validated, undoGroupKey));
+            return true;
+        }
+
+        /// <summary>
+        /// Applies an explicit batch of event moves and duration resizes as a single atomic
+        /// undoable history entry (used by VSRG Quantize, Time Stretch, and LN Overlap Trim).
+        /// </summary>
+        public bool TransformEventsExplicit(
+            IReadOnlyList<MoveEventsAction.EventMove> moves,
+            IReadOnlyList<ResizeEventsAction.EventResize> resizes)
+        {
+            if (!CanEditDocument())
+            {
+                return false;
+            }
+
+            var validMoves = new List<MoveEventsAction.EventMove>();
+            int trackCount = _document.Model.Tracks.Count;
+            if (moves != null)
+            {
+                for (int i = 0; i < moves.Count; i++)
+                {
+                    MoveEventsAction.EventMove move = moves[i];
+                    if (move == null || move.Item == null || move.DestinationTrack >= trackCount || move.DestinationTick < 0)
+                    {
+                        return false;
+                    }
+                    if (move.SourceTrack == move.DestinationTrack && move.SourceTick == move.DestinationTick)
+                    {
+                        continue;
+                    }
+                    validMoves.Add(move);
+                }
+            }
+
+            var validResizes = new List<ResizeEventsAction.EventResize>();
+            if (resizes != null)
+            {
+                for (int i = 0; i < resizes.Count; i++)
+                {
+                    ResizeEventsAction.EventResize resize = resizes[i];
+                    if (resize == null || resize.Item == null || resize.Item.EventType != EventType.Note || resize.DestinationDuration == 0)
+                    {
+                        return false;
+                    }
+                    if (resize.SourceDuration == resize.DestinationDuration)
+                    {
+                        continue;
+                    }
+                    validResizes.Add(resize);
+                }
+            }
+
+            if (validMoves.Count == 0 && validResizes.Count == 0)
+            {
+                return false;
+            }
+
+            if (validMoves.Count > 0 && validResizes.Count > 0)
+            {
+                var composite = new CompositeUndoAction(new UndoRedoAction[]
+                {
+                    new MoveEventsAction(_document.Model, validMoves, null),
+                    new ResizeEventsAction(validResizes, null)
+                });
+                _undo.ExecAction(composite);
+            }
+            else if (validMoves.Count > 0)
+            {
+                _undo.ExecAction(new MoveEventsAction(_document.Model, validMoves, null));
+            }
+            else
+            {
+                _undo.ExecAction(new ResizeEventsAction(validResizes, null));
+            }
+            return true;
+        }
+
+        public bool RemoveEvents(IEnumerable<EventData> events)
+        {
+            if (events == null || !CanEditDocument())
+            {
+                return false;
+            }
+
+            var list = new List<EventData>();
+            foreach (EventData item in events)
+            {
+                if (item != null)
+                {
+                    list.Add(item);
+                }
+            }
+            if (list.Count == 0)
+            {
+                return false;
+            }
+
+            _undo.ExecAction(new RemoveEventAction(_document.Model, list.ToArray()));
+            for (int i = 0; i < list.Count; i++)
+            {
+                _document.Selection.Remove(list[i]);
+            }
+            return true;
+        }
+
         public bool DeleteSelection()
         {
             if (!CanMutateSelection())

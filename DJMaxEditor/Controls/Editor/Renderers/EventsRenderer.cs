@@ -108,7 +108,43 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             Themes.Add(new TechnikaThemeRenderer());
             Themes.Add(new TrilogyThemeRenderer());
             Themes.Add(new CyclonThemeRenderer());
+
+            IList<Preview.TechnikaSpriteStyle> technikaStyles = Preview.TechnikaSpriteCatalog.BuildEditorSkinStyles();
+            for (int i = 0; i < technikaStyles.Count; i++)
+            {
+                Themes.Add(new TechnikaSpriteEventRenderer(technikaStyles[i]));
+            }
+
+            Preview.RespectVSkinCatalog skinCatalog = Preview.RespectVSkinCatalog.Build();
+            for (int i = 0; i < skinCatalog.Notes.Count; i++)
+            {
+                Preview.RespectVSkinDescriptor desc = skinCatalog.Notes[i];
+                if (desc != null && desc.HasAssetDirectory)
+                {
+                    Themes.Add(new RespectVNoteEventRenderer(desc));
+                }
+            }
+
             Theme = nullTheme;
+        }
+
+        public void SetTrackRoleMap(HorizontalTrackRoleMap roleMap)
+        {
+            for (int i = 0; i < Themes.Count; i++)
+            {
+                if (Themes[i] is NullThemeRenderer nullRenderer)
+                {
+                    nullRenderer.RoleMap = roleMap;
+                }
+                else if (Themes[i] is TrilogyThemeRenderer trilogyRenderer)
+                {
+                    trilogyRenderer.RoleMap = roleMap;
+                }
+                else if (Themes[i] is RespectVNoteEventRenderer rvRenderer)
+                {
+                    rvRenderer.RoleMap = roleMap;
+                }
+            }
         }
 
         public Rectangle GetTrackRectangle(TrackData trackData, int virtualMaxTick)

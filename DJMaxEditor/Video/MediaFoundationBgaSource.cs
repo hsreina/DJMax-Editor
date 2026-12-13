@@ -111,6 +111,7 @@ namespace DJMaxEditor.Video
 
         private long _readerTicks = NoTimestamp;
         private long _heldTicks = NoTimestamp;
+        private long _heldCoverStartTicks = NoTimestamp;
         private long _heldSpanTicks;
         private bool _endOfStream;
 
@@ -239,6 +240,7 @@ namespace DJMaxEditor.Video
             _description = string.Empty;
             _readerTicks = NoTimestamp;
             _heldTicks = NoTimestamp;
+            _heldCoverStartTicks = NoTimestamp;
             _heldSpanTicks = 0;
             _endOfStream = false;
 
@@ -414,7 +416,8 @@ namespace DJMaxEditor.Video
             }
 
             bool seek = _readerTicks == NoTimestamp
-                || target < _readerTicks
+                || target < _heldCoverStartTicks
+                || (target < _readerTicks && !wantsHeldFrame)
                 || target - _readerTicks > ForwardSeekToleranceTicks
                 || wantsHeldFrame;
 
@@ -500,6 +503,7 @@ namespace DJMaxEditor.Video
             {
                 _reader.SetCurrentPosition(ticks);
                 _readerTicks = ticks;
+                _heldCoverStartTicks = NoTimestamp;
                 _endOfStream = false;
                 return true;
             }
@@ -561,6 +565,7 @@ namespace DJMaxEditor.Video
 
                     destination.Timestamp = TimeSpan.FromTicks(timestamp);
                     _heldTicks = timestamp;
+                    _heldCoverStartTicks = Math.Min(target, timestamp);
                     _heldSpanTicks = span;
                     return true;
                 }
@@ -578,7 +583,14 @@ namespace DJMaxEditor.Video
 
         private bool HoldsFrameFor(long target)
         {
-            if (_heldTicks == NoTimestamp || target < _heldTicks)
+            if (_heldTicks == NoTimestamp)
+            {
+                return false;
+            }
+            long coverStart = _heldCoverStartTicks != NoTimestamp
+                ? Math.Min(_heldCoverStartTicks, _heldTicks)
+                : _heldTicks;
+            if (target < coverStart)
             {
                 return false;
             }

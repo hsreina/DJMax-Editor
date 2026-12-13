@@ -17,14 +17,13 @@ namespace DJMaxEditor
 
         // Every format that has an open handler (Files/*/*OpenFile.cs). .bmson is intentionally
         // absent: the editor can only save it, not open it.
-        private static readonly string[] SupportedExtensions =
-            { ".pt", ".bytes", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech" };
+        internal static readonly string[] SupportedExtensions =
+            { ".pt", ".bytes", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech", ".ez", ".ezi" };
 
-        // Only rhythm-chart-specific extensions receive a default ProgID redirect; generic
-        // extensions (.xml, .bytes) are advertised via Applications\<exe>\SupportedTypes for
-        // "Open with" without hijacking the user's system default handler.
-        private static readonly string[] DedicatedDefaultExtensions =
-            { ".pt", ".bms", ".bme", ".bml", ".pms", ".tech" };
+        // Chart extensions that receive a default ProgID redirect under HKCU\Software\Classes.
+        // Generic binary extension (.bytes) stays OpenWith-only via SupportedTypes/OpenWithProgids.
+        internal static readonly string[] DedicatedDefaultExtensions =
+            { ".pt", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech", ".ez", ".ezi" };
 
         public static void EnsureRegistered()
         {
@@ -110,6 +109,19 @@ namespace DJMaxEditor
                             {
                                 EnsureValue(openCommand, null, command, ref changed);
                             }
+                        }
+                    }
+                }
+
+                foreach (var ext in SupportedExtensions)
+                {
+                    using (var owp = Registry.CurrentUser.CreateSubKey(
+                        @"Software\Classes\" + ext + @"\OpenWithProgids"))
+                    {
+                        if (owp != null && owp.GetValue(ProgId) == null)
+                        {
+                            owp.SetValue(ProgId, String.Empty, RegistryValueKind.String);
+                            changed = true;
                         }
                     }
                 }

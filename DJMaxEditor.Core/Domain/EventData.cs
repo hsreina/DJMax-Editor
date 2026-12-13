@@ -80,9 +80,48 @@ namespace DJMaxEditor.DJMax
 
         public const byte VirtualTickSize = 6;
 
-        public ushort VirtualDuration { get; set; } = 0;
+        private static long s_tickMutationVersion;
+        private static long s_durationMutationVersion;
+        private ushort _virtualDuration;
+        private int _virtualTick;
 
-        public int VirtualTick { get; set; } = 0;
+        /// <summary>
+        /// Monotonic version bumped whenever any EventData's VirtualTick changes.
+        /// Lets TrackData.Events and TracksList.Events skip O(N) sortedness scans
+        /// during read-only playback frames while still self-healing on in-place edits.
+        /// </summary>
+        public static long TickMutationVersion => System.Threading.Volatile.Read(ref s_tickMutationVersion);
+
+        /// <summary>
+        /// Monotonic version bumped whenever any EventData's VirtualDuration changes.
+        /// </summary>
+        public static long DurationMutationVersion => System.Threading.Volatile.Read(ref s_durationMutationVersion);
+
+        public ushort VirtualDuration
+        {
+            get => _virtualDuration;
+            set
+            {
+                if (_virtualDuration != value)
+                {
+                    _virtualDuration = value;
+                    System.Threading.Interlocked.Increment(ref s_durationMutationVersion);
+                }
+            }
+        }
+
+        public int VirtualTick
+        {
+            get => _virtualTick;
+            set
+            {
+                if (_virtualTick != value)
+                {
+                    _virtualTick = value;
+                    System.Threading.Interlocked.Increment(ref s_tickMutationVersion);
+                }
+            }
+        }
 
         public object Clone()
         {

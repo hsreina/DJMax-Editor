@@ -133,6 +133,31 @@ namespace DJMaxEditor.Panels
 
             m_eventsRenderer = eventsRenderer;
             AvailableNotesList.SizeChanged += delegate { RebuildNotes(); };
+            UI.StudioLocale.LanguageChanged += OnLocaleChanged;
+            ApplyLocale();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            UI.StudioLocale.LanguageChanged -= OnLocaleChanged;
+            base.OnFormClosed(e);
+        }
+
+        private void OnLocaleChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(ApplyLocale));
+                return;
+            }
+            ApplyLocale();
+        }
+
+        private void ApplyLocale()
+        {
+            TabText = UI.StudioLocale.T("Notes", "音符模板");
+            Text = TabText;
         }
 
         public void SelectEvent(byte index) 

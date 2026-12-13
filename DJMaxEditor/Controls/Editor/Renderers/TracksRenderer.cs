@@ -16,6 +16,9 @@ namespace DJMaxEditor.Controls.Editor.Renderers
         /// track names and zones.</summary>
         public double DebugChromeMs { get; private set; }
 
+        /// <summary>Optional audio mixer used to visually dim muted / non-soloed tracks.</summary>
+        public TrackAudioMixer TrackMixer { get; set; }
+
         public TracksRenderer(EventsRenderer eventsRenderer, ZonesRenderer zonesRenderer)
         {
             m_eventsRenderer = eventsRenderer;
@@ -23,6 +26,8 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             m_trackRectangle = new Rectangle();
             m_oddTrackBrush = new SolidBrush(ColorScheme.oddTrackColor);
             m_evenTrackBrush = new SolidBrush(ColorScheme.evenTrackColor);
+            m_rowDividerPen = new Pen(BlendOver(UI.StudioDesignSystem.Border, 96, ColorScheme.evenTrackColor));
+            m_silencedOverlayBrush = new SolidBrush(Color.FromArgb(135, 8, 11, 18));
             // Pre-blend grid lines against the dark track background into opaque pens so
             // grid rendering avoids per-pixel alpha compositing across the full viewport.
             m_gridColor = new Pen(BlendOver(UI.StudioDesignSystem.Border, 112, ColorScheme.evenTrackColor));
@@ -78,8 +83,13 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             foreach (var track in tracksList)
             {
                 int trackIndex = (int)track.Idx;
+                int trackY = trackIndex * virtualTrackheight;
+                if (trackY + virtualTrackheight <= fillY || trackY >= fillBottom)
+                {
+                    continue;
+                }
                 trackRectangle.X = drawableZone.X;
-                trackRectangle.Y = trackIndex * virtualTrackheight;
+                trackRectangle.Y = trackY;
                 trackRectangle.Width = drawableZone.Width;
                 trackRectangle.Height = virtualTrackheight;
 
@@ -94,6 +104,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
                 Brush rowBrush = (trackIndex & 1) == 1 ? m_oddTrackBrush : m_evenTrackBrush;
                 g.FillRectangle(rowBrush, viewableTrackRectangle);
+                g.DrawLine(m_rowDividerPen, viewableTrackRectangle.Left, trackRectangle.Bottom - 1, viewableTrackRectangle.Right, trackRectangle.Bottom - 1);
             }
 
             if (minTrackTop > fillY && minTrackTop < fillBottom)
@@ -144,15 +155,21 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             var trackRectangle = m_trackRectangle;
             var virtualTrackheight = VirtualTrackheight;
             Rectangle fillBounds = dirtyBounds ?? bounds;
-            int boundsX = bounds.X;
-            int boundsY = bounds.Y;
-            bool drawLeftLabels = fillBounds.X <= boundsX + 600;
+            TrackAudioMixer mixer = TrackMixer;
+            bool checkMixer = mixer != null && (mixer.HasAnyMute || mixer.HasAnySolo);
 
+            int boundsTop = bounds.Top;
+            int boundsBottom = bounds.Bottom;
             foreach (var track in tracksList)
             {
                 int trackIndex = (int)track.Idx;
+                int trackY = trackIndex * virtualTrackheight;
+                if (trackY + virtualTrackheight <= boundsTop || trackY >= boundsBottom)
+                {
+                    continue;
+                }
                 int trackX = trackRectangle.X = drawableZone.X;
-                int trackY = trackRectangle.Y = trackIndex * virtualTrackheight;
+                trackRectangle.Y = trackY;
                 int trackWidth = trackRectangle.Width = drawableZone.Width;
                 int trackHeight = trackRectangle.Height = virtualTrackheight;
 
@@ -162,27 +179,13 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                     continue;
                 }
 
-                if (drawLeftLabels)
+                if (checkMixer && !mixer.IsAudible(track.Idx))
                 {
-                    int trackNamePosX = viewableTrackRectangle.X;
-                    int trackNamePosY = trackY;
-
-                    if (trackNamePosX < boundsX)
+                    Rectangle dimRect = Rectangle.Intersect(trackRectangle, fillBounds);
+                    if (!dimRect.IsEmpty)
                     {
-                        trackNamePosX = boundsX;
+                        g.FillRectangle(m_silencedOverlayBrush, dimRect);
                     }
-
-                    if (trackNamePosY < boundsY)
-                    {
-                        trackNamePosY = boundsY;
-                    }
-
-                    g.DrawString(
-                        track.DisplayedTrackName,
-                        m_infoFont,
-                        m_infoBrush,
-                        (float)trackNamePosX + 10,
-                        (float)trackNamePosY + 3);
                 }
 
                 m_zonesRenderer.DrawZones(g, trackIndex, trackX, trackY, trackWidth, trackHeight, viewableTrackRectangle);
@@ -213,12 +216,24 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             {
                 technikaTheme.RenderSeriesLinks(g, tracksList, bounds);
             }
+            var cyclonTheme = m_eventsRenderer.Theme as CyclonThemeRenderer;
+            if (cyclonTheme != null)
+            {
+                cyclonTheme.RenderSeriesLinks(g, tracksList, bounds);
+            }
 
+            int boundsTop = bounds.Top;
+            int boundsBottom = bounds.Bottom;
             foreach (var track in tracksList)
             {
                 int trackIndex = (int)track.Idx;
+                int trackY = trackIndex * virtualTrackheight;
+                if (trackY + virtualTrackheight <= boundsTop || trackY >= boundsBottom)
+                {
+                    continue;
+                }
                 trackRectangle.X = drawableZone.X;
-                int trackY = trackRectangle.Y = trackIndex * virtualTrackheight;
+                trackRectangle.Y = trackY;
                 trackRectangle.Width = drawableZone.Width;
                 trackRectangle.Height = virtualTrackheight;
 
@@ -237,7 +252,15 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 if (eventsList != null)
                 {
                     int count = eventsList.Count;
-                    for (int i = 0; i < count; i++)
+                    if (count == 0)
+                    {
+                        continue;
+                    }
+                    // Binary-search past events that cannot possibly reach clipLeft,
+                    // accounting for the longest hold duration on this track.
+                    int searchMinTick = clipLeft - track.MaxEventVirtualDuration - halfNote;
+                    int startIdx = FindFirstEventAtOrAfter(eventsList, searchMinTick);
+                    for (int i = startIdx; i < count; i++)
                     {
                         EventData eventData = eventsList[i];
                         int eventX = eventData.VirtualTick;
@@ -280,6 +303,25 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             }
         }
 
+        private static int FindFirstEventAtOrAfter(System.Collections.Generic.IList<EventData> events, int minVirtualTick)
+        {
+            int lo = 0;
+            int hi = events.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (events[mid].VirtualTick < minVirtualTick)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+
         /// <summary>Called by the owning surface before a frame: per-frame phase
         /// accumulators must not leak into the next paint's diagnostics.</summary>
         public void BeginFrameDiagnostics()
@@ -302,6 +344,8 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             m_disposed = true;
             m_oddTrackBrush?.Dispose();
             m_evenTrackBrush?.Dispose();
+            m_rowDividerPen?.Dispose();
+            m_silencedOverlayBrush?.Dispose();
             m_gridColor?.Dispose();
             m_gridColorBeat?.Dispose();
             m_infoFont?.Dispose();
@@ -314,9 +358,13 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
         private readonly EventsRenderer m_eventsRenderer;
 
-        private readonly Brush m_oddTrackBrush;
+        private readonly SolidBrush m_oddTrackBrush;
 
-        private readonly Brush m_evenTrackBrush;
+        private readonly SolidBrush m_evenTrackBrush;
+
+        private readonly Pen m_rowDividerPen;
+
+        private readonly SolidBrush m_silencedOverlayBrush;
 
         private readonly Pen m_gridColor;
 
@@ -324,7 +372,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
         private readonly Font m_infoFont;
 
-        private readonly Brush m_infoBrush;
+        private readonly SolidBrush m_infoBrush;
 
         private Rectangle m_trackRectangle;
 

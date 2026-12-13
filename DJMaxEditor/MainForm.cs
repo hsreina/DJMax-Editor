@@ -311,7 +311,8 @@ namespace DJMaxEditor
                     .ExecAction(
                         new RenameInstrumentEventAction(instrumentData, Path.GetFileName(filename))
                     );
-                
+
+                ApplyLoadedAudioTail(_documentContext?.Model, _activeDocument);
                 //instrumentData.Name = Path.GetFileName(filename);
             }
         }
@@ -326,21 +327,13 @@ namespace DJMaxEditor
 
             InitializeComponent();
 
-            m_timelineV2MenuItem = new ToolStripMenuItem(
-                "Use Timeline V2 (editing rollout)")
-            {
-                Checked = FeatureFlags.UseTimelineV2,
-                CheckOnClick = false
-            };
-            m_timelineV2MenuItem.Click += TimelineV2MenuItem_Click;
-            optionsToolStripMenuItem.DropDownItems.Insert(0, m_timelineV2MenuItem);
-
             _saveHandler = new SaveHandler();
             _saveHandler.Register(new PTSaveFile());
             _saveHandler.Register(new TQSaveFile());
             _saveHandler.Register(new BMESaveFile());
             _saveHandler.Register(new BmsonSaveFile());
             _saveHandler.Register(new DJMaxEditor.Files.Tech.TechSaveFile());
+            _saveHandler.Register(new DJMaxEditor.Files.Ez2On.EzffSaveFile());
 
             _loadHandler = new LoadHandler();
             _loadHandler.Register(new PTOpenFile());
@@ -348,6 +341,7 @@ namespace DJMaxEditor
             _loadHandler.Register(new CyclonXmlOpenFile());
             _loadHandler.Register(new BmsOpenFile());
             _loadHandler.Register(new DJMaxEditor.Files.Tech.TechOpenFile());
+            _loadHandler.Register(new DJMaxEditor.Files.Ez2On.EzffOpenFile());
 
             var editor = m_editorForm.Editor;
 
@@ -370,15 +364,98 @@ namespace DJMaxEditor
 
             var eventsThemeList = editor.EventsThemeList;
             var currentTheme = editor.CurrentEventsTheme;
-            foreach (var theme in eventsThemeList)
+            string savedSkin = FeatureFlags.EditorNoteSkin;
+            if (!string.IsNullOrWhiteSpace(savedSkin))
             {
-                ToolStripMenuItem toolStripMenuItem = new ToolStripMenuItem(theme.GetName());
-                ThemeDropDownButton.DropDownItems.Add(toolStripMenuItem);
-                if (null != toolStripMenuItem && currentTheme == theme)
+                var matchedSaved = eventsThemeList.FirstOrDefault(t =>
+                    string.Equals(t.GetName(), savedSkin, StringComparison.OrdinalIgnoreCase));
+                if (matchedSaved != null)
                 {
-                    toolStripMenuItem.Checked = true;
-                    ApplyEventsTheme(theme);
+                    currentTheme = matchedSaved;
                 }
+            }
+
+            m_noteSkinListBox = new StudioPopupListBox
+            {
+                Font = StudioTheme.BodyFont(8.75f)
+            };
+            PopulateNoteSkinListBox(eventsThemeList, currentTheme);
+
+            var noteSkinHost = new ToolStripControlHost(m_noteSkinListBox)
+            {
+                AutoSize = false,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty,
+                Size = m_noteSkinListBox.Size
+            };
+            var noteSkinDropDown = new ToolStripDropDown
+            {
+                AutoSize = true,
+                BackColor = StudioDesignSystem.Border,
+                Padding = new Padding(1),
+                Margin = Padding.Empty
+            };
+            noteSkinDropDown.Items.Add(noteSkinHost);
+            ThemeDropDownButton.DropDown = noteSkinDropDown;
+            m_noteSkinListBox.AttachWheelFilter(noteSkinDropDown);
+
+            long noteSkinClosedBySelfMs = 0;
+            noteSkinDropDown.Closing += delegate(object s, ToolStripDropDownClosingEventArgs ev)
+            {
+                if (ev.CloseReason == ToolStripDropDownCloseReason.AppClicked ||
+                    ev.CloseReason == ToolStripDropDownCloseReason.AppFocusChange)
+                {
+                    ToolStrip ownerStrip = ThemeDropDownButton.Owner;
+                    if (ownerStrip != null && !ownerStrip.IsDisposed && ownerStrip.IsHandleCreated)
+                    {
+                        System.Drawing.Point pt = ownerStrip.PointToClient(Cursor.Position);
+                        if (ThemeDropDownButton.Bounds.Contains(pt))
+                        {
+                            noteSkinClosedBySelfMs = (System.Diagnostics.Stopwatch.GetTimestamp() * 1000L) /
+                                System.Diagnostics.Stopwatch.Frequency;
+                        }
+                    }
+                }
+            };
+            noteSkinDropDown.Opening += delegate(object s, System.ComponentModel.CancelEventArgs ev)
+            {
+                long nowMs = (System.Diagnostics.Stopwatch.GetTimestamp() * 1000L) /
+                    System.Diagnostics.Stopwatch.Frequency;
+                if (noteSkinClosedBySelfMs > 0 && (nowMs - noteSkinClosedBySelfMs) < 400)
+                {
+                    noteSkinClosedBySelfMs = 0;
+                    ev.Cancel = true;
+                }
+                else
+                {
+                    noteSkinClosedBySelfMs = 0;
+                }
+            };
+
+            m_noteSkinListBox.EntryActivated += delegate(object s, StudioPopupListBox.EntryEventArgs ev)
+            {
+                var chosen = ev.Entry?.Tag as IEventRenderer;
+                if (chosen != null)
+                {
+                    FeatureFlags.SetEditorNoteSkin(chosen.GetName());
+                    ApplyEventsTheme(chosen);
+                    SyncSkinSetToGameplayPreview(chosen);
+                }
+                noteSkinDropDown.Close();
+            };
+            m_noteSkinListBox.CancelRequested += delegate
+            {
+                noteSkinDropDown.Close();
+            };
+            noteSkinDropDown.Opened += delegate
+            {
+                m_noteSkinListBox.ScrollActiveIntoView();
+                m_noteSkinListBox.Focus();
+            };
+
+            if (currentTheme != null)
+            {
+                ApplyEventsTheme(currentTheme);
             }
 
             var zonesThemeList = editor.ZonesThemeList;
@@ -402,15 +479,19 @@ namespace DJMaxEditor
             var currentEventDisplayMode = editor.EventDisplayMode;
             foreach (var eventDisplayMode in eventDisplayModes)
             {
-                var toolStripMenuItem = new ToolStripMenuItem(eventDisplayMode.Value);
+                var mode = (EventDisplayMode)eventDisplayMode.Key;
+                var toolStripMenuItem = new ToolStripMenuItem(FormatEventDisplayModeLabel(mode))
+                {
+                    Tag = mode
+                };
                 eventDisplayModeToolStripDropDownButton.DropDownItems.Add(toolStripMenuItem);
 
-                if (eventDisplayMode.Key != (int) currentEventDisplayMode)
+                if (mode != currentEventDisplayMode)
                 {
                     continue;
                 }
                 toolStripMenuItem.Checked = true;
-                eventDisplayModeToolStripDropDownButton.Text = eventDisplayMode.Value;
+                eventDisplayModeToolStripDropDownButton.Text = FormatEventDisplayModeLabel(mode);
             }
 
             ApplyStudioShell();
@@ -426,8 +507,8 @@ namespace DJMaxEditor
             m_documentRail = new StudioDocumentRail();
             m_statusRail = new StudioStatusRail();
             m_statusRail.SetPerformance("idle");
-            m_documentRail.TimelineV1Requested += delegate { SetTimelineSurface(false); };
-            m_documentRail.TimelineV2Requested += delegate { SetTimelineSurface(true); };
+            m_documentRail.HorizontalRequested += delegate { SetEditorSurface(EditorSurfaceKind.Horizontal); };
+            m_documentRail.VerticalRequested += delegate { SetEditorSurface(EditorSurfaceKind.VerticalVsrg); };
             m_documentRail.PreviewRequested += delegate { ShowGameplayPreview(); };
             m_documentRail.WorkspaceRequested += delegate(object sender, StudioWorkspaceRequestedEventArgs e)
             {
@@ -483,31 +564,29 @@ namespace DJMaxEditor
             toolStripButton1.AutoSize = false;
             toolStripButton1.Size = new System.Drawing.Size(38, 32);
             toolStripButton1.Margin = new Padding(0, 0, 3, 0);
-            toolStripButton1.Image = Resources.wps_play;
             toolStripButton1.Text = "Play";
 
             toolStripButton2.AutoSize = false;
             toolStripButton2.Size = new System.Drawing.Size(38, 32);
             toolStripButton2.Margin = new Padding(0, 0, 8, 0);
-            toolStripButton2.Image = Resources.wps_stop;
             toolStripButton2.Text = "Stop";
 
             currentProgress.AutoSize = false;
-            currentProgress.Width = 164;
+            currentProgress.Width = 196;
             currentProgress.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
             currentProgress.Font = StudioTheme.MonoFont(9f);
             currentProgress.ForeColor = StudioTheme.PrimaryText;
-            currentProgress.Text = "00:00:00  |  TICK 0";
+            currentProgress.Text = "00:00.000  |  TICK 0";
+            currentProgress.ToolTipText = "Click Time or TICK to jump / play from position";
 
-            ConfigureWorkflowControl(toolStripDropDownButton1, 122);
-            ConfigureWorkflowControl(ThemeDropDownButton, 178);
-            ConfigureWorkflowControl(zoneRendererToolStripDropDownButton, 176);
-            ConfigureWorkflowControl(eventDisplayModeToolStripDropDownButton, 132);
+            ConfigureWorkflowControl(toolStripDropDownButton1, 134);
+            ConfigureWorkflowControl(ThemeDropDownButton, 182);
+            ConfigureWorkflowControl(zoneRendererToolStripDropDownButton, 162);
+            ConfigureWorkflowControl(eventDisplayModeToolStripDropDownButton, 118);
 
             toolStripDropDownButton1.Text = "Quantize  1/8";
             AddToolModeDeck();
-            m_debugOutput.TabText = "Output";
-            m_fmod.TabText = "Audio Engine";
+            m_fmod.TabText = StudioLocale.T("Audio Engine", "音频引擎");
 
             StudioTheme.ApplyToForm(m_editorForm);
             StudioTheme.ApplyToForm(m_debugOutput);
@@ -515,13 +594,34 @@ namespace DJMaxEditor
             StudioTheme.ApplyToForm(m_propertiesForm);
             StudioTheme.ApplyToForm(m_fmod);
             StudioTheme.ApplyToForm(m_notes);
-            StudioTheme.ApplyToForm(m_preview);
+            if (m_preview != null)
+            {
+                StudioTheme.ApplyToForm(m_preview);
+            }
             StudioTheme.ApplyToForm(m_bgaPreview);
-            windowsToolStripMenuItem.DropDownItems.Add(new ToolStripMenuItem(
-                "BGA Preview", Resources.videoStart, delegate { ShowBgaPreview(); }));
+            m_gameplayPreviewMenuItem = new ToolStripMenuItem(
+                "Gameplay Preview", null, delegate { ShowGameplayPreview(); });
+            m_bgaPreviewMenuItem = new ToolStripMenuItem(
+                "BGA Preview", null, delegate { ShowBgaPreview(); });
+            windowsToolStripMenuItem.DropDownItems.Add(m_gameplayPreviewMenuItem);
+            windowsToolStripMenuItem.DropDownItems.Add(m_bgaPreviewMenuItem);
             // Keep FMOD last in Window, after any items appended at runtime.
             windowsToolStripMenuItem.DropDownItems.Remove(fMODInformationsToolStripMenuItem1);
             windowsToolStripMenuItem.DropDownItems.Add(fMODInformationsToolStripMenuItem1);
+
+            m_langEnglishItem = new ToolStripMenuItem("English", null, delegate { StudioLocale.SetLanguage(StudioLanguage.English); });
+            m_langChineseItem = new ToolStripMenuItem("简体中文", null, delegate { StudioLocale.SetLanguage(StudioLanguage.Chinese); });
+            m_languageMenuItem = new ToolStripMenuItem("Language / 语言");
+            m_languageMenuItem.DropDownItems.Add(m_langEnglishItem);
+            m_languageMenuItem.DropDownItems.Add(m_langChineseItem);
+            optionsToolStripMenuItem.DropDownItems.Add(new ToolStripSeparator());
+            optionsToolStripMenuItem.DropDownItems.Add(m_languageMenuItem);
+            ApplyUnifiedStudioIcons();
+            StudioTheme.ApplyToolStrip(menuStrip1, false);
+
+            StudioLocale.LanguageChanged += OnMainFormLocaleChanged;
+            ApplyMainFormLocale();
+
             SetFollowPlayback(m_editorForm.Editor.FollowTracksProgressWhilePlaying);
             SetSplitView(_splitViewEnabled);
             SyncSelectFilterUi();
@@ -531,13 +631,13 @@ namespace DJMaxEditor
         private void AddToolModeDeck()
         {
             toolStrip1.Items.Add(new ToolStripSeparator());
-            var toolsLabel = new ToolStripLabel("TOOLS")
+            m_toolsLabel = new ToolStripLabel("TOOLS")
             {
-                Font = StudioTheme.MonoFont(7.5f),
+                Font = StudioTheme.BodyFont(8.5f),
                 ForeColor = StudioTheme.MutedText,
                 Margin = new Padding(8, 0, 5, 0)
             };
-            toolStrip1.Items.Add(toolsLabel);
+            toolStrip1.Items.Add(m_toolsLabel);
 
             AddToolButton(TimelineTool.Select, "V  SELECT");
             AddToolButton(TimelineTool.Draw, "B  DRAW");
@@ -545,51 +645,140 @@ namespace DJMaxEditor
             AddToolButton(TimelineTool.Pan, "H  PAN");
 
             toolStrip1.Items.Add(new ToolStripSeparator());
-            var resetButton = new ToolStripButton("R  RESET")
+            m_resetZoomButton = new ToolStripButton("R  RESET")
             {
                 AutoSize = false,
                 DisplayStyle = ToolStripItemDisplayStyle.Text,
-                Font = StudioTheme.StrongFont(7.75f),
+                Font = StudioTheme.BodyFont(8.5f),
                 ForeColor = StudioTheme.MutedText,
                 Height = 28,
                 Margin = new Padding(2, 1, 2, 1),
                 Width = 68,
                 ToolTipText = "Reset zoom to 100%"
             };
-            resetButton.Click += delegate { m_editorForm.ResetActiveZoom(); };
-            toolStrip1.Items.Add(resetButton);
+            m_resetZoomButton.Click += delegate { m_editorForm.ResetActiveZoom(); };
+            toolStrip1.Items.Add(m_resetZoomButton);
 
-            m_splitViewButton = new ToolStripButton("SPLIT CHART VIEW")
+            m_splitViewMenuItem = new ToolStripMenuItem("Split Chart Panes") { CheckOnClick = true };
+            m_splitViewMenuItem.Click += delegate { SetSplitView(m_splitViewMenuItem.Checked); };
+
+            m_docSplitMenuItem = new ToolStripMenuItem("Dual Chart View") { CheckOnClick = true };
+            m_docSplitMenuItem.Click += delegate { SetDocumentSplit(m_docSplitMenuItem.Checked); };
+
+            m_viewMenuButton = new ToolStripDropDownButton("VIEW")
             {
                 AutoSize = false,
-                CheckOnClick = true,
                 DisplayStyle = ToolStripItemDisplayStyle.Text,
-                Font = StudioTheme.StrongFont(7.75f),
+                Font = StudioTheme.BodyFont(8.5f),
                 ForeColor = StudioTheme.MutedText,
                 Height = 28,
                 Margin = new Padding(2, 1, 2, 1),
-                Width = 122,
-                ToolTipText = "Split the chart into upper and lower panes"
+                Width = 74,
+                ToolTipText = "Split chart panes or compare two charts"
             };
-            m_splitViewButton.Click += delegate { SetSplitView(m_splitViewButton.Checked); };
-            toolStrip1.Items.Add(m_splitViewButton);
-
-            m_docSplitButton = new ToolStripButton("DUAL CHART VIEW")
-            {
-                AutoSize = false,
-                CheckOnClick = true,
-                DisplayStyle = ToolStripItemDisplayStyle.Text,
-                Font = StudioTheme.StrongFont(7.75f),
-                ForeColor = StudioTheme.MutedText,
-                Height = 28,
-                Margin = new Padding(2, 1, 2, 1),
-                Width = 124,
-                ToolTipText = "Show open charts in top and bottom panes (needs 2 or more charts)"
-            };
-            m_docSplitButton.Click += delegate { SetDocumentSplit(m_docSplitButton.Checked); };
-            toolStrip1.Items.Add(m_docSplitButton);
+            m_viewMenuButton.DropDownItems.Add(m_splitViewMenuItem);
+            m_viewMenuButton.DropDownItems.Add(m_docSplitMenuItem);
+            AttachMenuIcon(m_splitViewMenuItem, StudioMenuIcon.SplitHorizontal);
+            AttachMenuIcon(m_docSplitMenuItem, StudioMenuIcon.DualView);
+            StudioTheme.StyleDropDown(m_viewMenuButton.DropDown);
+            toolStrip1.Items.Add(m_viewMenuButton);
 
             SetActiveTool(TimelineTool.Select);
+        }
+
+        private readonly List<System.Drawing.Image> m_ownedMenuIcons = new List<System.Drawing.Image>();
+        private System.Drawing.Image m_toolbarPlayIcon;
+        private System.Drawing.Image m_toolbarPauseIcon;
+        private System.Drawing.Image m_menuPlayIcon;
+        private System.Drawing.Image m_menuPauseIcon;
+
+        private System.Drawing.Bitmap CreateOwnedIcon(StudioMenuIcon icon, int size = 16)
+        {
+            int dpi = StudioTheme.GetControlDpi(this);
+            int scaled = StudioDesignSystem.Scale(size, dpi);
+            System.Drawing.Bitmap bmp = StudioTheme.CreateMenuIcon(icon, scaled);
+            m_ownedMenuIcons.Add(bmp);
+            return bmp;
+        }
+
+        private void AttachMenuIcon(ToolStripItem item, StudioMenuIcon icon, int size = 16)
+        {
+            if (item == null)
+            {
+                return;
+            }
+            StudioTheme.BindMenuIcon(item, icon);
+            item.Image = CreateOwnedIcon(icon, size);
+        }
+
+        private void ApplyUnifiedStudioIcons()
+        {
+            // File
+            AttachMenuIcon(openToolStripMenuItem, StudioMenuIcon.Open);
+            AttachMenuIcon(saveToolStripMenuItem, StudioMenuIcon.Save);
+            AttachMenuIcon(saveAsToolStripMenuItem, StudioMenuIcon.SaveAs);
+            AttachMenuIcon(exitToolStripMenuItem, StudioMenuIcon.Exit);
+
+            // Edit
+            AttachMenuIcon(undoToolStripMenuItem, StudioMenuIcon.Undo);
+            AttachMenuIcon(redoToolStripMenuItem, StudioMenuIcon.Redo);
+            AttachMenuIcon(findNotesToolStripMenuItem, StudioMenuIcon.Find);
+
+            // Select
+            AttachMenuIcon(allToolStripMenuItem, StudioMenuIcon.SelectAll);
+            AttachMenuIcon(deselectToolStripMenuItem, StudioMenuIcon.Deselect);
+            AttachMenuIcon(inverseToolStripMenuItem, StudioMenuIcon.Inverse);
+            AttachMenuIcon(boxSelectFilterToolStripMenuItem, StudioMenuIcon.Filter);
+            AttachMenuIcon(boxSelectFilterVolumeToolStripMenuItem, StudioMenuIcon.FilterVolume);
+            AttachMenuIcon(boxSelectFilterTempoToolStripMenuItem, StudioMenuIcon.FilterTempo);
+            AttachMenuIcon(boxSelectFilterBeatToolStripMenuItem, StudioMenuIcon.FilterBeat);
+            AttachMenuIcon(boxSelectFilterVideoStartToolStripMenuItem, StudioMenuIcon.FilterVideo);
+
+            // Options
+            AttachMenuIcon(follwTrackPrgressToolStripMenuItem, StudioMenuIcon.FollowScroll);
+            AttachMenuIcon(m_languageMenuItem, StudioMenuIcon.Language);
+            AttachMenuIcon(m_langEnglishItem, StudioMenuIcon.LangEn);
+            AttachMenuIcon(m_langChineseItem, StudioMenuIcon.LangZh);
+
+            // Controls (cache Play & Pause icons so playback state toggles stay in Studio vector style)
+            m_toolbarPlayIcon = CreateOwnedIcon(StudioMenuIcon.PlayPause, 18);
+            m_toolbarPauseIcon = CreateOwnedIcon(StudioMenuIcon.Pause, 18);
+            m_menuPlayIcon = CreateOwnedIcon(StudioMenuIcon.PlayPause, 16);
+            m_menuPauseIcon = CreateOwnedIcon(StudioMenuIcon.Pause, 16);
+            if (playPauseToolStripMenuItem != null)
+            {
+                StudioTheme.BindMenuIcon(playPauseToolStripMenuItem, StudioMenuIcon.PlayPause);
+                playPauseToolStripMenuItem.Image = m_menuPlayIcon;
+            }
+            AttachMenuIcon(stopToolStripMenuItem, StudioMenuIcon.Stop);
+            if (toolStripButton1 != null)
+            {
+                StudioTheme.BindMenuIcon(toolStripButton1, StudioMenuIcon.PlayPause);
+                toolStripButton1.Image = m_toolbarPlayIcon;
+            }
+            AttachMenuIcon(toolStripButton2, StudioMenuIcon.Stop, 18);
+
+            // Views
+            AttachMenuIcon(resetZoomToolStripMenuItem, StudioMenuIcon.ResetZoom);
+
+            // Window
+            AttachMenuIcon(propertiesToolStripMenuItem1, StudioMenuIcon.Properties);
+            AttachMenuIcon(debugOutpuToolStripMenuItem, StudioMenuIcon.OutputLog);
+            AttachMenuIcon(notesToolStripMenuItem1, StudioMenuIcon.NotesPalette);
+            AttachMenuIcon(soundsToolStripMenuItem1, StudioMenuIcon.SoundsList);
+            AttachMenuIcon(eventsToolStripMenuItem, StudioMenuIcon.EventsTable);
+            AttachMenuIcon(m_gameplayPreviewMenuItem, StudioMenuIcon.GameplayPreview);
+            AttachMenuIcon(m_bgaPreviewMenuItem, StudioMenuIcon.BgaPreview);
+            AttachMenuIcon(fMODInformationsToolStripMenuItem1, StudioMenuIcon.AudioEngine);
+
+            // Help
+            AttachMenuIcon(aboutToolStripMenuItem, StudioMenuIcon.About);
+
+            // Row 2 command bar workflow dropdowns (18x18 matching Row 1 StudioDocumentRail)
+            AttachMenuIcon(toolStripDropDownButton1, StudioMenuIcon.Quantize, 18);
+            AttachMenuIcon(ThemeDropDownButton, StudioMenuIcon.SkinTheme, 18);
+            AttachMenuIcon(zoneRendererToolStripDropDownButton, StudioMenuIcon.LaneGuide, 18);
+            AttachMenuIcon(eventDisplayModeToolStripDropDownButton, StudioMenuIcon.DisplayMode, 18);
         }
 
         private void AddToolButton(TimelineTool tool, string text)
@@ -599,11 +788,11 @@ namespace DJMaxEditor
                 AutoSize = false,
                 CheckOnClick = false,
                 DisplayStyle = ToolStripItemDisplayStyle.Text,
-                Font = StudioTheme.StrongFont(7.75f),
+                Font = StudioTheme.BodyFont(8.5f),
                 ForeColor = StudioTheme.MutedText,
                 Height = 28,
                 Margin = new Padding(2, 1, 2, 1),
-                Width = text.Length > 8 ? 76 : 68
+                Width = text.Length > 8 ? 78 : 70
             };
             button.Click += delegate { SetActiveTool(tool); };
             m_toolButtons.Add(tool, button);
@@ -615,85 +804,109 @@ namespace DJMaxEditor
             m_commands.Register(new StudioCommand(
                 "application.command-palette", "Open command palette", "Application",
                 Keys.Control | Keys.K, StudioCommandContext.Global,
-                () => true, () => string.Empty, ShowCommandPalette));
+                () => true, () => string.Empty, ShowCommandPalette,
+                "打开命令面板", "应用"));
             m_commands.Register(new StudioCommand(
                 "document.open", "Open chart", "Document", Keys.Control | Keys.O,
                 StudioCommandContext.Global, () => true, () => string.Empty,
-                () => openToolStripMenuItem_Click(this, EventArgs.Empty)));
+                () => openToolStripMenuItem_Click(this, EventArgs.Empty),
+                "打开谱面", "文档"));
             m_commands.Register(new StudioCommand(
                 "document.save", "Save chart", "Document", Keys.Control | Keys.S,
                 StudioCommandContext.Document, () => _documentContext != null,
-                () => "Open a chart before saving.", () => SaveCurrentDocument()));
+                () => StudioLocale.T("Open a chart before saving.", "请先打开谱面再保存。"),
+                () => SaveCurrentDocument(),
+                "保存谱面", "文档"));
             m_commands.Register(new StudioCommand(
                 "document.save-as", "Save chart as", "Document", Keys.Control | Keys.Shift | Keys.S,
                 StudioCommandContext.Document, () => _documentContext != null,
-                () => "Open a chart before saving.", () => saveAsToolStripMenuItem_Click(this, EventArgs.Empty)));
+                () => StudioLocale.T("Open a chart before saving.", "请先打开谱面再保存。"),
+                () => saveAsToolStripMenuItem_Click(this, EventArgs.Empty),
+                "谱面另存为", "文档"));
             m_commands.Register(new StudioCommand(
                 "transport.play-pause", "Play or pause", "Playback", Keys.Space,
                 StudioCommandContext.Global, () => true, () => string.Empty,
-                () => toolStripButton1_Click(this, EventArgs.Empty)));
+                () => toolStripButton1_Click(this, EventArgs.Empty),
+                "播放 / 暂停", "播放"));
             m_commands.Register(new StudioCommand(
                 "panel.gameplay-preview", "Show gameplay preview", "Panels", Keys.None,
                 StudioCommandContext.Global, () => true, () => string.Empty,
-                ShowGameplayPreview));
+                ShowGameplayPreview,
+                "显示实时游玩预览", "面板"));
             m_commands.Register(new StudioCommand(
                 "panel.bga-preview", "Show BGA preview", "Panels", Keys.None,
                 StudioCommandContext.Global, () => true, () => string.Empty,
-                ShowBgaPreview));
+                ShowBgaPreview,
+                "显示 BGA 预览", "面板"));
             m_commands.Register(new StudioCommand(
                 "edit.undo", "Undo", "Edit", Keys.Control | Keys.Z,
                 StudioCommandContext.Document, () => _documentContext != null && m_undoManager.CanUndo,
-                () => "There is nothing to undo.", () => undoToolStripMenuItem_Click(this, EventArgs.Empty)));
+                () => StudioLocale.T("There is nothing to undo.", "没有可撤销的操作。"),
+                () => undoToolStripMenuItem_Click(this, EventArgs.Empty),
+                "撤销", "编辑"));
             m_commands.Register(new StudioCommand(
                 "edit.redo", "Redo", "Edit", Keys.Control | Keys.Y,
                 StudioCommandContext.Document, () => _documentContext != null && m_undoManager.CanRedo,
-                () => "There is nothing to redo.", () => redoToolStripMenuItem_Click(this, EventArgs.Empty)));
-            RegisterToolCommand("tool.select", "Select tool", Keys.V, TimelineTool.Select);
-            RegisterToolCommand("tool.draw", "Draw tool", Keys.B, TimelineTool.Draw);
-            RegisterToolCommand("tool.erase", "Erase tool", Keys.E, TimelineTool.Erase);
-            RegisterToolCommand("tool.pan", "Pan tool", Keys.H, TimelineTool.Pan);
+                () => StudioLocale.T("There is nothing to redo.", "没有可重做的操作。"),
+                () => redoToolStripMenuItem_Click(this, EventArgs.Empty),
+                "重做", "编辑"));
+            RegisterToolCommand("tool.select", "Select tool", "选择工具", Keys.V, TimelineTool.Select);
+            RegisterToolCommand("tool.draw", "Draw tool", "绘制工具", Keys.B, TimelineTool.Draw);
+            RegisterToolCommand("tool.erase", "Erase tool", "擦除工具", Keys.E, TimelineTool.Erase);
+            RegisterToolCommand("tool.pan", "Pan tool", "平移工具", Keys.H, TimelineTool.Pan);
+            m_commands.Register(new StudioCommand(
+                "view.surface-vertical", "Switch to Vertical VSRG Editor", "View", Keys.None,
+                StudioCommandContext.Global, () => true, () => string.Empty,
+                () => SetEditorSurface(EditorSurfaceKind.VerticalVsrg),
+                "切换到垂直 VSRG 编辑器", "视图"));
             m_commands.Register(new StudioCommand(
                 "view.reset-zoom", "Reset zoom", "View", Keys.R,
                 StudioCommandContext.Timeline, () => _documentContext != null,
-                () => "Open a chart before resetting the zoom.",
-                () => m_editorForm.ResetActiveZoom()));
+                () => StudioLocale.T("Open a chart before resetting the zoom.", "请先打开谱面再重置缩放。"),
+                () => m_editorForm.ResetActiveZoom(),
+                "重置缩放", "视图"));
             m_commands.Register(new StudioCommand(
                 "view.split-panes", "Toggle split editor panes", "View", Keys.S,
                 StudioCommandContext.Global, () => true, () => string.Empty,
-                () => SetSplitView(!_splitViewEnabled)));
+                () => SetSplitView(!_splitViewEnabled),
+                "切换上下分屏编辑视图", "视图"));
             m_commands.Register(new StudioCommand(
                 "view.split-documents", "Split open charts top and bottom", "View", Keys.None,
                 StudioCommandContext.Document, () => _documents.Count >= 2,
-                () => "Open at least two charts to split the document area.",
-                () => SetDocumentSplit(!_documentSplitEnabled)));
+                () => StudioLocale.T("Open at least two charts to split the document area.", "请至少打开两份谱面以启用上下分屏对比。"),
+                () => SetDocumentSplit(!_documentSplitEnabled),
+                "上下分屏对比已打开的谱面", "视图"));
             RegisterWorkspaceCommand(
-                "workspace.editing", "Use Editing workspace", StudioWorkspacePreset.Editing);
+                "workspace.editing", "Use Editing workspace", "切换到编辑工作区", StudioWorkspacePreset.Editing);
             RegisterWorkspaceCommand(
-                "workspace.preview", "Use Preview workspace", StudioWorkspacePreset.Preview);
+                "workspace.preview", "Use Preview workspace", "切换到预览工作区", StudioWorkspacePreset.Preview);
             RegisterWorkspaceCommand(
-                "workspace.compact", "Use Compact workspace", StudioWorkspacePreset.Compact);
+                "workspace.compact", "Use Compact workspace", "切换到紧凑工作区", StudioWorkspacePreset.Compact);
         }
 
-        private void RegisterToolCommand(string id, string name, Keys shortcut, TimelineTool tool)
+        private void RegisterToolCommand(string id, string name, string nameZh, Keys shortcut, TimelineTool tool)
         {
             m_commands.Register(new StudioCommand(
                 id, name, "Tools", shortcut, StudioCommandContext.Timeline,
                 CanUseEditingTools,
                 () => _documentContext == null
-                    ? "Open a chart before choosing an editing tool."
-                    : "Editing is unavailable for this document or timeline.",
-                () => SetActiveTool(tool)));
+                    ? StudioLocale.T("Open a chart before choosing an editing tool.", "请先打开谱面再选择编辑工具。")
+                    : StudioLocale.T("Editing is unavailable for this document or timeline.", "当前文档或视图暂不支持编辑。"),
+                () => SetActiveTool(tool),
+                nameZh, "工具"));
         }
 
         private void RegisterWorkspaceCommand(
             string id,
             string name,
+            string nameZh,
             StudioWorkspacePreset preset)
         {
             m_commands.Register(new StudioCommand(
                 id, name, "Workspaces", Keys.None, StudioCommandContext.Global,
                 () => true, () => string.Empty,
-                () => ApplyWorkspacePreset(preset)));
+                () => ApplyWorkspacePreset(preset),
+                nameZh, "工作区"));
         }
 
         private void ShowCommandPalette()
@@ -711,19 +924,101 @@ namespace DJMaxEditor
             }
         }
 
+        private void EnsureGameplayPreviewForm()
+        {
+            if (m_preview != null && !m_preview.IsDisposed)
+            {
+                return;
+            }
+            m_preview = new GameplayPreviewForm();
+            m_preview.SpriteStyleChanged += GameplayPreview_SpriteStyleChanged;
+            StudioTheme.ApplyToForm(m_preview);
+        }
+
+        private void GameplayPreview_SpriteStyleChanged(TechnikaSpriteStyle style)
+        {
+            if (style == null || IsDisposed || Disposing)
+            {
+                return;
+            }
+            if (!(m_currentEventsTheme is TechnikaThemeRenderer))
+            {
+                return;
+            }
+            EditorForm refForm = _activeDocument?.Form ?? m_editorForm;
+            if (refForm == null || refForm.IsDisposed || refForm.Editor == null)
+            {
+                return;
+            }
+            IEventRenderer matched = MatchTechnikaSkinForStyle(refForm.Editor.EventsThemeList, style);
+            if (matched == null || object.ReferenceEquals(matched, m_currentEventsTheme))
+            {
+                return;
+            }
+            FeatureFlags.SetEditorNoteSkin(matched.GetName());
+            ApplyEventsTheme(matched);
+        }
+
         private void ShowGameplayPreview()
         {
-            if (m_preview == null || m_preview.IsDisposed)
+            EnsureGameplayPreviewForm();
+            m_preview.Bind(_documentContext);
+            if (m_preview.DockState == DockState.Unknown || m_preview.DockState == DockState.Hidden)
             {
-                m_preview = new GameplayPreviewForm();
-                StudioTheme.ApplyToForm(m_preview);
-                m_preview.Bind(_documentContext);
+                if (m_propertiesForm != null && !m_propertiesForm.IsDisposed && m_propertiesForm.Pane != null)
+                {
+                    m_preview.Show(m_propertiesForm.Pane, (IDockContent)null);
+                }
+                else
+                {
+                    m_preview.Show(dockPanel, DockState.DockRight);
+                }
             }
-
-            m_preview.Show(dockPanel);
+            else
+            {
+                m_preview.Show(dockPanel);
+            }
             m_preview.Activate();
             m_preview.RefreshPlaybackImmediately();
-            SetStudioStatus("GAMEPLAY PREVIEW  •  VIEW ONLY");
+            SetStudioStatus(StudioLocale.T(
+                "GAMEPLAY PREVIEW  •  VIEW ONLY",
+                "实时游玩预览  •  仅查看"));
+        }
+
+        private void EnsureGameplayPreviewVisibleForPlayback()
+        {
+            EnsureGameplayPreviewForm();
+            m_preview.Bind(_documentContext);
+            bool isHidden = !m_preview.Visible ||
+                m_preview.DockState == DockState.Unknown ||
+                m_preview.DockState == DockState.Hidden;
+            bool isBackgroundTab = m_preview.Pane != null &&
+                !object.ReferenceEquals(m_preview.Pane.ActiveContent, m_preview);
+
+            if (isHidden)
+            {
+                if (m_propertiesForm != null && !m_propertiesForm.IsDisposed && m_propertiesForm.Pane != null)
+                {
+                    m_preview.Show(m_propertiesForm.Pane, (IDockContent)null);
+                }
+                else
+                {
+                    m_preview.Show(dockPanel, DockState.DockRight);
+                }
+            }
+            if (isHidden || isBackgroundTab)
+            {
+                if (m_preview.Pane != null)
+                {
+                    m_preview.Pane.ActiveContent = m_preview;
+                }
+                m_preview.Activate();
+                if (m_editorForm != null && !m_editorForm.IsDisposed)
+                {
+                    m_editorForm.Activate();
+                }
+            }
+            m_preview.RefreshPlaybackImmediately();
         }
 
         private void ShowBgaPreview()
@@ -770,7 +1065,7 @@ namespace DJMaxEditor
                 {
                     case StudioWorkspacePreset.Editing:
                         dockPanel.DockLeftPortion = 0.14;
-                        dockPanel.DockRightPortion = 0.18;
+                        dockPanel.DockRightPortion = 0.24;
                         dockPanel.DockBottomPortion = 0.18;
                         m_notes.Show(dockPanel, DockState.DockLeft);
                         if (m_notes.Pane != null)
@@ -782,8 +1077,19 @@ namespace DJMaxEditor
                             m_audioList.Show(dockPanel, DockState.DockLeft);
                         }
                         m_propertiesForm.Show(dockPanel, DockState.DockRight);
-                        m_debugOutput.Show(dockPanel, DockState.DockBottom);
-                        m_notes.Activate();
+                        EnsureGameplayPreviewForm();
+                        if (m_propertiesForm.Pane != null)
+                        {
+                            m_preview.Show(m_propertiesForm.Pane, (IDockContent)null);
+                        }
+                        else
+                        {
+                            m_preview.Show(dockPanel, DockState.DockRight);
+                        }
+                        m_preview.Bind(_documentContext);
+                        m_debugOutput.Show(dockPanel, DockState.DockBottomAutoHide);
+                        ActivateSmartLeftDockTab(_documentContext?.Model);
+                        m_preview.Activate();
                         break;
 
                     case StudioWorkspacePreset.Preview:
@@ -798,6 +1104,20 @@ namespace DJMaxEditor
             finally
             {
                 dockPanel.ResumeLayout(true, true);
+            }
+
+            if (preset == StudioWorkspacePreset.Editing && m_preview != null && !m_preview.IsDisposed)
+            {
+                if (m_preview.Pane != null)
+                {
+                    m_preview.Pane.ActiveContent = m_preview;
+                }
+                m_preview.Activate();
+                if (m_editorForm != null && !m_editorForm.IsDisposed)
+                {
+                    m_editorForm.Activate();
+                }
+                m_preview.RefreshPlaybackImmediately();
             }
 
             SetStudioStatus(
@@ -862,15 +1182,13 @@ namespace DJMaxEditor
             }
         }
 
-        private void SetTimelineSurface(bool useTimelineV2)
+        private void SetEditorSurface(EditorSurfaceKind kind)
         {
-            FeatureFlags.SetUseTimelineV2(useTimelineV2);
-            m_timelineV2MenuItem.Checked = useTimelineV2;
             foreach (EditorForm form in AllEditorForms())
             {
                 if (!form.IsDisposed)
                 {
-                    form.SwitchSurface(useTimelineV2);
+                    form.SwitchSurface(kind);
                 }
             }
             UpdateStudioRails();
@@ -888,28 +1206,47 @@ namespace DJMaxEditor
                 m_documentRail.ShowEmpty();
                 m_documentRail.SetDocumentState(false);
                 m_documentRail.SetEditState(false, false);
-                m_statusRail.SetStatus("READY", "SNAP 1/8", "NO DOCUMENT");
+                m_statusRail.SetStatus(
+                    StudioLocale.T("READY", "就绪"),
+                    toolStripDropDownButton1.Text.ToUpperInvariant(),
+                    StudioLocale.T("NO DOCUMENT", "未打开谱面"));
                 UpdateZoomDisplay();
                 return;
             }
 
             DocumentCapabilities capabilities = _documentContext.Capabilities;
-            string surface = m_editorForm.IsLegacySurfaceActive
-                ? "TIMELINE V1"
-                : "TIMELINE V2";
+            bool isVertical = m_editorForm.IsVerticalSurfaceActive;
+            string surfaceKey = isVertical ? "VERTICAL VSRG" : "HORIZONTAL";
+            string surfaceDisplay = isVertical
+                ? StudioLocale.T("VERTICAL", "垂直下落")
+                : StudioLocale.T("HORIZONTAL", "水平谱面");
             m_documentRail.ShowDocument(
                 Path.GetFileName(_documentContext.SourcePath),
-                surface);
+                surfaceKey);
             m_documentRail.SetDocumentState(true);
             m_documentRail.SetEditState(
                 m_undoManager.CanUndo,
                 m_undoManager.CanRedo);
 
             int selected = _documentContext.Selection.Count;
+            string leftStatus = selected == 0
+                ? StudioLocale.T("READY  •  SELECT TOOL", "就绪  •  选择工具")
+                : (StudioLocale.IsChinese
+                    ? "已选 " + selected + " 个事件"
+                    : selected + " EVENT" + (selected == 1 ? string.Empty : "S") + " SELECTED");
+
+            TrackAudioMixer mixer = _documentContext.Model?.TrackMixer;
+            if (mixer != null && (mixer.HasAnyMute || mixer.HasAnySolo))
+            {
+                leftStatus += StudioLocale.IsChinese
+                    ? string.Format("  •  静音:{0} 独奏:{1}", mixer.MutedCount, mixer.SoloedCount)
+                    : string.Format("  •  M:{0} S:{1}", mixer.MutedCount, mixer.SoloedCount);
+            }
+
             m_statusRail.SetStatus(
-                selected == 0 ? "READY  •  SELECT TOOL" : selected + " EVENT" + (selected == 1 ? string.Empty : "S") + " SELECTED",
+                leftStatus,
                 toolStripDropDownButton1.Text.ToUpperInvariant(),
-                surface + "  •  " + capabilities.StatusLabel);
+                surfaceDisplay + "  •  " + FormatStudioCapabilitySummary(capabilities));
             UpdateZoomDisplay();
         }
 
@@ -920,20 +1257,219 @@ namespace DJMaxEditor
                 return;
             }
             string right = _documentContext == null
-                ? "NO DOCUMENT"
-                : _documentContext.Capabilities.StatusLabel;
+                ? StudioLocale.T("NO DOCUMENT", "未打开谱面")
+                : FormatStudioCapabilitySummary(_documentContext.Capabilities);
             m_statusRail.SetStatus(message, toolStripDropDownButton1.Text.ToUpperInvariant(), right);
+        }
+
+        private static string FormatStudioCapabilitySummary(DocumentCapabilities capabilities)
+        {
+            if (capabilities == null)
+            {
+                return StudioLocale.T("NO DOCUMENT", "未打开谱面");
+            }
+            if (string.IsNullOrWhiteSpace(capabilities.GameDisplayName))
+            {
+                return capabilities.StatusLabel;
+            }
+            string access = capabilities.CanEdit
+                ? StudioLocale.T("EDITABLE", "可编辑")
+                : StudioLocale.T("READ ONLY", "只读");
+            return capabilities.GameDisplayName + "  •  " + access;
+        }
+
+        private void OnMainFormLocaleChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(ApplyMainFormLocale));
+                return;
+            }
+            ApplyMainFormLocale();
+        }
+
+        private void ApplyMainFormLocale()
+        {
+            fileToolStripMenuItem.Text = StudioLocale.T("File", "文件");
+            openToolStripMenuItem.Text = StudioLocale.T("Open", "打开");
+            saveToolStripMenuItem.Text = StudioLocale.T("Save", "保存");
+            saveAsToolStripMenuItem.Text = StudioLocale.T("Save As...", "另存为...");
+            exitToolStripMenuItem.Text = StudioLocale.T("Exit", "退出");
+
+            editToolStripMenuItem.Text = StudioLocale.T("Edit", "编辑");
+            undoToolStripMenuItem.Text = StudioLocale.T("Undo", "撤销");
+            redoToolStripMenuItem.Text = StudioLocale.T("Redo", "重做");
+            findNotesToolStripMenuItem.Text = StudioLocale.T("Find Notes by Sound...", "按音频查找音符...");
+
+            selectToolStripMenuItem.Text = StudioLocale.T("Select", "选择");
+            allToolStripMenuItem.Text = StudioLocale.T("All", "全选");
+            deselectToolStripMenuItem.Text = StudioLocale.T("Deselect", "取消选择");
+            inverseToolStripMenuItem.Text = StudioLocale.T("Inverse", "反选");
+            boxSelectFilterToolStripMenuItem.Text = StudioLocale.T("Select Filter", "框选过滤");
+
+            optionsToolStripMenuItem.Text = StudioLocale.T("Options", "选项");
+            follwTrackPrgressToolStripMenuItem.Text = StudioLocale.T("Follow while playing", "播放时跟随滚动");
+            if (m_languageMenuItem != null)
+            {
+                m_languageMenuItem.Text = StudioLocale.T("Language", "界面语言");
+                m_langEnglishItem.Checked = !StudioLocale.IsChinese;
+                m_langChineseItem.Checked = StudioLocale.IsChinese;
+            }
+
+            controlsToolStripMenuItem.Text = StudioLocale.T("Controls", "控制");
+            playPauseToolStripMenuItem.Text = StudioLocale.T("Play/Pause", "播放 / 暂停");
+            stopToolStripMenuItem.Text = StudioLocale.T("Stop", "停止");
+
+            ViewsMenu.Text = StudioLocale.T("Views", "视图");
+            resetZoomToolStripMenuItem.Text = StudioLocale.T("Reset zoom", "重置缩放");
+
+            windowsToolStripMenuItem.Text = StudioLocale.T("Window", "窗口");
+            propertiesToolStripMenuItem1.Text = StudioLocale.T("Inspector", "属性面板");
+            debugOutpuToolStripMenuItem.Text = StudioLocale.T("Output", "输出日志");
+            notesToolStripMenuItem1.Text = StudioLocale.T("Notes", "音符模板");
+            soundsToolStripMenuItem1.Text = StudioLocale.T("Sounds", "音频列表");
+            fMODInformationsToolStripMenuItem1.Text = StudioLocale.T("Audio Engine", "音频引擎");
+            if (m_gameplayPreviewMenuItem != null)
+            {
+                m_gameplayPreviewMenuItem.Text = StudioLocale.T("Gameplay Preview", "实时预览");
+            }
+            if (m_bgaPreviewMenuItem != null)
+            {
+                m_bgaPreviewMenuItem.Text = StudioLocale.T("BGA Preview", "BGA 预览");
+            }
+            toolStripMenuItem1.Text = StudioLocale.T("?", "帮助");
+            aboutToolStripMenuItem.Text = StudioLocale.T("About", "关于");
+
+            if (m_fmod != null && !m_fmod.IsDisposed)
+            {
+                m_fmod.TabText = StudioLocale.T("Audio Engine", "音频引擎");
+            }
+
+            currentProgress.ToolTipText = StudioLocale.T(
+                "Click Time or TICK to jump / play from position",
+                "点击时间或 TICK 跳转到指定位置播放");
+            toolStripDropDownButton1.Text = StudioLocale.T("Quantize  1/", "量化  1/") + Math.Max(1, m_quantizeNoteValue);
+            if (m_currentEventsTheme != null)
+            {
+                ThemeDropDownButton.Text = StudioLocale.T("Skin  ", "皮肤  ") + FormatSkinDisplayName(m_currentEventsTheme);
+            }
+            if (m_noteSkinListBox != null && !m_noteSkinListBox.IsDisposed)
+            {
+                var refEditor = (_activeDocument?.Form ?? m_editorForm)?.Editor;
+                if (refEditor != null)
+                {
+                    PopulateNoteSkinListBox(refEditor.EventsThemeList, m_currentEventsTheme);
+                    if (ThemeDropDownButton.DropDown?.Items.Count > 0 &&
+                        ThemeDropDownButton.DropDown.Items[0] is ToolStripControlHost host)
+                    {
+                        host.Size = m_noteSkinListBox.Size;
+                    }
+                }
+            }
+            if (m_currentZonesTheme != null)
+            {
+                zoneRendererToolStripDropDownButton.Text = StudioLocale.T("Lane Guide  ", "轨道线  ") + m_currentZonesTheme.GetName();
+            }
+            if (eventDisplayModeToolStripDropDownButton != null)
+            {
+                EventDisplayMode activeMode = m_editorForm != null && m_editorForm.Editor != null
+                    ? m_editorForm.Editor.EventDisplayMode
+                    : EventDisplayMode.Attribute;
+                foreach (ToolStripMenuItem item in eventDisplayModeToolStripDropDownButton.DropDownItems)
+                {
+                    if (item.Tag is EventDisplayMode modeTag)
+                    {
+                        item.Text = FormatEventDisplayModeLabel(modeTag);
+                        item.Checked = modeTag == activeMode;
+                    }
+                }
+                eventDisplayModeToolStripDropDownButton.Text = FormatEventDisplayModeLabel(activeMode);
+            }
+
+            if (m_toolsLabel != null) m_toolsLabel.Text = StudioLocale.T("TOOLS", "工具");
+            if (m_toolButtons.ContainsKey(TimelineTool.Select)) m_toolButtons[TimelineTool.Select].Text = StudioLocale.T("V  SELECT", "V  选择");
+            if (m_toolButtons.ContainsKey(TimelineTool.Draw)) m_toolButtons[TimelineTool.Draw].Text = StudioLocale.T("B  DRAW", "B  绘制");
+            if (m_toolButtons.ContainsKey(TimelineTool.Erase)) m_toolButtons[TimelineTool.Erase].Text = StudioLocale.T("E  ERASE", "E  擦除");
+            if (m_toolButtons.ContainsKey(TimelineTool.Pan)) m_toolButtons[TimelineTool.Pan].Text = StudioLocale.T("H  PAN", "H  平移");
+            if (m_resetZoomButton != null)
+            {
+                m_resetZoomButton.Text = StudioLocale.T("R  RESET", "R  重置");
+                m_resetZoomButton.ToolTipText = StudioLocale.T("Reset zoom to 100%", "重置缩放到 100%");
+            }
+            if (m_viewMenuButton != null)
+            {
+                m_viewMenuButton.Text = StudioLocale.T("VIEW", "视图");
+                m_viewMenuButton.ToolTipText = StudioLocale.T("Split chart panes or compare two charts", "上下分屏或双谱面对比");
+                m_splitViewMenuItem.Text = StudioLocale.T("Split Chart Panes", "上下分屏视图");
+                m_docSplitMenuItem.Text = StudioLocale.T("Dual Chart View", "双谱面对比视图");
+            }
+
+            UpdateStudioRails();
+        }
+
+        private void ActivateSmartLeftDockTab(PlayerData model)
+        {
+            if (model == null || m_notes == null || m_notes.IsDisposed || m_audioList == null || m_audioList.IsDisposed)
+            {
+                return;
+            }
+            if (m_notes.Pane == null || !object.ReferenceEquals(m_notes.Pane, m_audioList.Pane))
+            {
+                return;
+            }
+
+            GameplayPreviewProfile profile = GameplayPreviewProfileResolver.Suggest(model).Profile;
+            if (profile == GameplayPreviewProfile.Technika || profile == GameplayPreviewProfile.Cyclon)
+            {
+                m_notes.Pane.ActiveContent = m_notes;
+            }
+            else if (profile == GameplayPreviewProfile.Vsrg)
+            {
+                m_audioList.Pane.ActiveContent = m_audioList;
+            }
+        }
+
+        private static string GetDocumentFormatBadge(PlayerData model)
+        {
+            if (model == null) return string.Empty;
+            switch (model.SourceFormat)
+            {
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff: return "[EZ] ";
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.BmsClassic: return "[BMS] ";
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.TrailerRespectV:
+                    return DJMaxEditor.Modes.VsrgModeResolver.IsRespectVVsrgChart(model) ? "[RV] " : "[TQ] ";
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.PtffDecrypted:
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.PtffEncryptedTechnika: return "[PT] ";
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.TechmaniaTrack: return "[TECH] ";
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.CyclonXml: return "[CYC] ";
+                default: return string.Empty;
+            }
+        }
+
+        private static void UpdateDocumentTabTitle(ChartDocument doc)
+        {
+            if (doc == null || doc.Form == null || doc.Form.IsDisposed || doc.Context == null)
+            {
+                return;
+            }
+            string name = Path.GetFileName(doc.Context.SourcePath);
+            string badge = GetDocumentFormatBadge(doc.Context.Model);
+            string dirty = doc.IsDirty ? "*" : string.Empty;
+            string ro = doc.Context.Model != null && doc.Context.Model.IsReadOnly ? " (RO)" : string.Empty;
+            doc.Form.Title = badge + name + dirty + ro;
         }
 
         private static void ConfigureWorkflowControl(ToolStripDropDownButton button, int width)
         {
             button.AutoSize = false;
+            button.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
             button.Width = width;
             button.Height = 32;
             button.Margin = new Padding(2, 0, 2, 0);
             button.Padding = new Padding(8, 0, 4, 0);
             button.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
-            button.Font = StudioTheme.StrongFont(8.5f);
+            button.Font = StudioTheme.BodyFont(8.75f);
             button.ForeColor = StudioTheme.PrimaryText;
         }
 
@@ -958,9 +1494,17 @@ namespace DJMaxEditor
         private EventData m_currentTemplateEvent;
         private SaveHandler _saveHandler;
         private LoadHandler _loadHandler;
-        private ToolStripMenuItem m_timelineV2MenuItem;
-        private ToolStripButton m_splitViewButton;
-        private ToolStripButton m_docSplitButton;
+        private ToolStripLabel m_toolsLabel;
+        private ToolStripButton m_resetZoomButton;
+        private ToolStripDropDownButton m_viewMenuButton;
+        private ToolStripMenuItem m_splitViewMenuItem;
+        private ToolStripMenuItem m_docSplitMenuItem;
+        private ToolStripMenuItem m_gameplayPreviewMenuItem;
+        private ToolStripMenuItem m_bgaPreviewMenuItem;
+        private ToolStripMenuItem m_languageMenuItem;
+        private ToolStripMenuItem m_langEnglishItem;
+        private ToolStripMenuItem m_langChineseItem;
+        private PlayerData _subscribedMixerModel;
         private bool _splitViewEnabled = Properties.Settings.Default.SplitEditorPanes;
         private bool _documentSplitEnabled;
         private readonly StudioCommandRegistry m_commands = new StudioCommandRegistry();
@@ -968,9 +1512,10 @@ namespace DJMaxEditor
             new Dictionary<TimelineTool, ToolStripButton>();
         private StudioDocumentRail m_documentRail;
         private StudioStatusRail m_statusRail;
+        private StudioPopupListBox m_noteSkinListBox;
         private StudioCommandPaletteForm m_commandPalette;
         private FindSoundNotesForm m_findNotesForm;
-        private GameplayPreviewForm m_preview = new GameplayPreviewForm();
+        private GameplayPreviewForm m_preview;
         private BgaPreviewForm m_bgaPreview = new BgaPreviewForm();
         private TableLayoutPanel m_studioTopHost;
 
@@ -1051,12 +1596,6 @@ namespace DJMaxEditor
                 m_playerData,
                 m_editorForm.ActiveSurface.SupportsEditing,
                 out reason);
-        }
-
-        private void TimelineV2MenuItem_Click(object sender, EventArgs e)
-        {
-            bool enabled = !m_timelineV2MenuItem.Checked;
-            SetTimelineSurface(enabled);
         }
 
         public static IDictionary<int, string> GetAll<TEnum>() where TEnum : struct
@@ -1214,12 +1753,23 @@ namespace DJMaxEditor
 
             if (isPlaying)
             {
+                EnsureGameplayPreviewVisibleForPlayback();
                 StartPlaybackLoops();
             }
             else
             {
                 StopPlaybackLoops();
-                UpdateProgressLabel(force: true);
+                if (m_player.IsStopped && m_playbackPumpWasPlaying)
+                {
+                    m_playbackPumpWasPlaying = false;
+                    // Natural end (or Stop): align editor playhead, transport readout, and
+                    // Gameplay Preview together at tick 0 instead of leaving Preview stranded.
+                    ResetPlayheadToStart();
+                }
+                else
+                {
+                    UpdateProgressLabel(force: true);
+                }
             }
 
             if (editorForm != null && !editorForm.IsDisposed && editorForm.ActiveSurface != null)
@@ -1248,7 +1798,8 @@ namespace DJMaxEditor
             {
                 case EventType.Note:
 
-                    if (soundIndex > 0)
+                    if (soundIndex > 0 &&
+                        (m_playerData.TrackMixer == null || m_playerData.TrackMixer.IsAudible(trackIndex)))
                     {
                         var evTick = eventData.Tick;
                         var currentTick = m_player.GetCurrentTick();
@@ -1301,8 +1852,6 @@ namespace DJMaxEditor
                     filename + " opened read-only (source=" + playerData.SourceFormat + ")");
             }
 
-            ApplyTechnikaThemesForChart(playerData.SourceFormat);
-
             // A chart that is already open gets its tab activated instead of a duplicate.
             ChartDocument existing = _documents.Find(doc =>
                 string.Equals(doc.Context.SourcePath, filename, StringComparison.OrdinalIgnoreCase));
@@ -1338,7 +1887,7 @@ namespace DJMaxEditor
             context.Interaction.ToolChanged += DocumentToolChanged;
 
             form.Bind(context);
-            form.Title = readOnly ? displayName + "  (read-only)" : displayName;
+            UpdateDocumentTabTitle(document);
             if (!form.Visible)
             {
                 form.Show(dockPanel, DockState.Document);
@@ -1375,6 +1924,16 @@ namespace DJMaxEditor
             editor.OnUndoRedo += UndoManager_OnUndoRedo;
             editor.PlayheadSeekRequested += Editor_PlayheadSeekRequested;
             editor.SplitViewEnabled = _splitViewEnabled;
+            var vertical = form.VerticalSurface;
+            if (vertical != null)
+            {
+                vertical.OnSelectItem += Editor_OnSelectItem;
+                vertical.PlayheadSeekRequested += Editor_PlayheadSeekRequested;
+                vertical.AuditionRequested += VerticalSurface_AuditionRequested;
+                vertical.ActiveInstrumentProvider = GetActiveAudioListInstrument;
+                vertical.AudioPlayerProvider = () => m_audioPlayer;
+                vertical.SoundContextKeyProvider = () => GetSoundContextKeyForForm(form);
+            }
             StudioTheme.ApplyToForm(form);
         }
 
@@ -1397,6 +1956,42 @@ namespace DJMaxEditor
                 editor.OnUndoRedo -= UndoManager_OnUndoRedo;
                 editor.PlayheadSeekRequested -= Editor_PlayheadSeekRequested;
             }
+            var vertical = form.VerticalSurface;
+            if (vertical != null)
+            {
+                vertical.OnSelectItem -= Editor_OnSelectItem;
+                vertical.PlayheadSeekRequested -= Editor_PlayheadSeekRequested;
+                vertical.AuditionRequested -= VerticalSurface_AuditionRequested;
+                vertical.ActiveInstrumentProvider = null;
+                vertical.AudioPlayerProvider = null;
+                vertical.SoundContextKeyProvider = null;
+            }
+        }
+
+        private string GetSoundContextKeyForForm(EditorForm form)
+        {
+            ChartDocument doc = _documents.Find(d => object.ReferenceEquals(d.Form, form));
+            if (doc != null)
+            {
+                return doc.SoundContextKey ?? doc.Context?.SourcePath ?? string.Empty;
+            }
+            return _activeDocument?.SoundContextKey ?? _activeDocument?.Context?.SourcePath ?? string.Empty;
+        }
+
+        private void VerticalSurface_AuditionRequested(object sender, EventData evt)
+        {
+            if (evt == null || evt.Instrument == null || evt.Instrument.InsNum == 0 || m_audioPlayer == null)
+            {
+                return;
+            }
+            m_audioPlayer.PlaySound(ReservedChannel, evt.Instrument.InsNum, 1f, evt.Pan, audition: true);
+        }
+
+        private InstrumentData GetActiveAudioListInstrument()
+        {
+            return m_audioList == null || m_audioList.IsDisposed
+                ? null
+                : m_audioList.GetCurrentSelection();
         }
 
         private void Editor_ViewSettingsChanged(object sender, EventArgs e)
@@ -1411,7 +2006,7 @@ namespace DJMaxEditor
 
         private EditorForm CreateDocumentForm()
         {
-            var form = new EditorForm(FeatureFlags.UseTimelineV2);
+            var form = new EditorForm();
             WireEditorForm(form);
             if (m_currentEventsTheme != null)
             {
@@ -1448,11 +2043,17 @@ namespace DJMaxEditor
             }
 
             StopPlaybackLoops();
+            m_playbackPumpWasPlaying = false;
             if (_activeDocument != null && _activeDocument.Form != null && !_activeDocument.Form.IsDisposed)
             {
                 _activeDocument.Form.Editor.IsPlayerPlaying = false;
             }
             m_audioPlayer.StopAllSounds();
+            if (_subscribedMixerModel != null)
+            {
+                _subscribedMixerModel.TrackMixer.Changed -= ActiveTrackMixer_Changed;
+                _subscribedMixerModel = null;
+            }
             _activeDocument = document;
             m_lastPlaybackVirtualTick = -1;
             m_pausedNativeTick = -1;
@@ -1465,7 +2066,7 @@ namespace DJMaxEditor
                 _suppressAudioListInstrumentApply = true;
                 try
                 {
-                    m_audioList.List.DataSource = null;
+                    m_audioList.SetInstruments(null);
                 }
                 finally
                 {
@@ -1489,6 +2090,8 @@ namespace DJMaxEditor
             }
 
             PlayerData model = document.Context.Model;
+            _subscribedMixerModel = model;
+            model.TrackMixer.Changed += ActiveTrackMixer_Changed;
             m_player.LoadPlayerData(model);
             string soundKey = document.SoundContextKey ?? document.Context.SourcePath ?? string.Empty;
             document.SoundContextKey = soundKey;
@@ -1498,18 +2101,21 @@ namespace DJMaxEditor
                 LoadDocumentSounds(model, document.Context.SourcePath);
                 m_audioPlayer.MarkSoundContextLoaded(soundKey);
             }
+            ApplyLoadedAudioTail(model, document);
+            document.Form?.VerticalSurface?.InvalidateWaveform();
             // Rebinding the shared Sounds grid fires SelectionChanged and would otherwise
             // apply the auto-selected row (usually InsNum 0 / "none") onto any notes that
             // were still selected in the document being activated.
             _suppressAudioListInstrumentApply = true;
             try
             {
-                m_audioList.List.DataSource = model.Instruments;
+                m_audioList.SetInstruments(model.Instruments);
             }
             finally
             {
                 _suppressAudioListInstrumentApply = false;
             }
+            ActivateSmartLeftDockTab(model);
             if (m_propertiesForm != null && !m_propertiesForm.IsDisposed)
             {
                 m_propertiesForm.Bind(document.Context);
@@ -1517,18 +2123,7 @@ namespace DJMaxEditor
             if (m_preview != null && !m_preview.IsDisposed)
             {
                 m_preview.Bind(document.Context);
-                // The playfield is where a TECHNIKA chart is read - like the reference project,
-                // opening one brings the preview up on its own instead of waiting for a menu.
-                // BGA discovery/attach runs inside GameplayPreview.Bind so the video paints
-                // under the notes instead of opening a separate dock panel.
-                if (m_preview.Profile == GameplayPreviewProfile.Technika && !m_preview.Visible)
-                {
-                    ShowGameplayPreview();
-                }
-            }
-            else if (GameplayPreviewProfileResolver.Suggest(model).Profile == GameplayPreviewProfile.Technika)
-            {
-                ShowGameplayPreview();
+                m_preview.RefreshPlaybackImmediately();
             }
             if (m_bgaPreview != null && !m_bgaPreview.IsDisposed && m_bgaPreview.Visible)
             {
@@ -1547,6 +2142,7 @@ namespace DJMaxEditor
             {
                 NoteSelect_OnSelectData(m_currentTemplateEvent);
             }
+            ApplyThemesForChart(model);
 
             string displayName = Path.GetFileName(document.Context.SourcePath);
             bool readOnly = model.IsReadOnly;
@@ -1577,6 +2173,11 @@ namespace DJMaxEditor
                 return;
             }
 
+            IReadOnlyList<string> audioDirs = DJMaxEditor.Files.SafeChartPath.DiscoverAudioDirectories(directory);
+            int preferredDirIndex = 0;
+            int loadedCount = 0;
+            int missingCount = 0;
+
             for (int i = 0, l = playerData.Instruments.Count; i < l; i++)
             {
                 InstrumentData instrument = playerData.Instruments[i];
@@ -1585,19 +2186,163 @@ namespace DJMaxEditor
                     continue;
                 }
 
-                if (!DJMaxEditor.Files.SafeChartPath.TryResolveContainedPath(
-                    directory, instrument.Name, out string soundPath))
+                if (!DJMaxEditor.Files.SafeChartPath.TryResolveSoundFile(
+                    audioDirs, instrument.Name, ref preferredDirIndex, out string soundPath, out bool blockedUnsafe))
                 {
-                    Logs.Write("Blocked unsafe sound path {0} - {1}", instrument.InsNum, instrument.Name);
+                    if (blockedUnsafe)
+                    {
+                        Logs.Write("Blocked unsafe sound path {0} - {1}", instrument.InsNum, instrument.Name);
+                    }
+                    else
+                    {
+                        missingCount++;
+                    }
                     continue;
                 }
 
                 bool res = m_audioPlayer.LoadSound(instrument.InsNum, soundPath, 0);
-                if (!res)
+                if (res)
+                {
+                    loadedCount++;
+                }
+                else
                 {
                     Logs.Write("Failed to load sound {0} - {1}", instrument.InsNum, instrument.Name);
                 }
             }
+
+            if (loadedCount > 0 || missingCount > 0)
+            {
+                string resolvedRoot = (preferredDirIndex >= 0 && preferredDirIndex < audioDirs.Count)
+                    ? audioDirs[preferredDirIndex]
+                    : directory;
+                Logs.Write("Loaded {0} sound(s) ({1} missing) from {2}", loadedCount, missingCount, resolvedRoot);
+                if (m_debugOutput != null && !m_debugOutput.IsDisposed)
+                {
+                    m_debugOutput.ReportWarnings(missingCount);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Computes the furthest native tick reached by any note's loaded audio sample
+        /// (backing BGM/MR stems or trailing keysounds), integrated accurately across
+        /// all tempo changes and chart stops.
+        /// </summary>
+        internal static int ComputeAudioEndTick(
+            PlayerData model,
+            Func<uint, uint> getSoundLengthMilliseconds)
+        {
+            if (model == null || model.Tracks == null || getSoundLengthMilliseconds == null)
+            {
+                return 0;
+            }
+
+            DJMaxEditor.Modes.TempoTimeMap timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(model);
+            var soundLengths = new Dictionary<ushort, uint>(256);
+            double maxAudioEndMs = 0.0;
+            const double invVirtualTick = 1.0 / EventData.VirtualTickSize;
+            const uint maxReasonableSampleMs = 30U * 60U * 1000U; // 30-minute safety cap
+
+            foreach (TrackData track in model.Tracks)
+            {
+                if (track == null)
+                {
+                    continue;
+                }
+
+                foreach (EventData ev in track.Events)
+                {
+                    if (ev == null || ev.EventType != EventType.Note ||
+                        ev.Instrument == null || ev.Instrument.InsNum == 0)
+                    {
+                        continue;
+                    }
+
+                    ushort insNum = ev.Instrument.InsNum;
+                    uint lenMs;
+                    if (!soundLengths.TryGetValue(insNum, out lenMs))
+                    {
+                        lenMs = getSoundLengthMilliseconds(insNum);
+                        soundLengths[insNum] = lenMs;
+                    }
+                    if (lenMs == 0 || lenMs > maxReasonableSampleMs)
+                    {
+                        continue;
+                    }
+
+                    double startMs = timeMap.TickToMs(Math.Max(0, ev.VirtualTick) * invVirtualTick);
+                    double endMs = startMs + lenMs;
+                    if (endMs > maxAudioEndMs)
+                    {
+                        maxAudioEndMs = endMs;
+                    }
+                }
+            }
+
+            if (maxAudioEndMs <= 0.0 || double.IsNaN(maxAudioEndMs) || double.IsInfinity(maxAudioEndMs))
+            {
+                return 0;
+            }
+
+            double endTickExact = timeMap.MsToTick(maxAudioEndMs);
+            if (double.IsNaN(endTickExact) || double.IsInfinity(endTickExact) || endTickExact <= 0.0)
+            {
+                return 0;
+            }
+            if (endTickExact >= PlayerData.MaxSafeTick)
+            {
+                return PlayerData.MaxSafeTick;
+            }
+            return (int)Math.Ceiling(endTickExact);
+        }
+
+        private void ApplyLoadedAudioTail(PlayerData model, ChartDocument document)
+        {
+            if (model == null || m_audioPlayer == null)
+            {
+                return;
+            }
+
+            int previousMaxTick = model.MaxTick;
+            int audioEndTick = ComputeAudioEndTick(model, m_audioPlayer.GetSoundLengthMilliseconds);
+            if (audioEndTick > model.AudioEndTick)
+            {
+                model.AudioEndTick = audioEndTick;
+            }
+
+            if (model.MaxTick > previousMaxTick &&
+                document != null && document.Form != null && !document.Form.IsDisposed)
+            {
+                document.Form.Editor?.UpdateDrawableZone();
+                document.Form.Editor?.UpdateScrollbars();
+                document.Form.Editor?.Redraw();
+                document.Form.VerticalSurface?.InvalidateView();
+            }
+        }
+
+        private void ActiveTrackMixer_Changed(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => ActiveTrackMixer_Changed(sender, e)));
+                return;
+            }
+
+            PlayerData model = _documentContext?.Model;
+            if (model != null && m_player != null && m_player.IsPlaying)
+            {
+                TrackAudioMixer mixer = model.TrackMixer;
+                foreach (TrackData track in model.Tracks)
+                {
+                    if (!mixer.IsAudible(track.Idx))
+                    {
+                        m_audioPlayer.StopSound(track.Idx);
+                    }
+                }
+            }
+            UpdateStudioRails();
         }
 
         private void DocumentForm_FormClosing(object sender, FormClosingEventArgs e)
@@ -1842,7 +2587,7 @@ namespace DJMaxEditor
             _ioOperationInProgress = true;
             try
             {
-                ok = RunWithLoadingDialog("Saving pattern...", () =>
+                ok = RunWithLoadingDialog(StudioLocale.T("Saving pattern...", "正在保存谱面..."), () =>
                 {
                     try
                     {
@@ -1877,6 +2622,7 @@ namespace DJMaxEditor
                 if (saved != null)
                 {
                     saved.IsDirty = false;
+                    UpdateDocumentTabTitle(saved);
                 }
                 else if (_activeDocument != null &&
                     object.ReferenceEquals(model, _activeDocument.Context.Model))
@@ -1888,7 +2634,7 @@ namespace DJMaxEditor
                     _activeDocument.SoundContextKey = filename;
                     _activeDocument.Context.SetSourcePath(filename);
                     _activeDocument.IsDirty = false;
-                    _activeDocument.Form.Title = Path.GetFileName(filename);
+                    UpdateDocumentTabTitle(_activeDocument);
                     UpdateStudioRails();
                 }
             }
@@ -1986,6 +2732,25 @@ namespace DJMaxEditor
             }
         }
 
+        private void UpdateViewMenuVisuals()
+        {
+            if (m_splitViewMenuItem != null)
+            {
+                m_splitViewMenuItem.Checked = _splitViewEnabled;
+            }
+            if (m_docSplitMenuItem != null)
+            {
+                m_docSplitMenuItem.Checked = _documentSplitEnabled;
+            }
+            if (m_viewMenuButton != null)
+            {
+                bool anyActive = _splitViewEnabled || _documentSplitEnabled;
+                m_viewMenuButton.ForeColor = anyActive
+                    ? StudioDesignSystem.PulseCyan
+                    : StudioDesignSystem.Muted;
+            }
+        }
+
         private void SetSplitView(bool split)
         {
             _splitViewEnabled = split;
@@ -1997,13 +2762,7 @@ namespace DJMaxEditor
                 }
                 form.Editor.SplitViewEnabled = split;
             }
-            if (m_splitViewButton != null)
-            {
-                m_splitViewButton.Checked = split;
-                m_splitViewButton.ForeColor = split
-                    ? StudioDesignSystem.PulseCyan
-                    : StudioDesignSystem.Muted;
-            }
+            UpdateViewMenuVisuals();
             Properties.Settings.Default.SplitEditorPanes = split;
             Properties.Settings.Default.Save();
         }
@@ -2012,22 +2771,15 @@ namespace DJMaxEditor
         {
             if (split && _documents.Count < 2)
             {
-                if (m_docSplitButton != null)
-                {
-                    m_docSplitButton.Checked = false;
-                }
-                SetStudioStatus("OPEN TWO CHARTS TO USE DUAL CHART VIEW");
+                UpdateViewMenuVisuals();
+                SetStudioStatus(StudioLocale.T(
+                    "OPEN TWO CHARTS TO USE DUAL CHART VIEW",
+                    "请先打开至少两个谱面再启用双谱面对比"));
                 return;
             }
 
             _documentSplitEnabled = split;
-            if (m_docSplitButton != null)
-            {
-                m_docSplitButton.Checked = split;
-                m_docSplitButton.ForeColor = split
-                    ? StudioDesignSystem.PulseCyan
-                    : StudioDesignSystem.Muted;
-            }
+            UpdateViewMenuVisuals();
 
             if (split)
             {
@@ -2126,6 +2878,8 @@ namespace DJMaxEditor
                     return _loadHandler.GetHandlerForExtension(".bms");
                 case DJMaxEditor.Files.FormatDetection.ChartFormat.TechmaniaTrack:
                     return _loadHandler.GetHandlerForExtension(".tech");
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff:
+                    return _loadHandler.GetHandlerForExtension(".ez");
                 default:
                     return null;
             }
@@ -2147,6 +2901,8 @@ namespace DJMaxEditor
                     return _saveHandler.GetHandlerForExtension(".bms");
                 case DJMaxEditor.Files.FormatDetection.ChartFormat.TechmaniaTrack:
                     return _saveHandler.GetHandlerForExtension(".tech");
+                case DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff:
+                    return _saveHandler.GetHandlerForExtension(".ez");
                 default:
                     return null;
             }
@@ -2323,6 +3079,39 @@ namespace DJMaxEditor
             var detection = DJMaxEditor.Files.FormatDetection.ChartFormatDetector.Detect(data, extension);
             DJMaxEditor.Diagnostics.DiagnosticLog.Write("open.detect", Path.GetFileName(filename) + ": " + detection);
 
+            // Opening an EZ2ON .ezi keysound index (including empty 0-byte .ezi files) next to its
+            // companion .ez chart redirects to the .ez chart so tab title, deduplication, editing,
+            // and saving all target the chart.
+            bool isEziRedirectCandidate =
+                (detection.Format == DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff &&
+                 !DJMaxEditor.Files.Ez2On.EzffOpenFile.IsEzffBinary(data)) ||
+                (string.Equals(extension, ".ezi", StringComparison.OrdinalIgnoreCase) &&
+                 !detection.IsOpenable);
+            if (isEziRedirectCandidate &&
+                DJMaxEditor.Files.Ez2On.EzffOpenFile.TryResolveCompanionEz(filename, out string companionEz))
+            {
+                try
+                {
+                    byte[] ezBytes = File.ReadAllBytes(companionEz);
+                    var ezDetection = DJMaxEditor.Files.FormatDetection.ChartFormatDetector.Detect(ezBytes, ".ez");
+                    if (ezDetection.Format == DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff &&
+                        ezDetection.IsOpenable &&
+                        DJMaxEditor.Files.Ez2On.EzffOpenFile.IsEzffBinary(ezBytes))
+                    {
+                        DJMaxEditor.Diagnostics.DiagnosticLog.Write(
+                            "open.ezi",
+                            Path.GetFileName(filename) + " -> " + Path.GetFileName(companionEz));
+                        filename = companionEz;
+                        data = ezBytes;
+                        detection = ezDetection;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DJMaxEditor.Diagnostics.DiagnosticLog.Exception("open.ezi.companion", ex);
+                }
+            }
+
             // Positively-identified encrypted Technika/Trilogy charts are decrypted OFFLINE (no network)
             // via the local PtCodec, on explicit user confirmation. This only runs after a positive
             // encrypted identification — never as a fallback for a generic parse failure.
@@ -2466,7 +3255,8 @@ namespace DJMaxEditor
                 default:
                     title = "Unsupported chart format";
                     message =
-                        "The file does not match PTFF, encrypted Technika, Technika Q trailer format, or a supported XML format. " +
+                        "The file does not match PTFF, encrypted Technika, Respect V / Technika Q trailer, " +
+                        "EZ2ON EZFF (.ez/.ezi), classic BMS, TECHMANIA (.tech), or Cyclon XML format. " +
                         "No decryption or network request was attempted.";
                     break;
             }
@@ -2546,6 +3336,7 @@ namespace DJMaxEditor
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            StudioLocale.LanguageChanged -= OnMainFormLocaleChanged;
             Logs.OnLogWrite -= this.Logs_OnWrite;
             DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.AssetsChanged -= TechnikaAssets_Changed;
             StopPlaybackLoops();
@@ -2553,6 +3344,18 @@ namespace DJMaxEditor
             UpdateTimer?.Stop();
             LongIntervaleTimer?.Stop();
             PlayerTimer?.Stop();
+
+            if (toolStripButton1 != null) toolStripButton1.Image = null;
+            if (playPauseToolStripMenuItem != null) playPauseToolStripMenuItem.Image = null;
+            m_toolbarPlayIcon = null;
+            m_toolbarPauseIcon = null;
+            m_menuPlayIcon = null;
+            m_menuPauseIcon = null;
+            for (int i = 0; i < m_ownedMenuIcons.Count; i++)
+            {
+                m_ownedMenuIcons[i]?.Dispose();
+            }
+            m_ownedMenuIcons.Clear();
 
             if (_singleInstanceServer != null)
             {
@@ -2696,13 +3499,29 @@ namespace DJMaxEditor
                 if (m_isPaused || isStopped)
                 {
                     m_isPaused = true;
-                    toolStripButton1.Image = Resources.wps_play;
-                    playPauseToolStripMenuItem.Image = Resources.wps_play;
+                    StudioTheme.BindMenuIcon(toolStripButton1, StudioMenuIcon.PlayPause);
+                    StudioTheme.BindMenuIcon(playPauseToolStripMenuItem, StudioMenuIcon.PlayPause);
+                    if (m_toolbarPlayIcon != null)
+                    {
+                        toolStripButton1.Image = m_toolbarPlayIcon;
+                    }
+                    if (m_menuPlayIcon != null)
+                    {
+                        playPauseToolStripMenuItem.Image = m_menuPlayIcon;
+                    }
                 }
                 else
                 {
-                    toolStripButton1.Image = Resources.wps_pause;
-                    playPauseToolStripMenuItem.Image = Resources.wps_pause;
+                    StudioTheme.BindMenuIcon(toolStripButton1, StudioMenuIcon.Pause);
+                    StudioTheme.BindMenuIcon(playPauseToolStripMenuItem, StudioMenuIcon.Pause);
+                    if (m_toolbarPauseIcon != null)
+                    {
+                        toolStripButton1.Image = m_toolbarPauseIcon;
+                    }
+                    if (m_menuPauseIcon != null)
+                    {
+                        playPauseToolStripMenuItem.Image = m_menuPauseIcon;
+                    }
                 }
             }
         }
@@ -2725,6 +3544,7 @@ namespace DJMaxEditor
                 m_pausedNativeTick = -1;
                 m_player.Resume();
                 m_audioPlayer.PauseAllSounds();
+                EnsureGameplayPreviewVisibleForPlayback();
                 return;
             }
 
@@ -2745,6 +3565,7 @@ namespace DJMaxEditor
                 m_player.Play(tick);
                 RestoreSoundingVoices(tick);
                 SyncPreviewToPlayhead();
+                EnsureGameplayPreviewVisibleForPlayback();
             }
             else
             {
@@ -2789,7 +3610,7 @@ namespace DJMaxEditor
                 _documentContext.Model.CurrentTick = 0;
                 _documentContext.Model.SmoothVirtualCurrentTick = 0;
             }
-            currentProgress.Text = "00:00:00  |  TICK 0";
+            currentProgress.Text = "00:00.000  |  TICK 0";
             SyncPreviewToPlayhead();
         }
 
@@ -2848,7 +3669,8 @@ namespace DJMaxEditor
 
         private void openToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            openFileDialog1.Filter = _loadHandler.GetFilter();
+            openFileDialog1.Filter = _loadHandler.GetOpenFilter(
+                StudioLocale.T("All Supported Charts", "所有支持的谱面"));
             openFileDialog1.Multiselect = true;
             DialogResult result = openFileDialog1.ShowDialog(this);
             if (result == DialogResult.OK)
@@ -2891,6 +3713,13 @@ namespace DJMaxEditor
             {
                 e.Cancel = true;
                 return;
+            }
+
+            StudioLocale.LanguageChanged -= OnMainFormLocaleChanged;
+            if (_subscribedMixerModel != null)
+            {
+                _subscribedMixerModel.TrackMixer.Changed -= ActiveTrackMixer_Changed;
+                _subscribedMixerModel = null;
             }
 
             try
@@ -3025,7 +3854,7 @@ namespace DJMaxEditor
             clicked.Checked = true;
 
             String s = clicked.Text ?? string.Empty;
-            toolStripDropDownButton1.Text = "Quantize  " + s;
+            toolStripDropDownButton1.Text = StudioLocale.T("Quantize  ", "量化  ") + s;
             string stringValue = s.Replace("1/", "");
 
             int value = 1;
@@ -3185,6 +4014,7 @@ namespace DJMaxEditor
             if (edited != null)
             {
                 edited.IsDirty = true;
+                UpdateDocumentTabTitle(edited);
             }
 
             redoToolStripMenuItem.Enabled = manager.CanRedo;
@@ -3273,15 +4103,213 @@ namespace DJMaxEditor
                     continue;
                 }
 
-                foreach (ToolStripMenuItem it in toolStripDropDownButton.DropDown.Items)
+                foreach (ToolStripItem rawItem in toolStripDropDownButton.DropDown.Items)
                 {
-                    it.Checked = false;
+                    var it = rawItem as ToolStripMenuItem;
+                    if (it != null)
+                    {
+                        it.Checked = false;
+                    }
                 }
 
                 toolStripMenuItem.Checked = true;
+                FeatureFlags.SetEditorNoteSkin(theme.GetName());
                 ApplyEventsTheme(theme);
+                SyncSkinSetToGameplayPreview(theme);
                 break;
             }
+        }
+
+        private void SyncSkinSetToGameplayPreview(IEventRenderer theme)
+        {
+            if (theme == null)
+            {
+                return;
+            }
+            if (theme is TechnikaSpriteEventRenderer techSkin)
+            {
+                if (m_preview != null && !m_preview.IsDisposed)
+                {
+                    m_preview.SelectTechnikaSpriteStyle(techSkin.StyleId);
+                }
+                else
+                {
+                    FeatureFlags.SetPreviewSpriteStyleId(techSkin.StyleId);
+                }
+                return;
+            }
+            if (theme is TechnikaThemeRenderer)
+            {
+                if (m_preview != null && !m_preview.IsDisposed)
+                {
+                    m_preview.SelectTechnikaSpriteStyle("t3:pop:0");
+                }
+                else
+                {
+                    FeatureFlags.SetPreviewSpriteStyleId("t3:pop:0");
+                }
+                return;
+            }
+            string themeKey = theme is RespectVNoteEventRenderer rv
+                ? rv.SkinId
+                : theme.GetName();
+            if (m_preview != null && !m_preview.IsDisposed)
+            {
+                m_preview.ApplyFullSkinSet(themeKey);
+            }
+            else
+            {
+                RespectVSkinCatalog.FullSkinSetSelection set =
+                    RespectVSkinCatalog.Build().ResolveFullSetForTheme(themeKey);
+                if (set != null)
+                {
+                    FeatureFlags.SetPreviewVsrgGearSkinId(set.GearId);
+                    FeatureFlags.SetPreviewVsrgNoteSkinId(set.NoteId);
+                    FeatureFlags.SetPreviewVsrgCoolbombSkinId(set.CoolbombId);
+                    FeatureFlags.SetPreviewVsrgJudgementSkinId(set.JudgementId);
+                    FeatureFlags.SetPreviewVsrgComboSkinId(set.ComboId);
+                    if (!string.IsNullOrWhiteSpace(set.TechnikaStageThemeId))
+                    {
+                        FeatureFlags.SetPreviewTechnikaThemeId(set.TechnikaStageThemeId);
+                    }
+                }
+            }
+        }
+
+        private static string FormatSkinDisplayName(IEventRenderer theme)
+        {
+            if (theme == null)
+            {
+                return string.Empty;
+            }
+            string raw = theme.GetName();
+            if (theme is RespectVNoteEventRenderer || theme is TechnikaSpriteEventRenderer)
+            {
+                return raw;
+            }
+            if (string.Equals(raw, "Default", StringComparison.OrdinalIgnoreCase))
+            {
+                return StudioLocale.T("Default (Vector)", "默认 (矢量)");
+            }
+            if (string.Equals(raw, "Technika", StringComparison.OrdinalIgnoreCase))
+            {
+                return StudioLocale.T("Technika3 (Touch)", "Technika3 (触控音符)");
+            }
+            if (string.Equals(raw, "Trilogy", StringComparison.OrdinalIgnoreCase))
+            {
+                return StudioLocale.T("Trilogy (Built-in)", "Trilogy (内置)");
+            }
+            if (string.Equals(raw, "Cyclon", StringComparison.OrdinalIgnoreCase))
+            {
+                return StudioLocale.T("Cyclon (Touch)", "Cyclon (触控音符)");
+            }
+            return raw;
+        }
+
+        private void PopulateNoteSkinListBox(IEnumerable<IEventRenderer> eventsThemeList, IEventRenderer currentTheme)
+        {
+            if (m_noteSkinListBox == null || m_noteSkinListBox.IsDisposed || eventsThemeList == null)
+            {
+                return;
+            }
+
+            var pinnedThemes = eventsThemeList
+                .Where(t => !(t is RespectVNoteEventRenderer) && !(t is TechnikaSpriteEventRenderer))
+                .ToList();
+            var rvDefault = eventsThemeList
+                .OfType<RespectVNoteEventRenderer>()
+                .FirstOrDefault(t => string.Equals(t.SkinId, "NoteDefault", StringComparison.OrdinalIgnoreCase))
+                ?? eventsThemeList
+                    .OfType<RespectVNoteEventRenderer>()
+                    .FirstOrDefault(t => !t.Descriptor.IsEz2On && !t.Descriptor.IsTrilogy);
+            if (rvDefault != null)
+            {
+                pinnedThemes.Add(rvDefault);
+            }
+            var ezDefault = eventsThemeList
+                .OfType<RespectVNoteEventRenderer>()
+                .FirstOrDefault(t => string.Equals(t.SkinId, "Ez2OnNote_ez2on", StringComparison.OrdinalIgnoreCase))
+                ?? eventsThemeList
+                    .OfType<RespectVNoteEventRenderer>()
+                    .FirstOrDefault(t => t.Descriptor.IsEz2On);
+            if (ezDefault != null)
+            {
+                pinnedThemes.Add(ezDefault);
+            }
+
+            var technikaNoteSkins = eventsThemeList
+                .OfType<TechnikaSpriteEventRenderer>()
+                .Cast<IEventRenderer>()
+                .ToList();
+            var respectVNoteSkins = eventsThemeList
+                .OfType<RespectVNoteEventRenderer>()
+                .Where(t => !t.Descriptor.IsEz2On && !t.Descriptor.IsTrilogy)
+                .OrderByDescending(t => object.ReferenceEquals(t, rvDefault))
+                .ThenBy(t => t.GetName(), StringComparer.OrdinalIgnoreCase)
+                .Cast<IEventRenderer>()
+                .ToList();
+            var trilogyNoteSkins = eventsThemeList
+                .OfType<RespectVNoteEventRenderer>()
+                .Where(t => t.Descriptor.IsTrilogy)
+                .OrderBy(t => t.SkinId, StringComparer.OrdinalIgnoreCase)
+                .Cast<IEventRenderer>()
+                .ToList();
+            var ez2OnNoteSkins = eventsThemeList
+                .OfType<RespectVNoteEventRenderer>()
+                .Where(t => t.Descriptor.IsEz2On)
+                .OrderByDescending(t => object.ReferenceEquals(t, ezDefault))
+                .ThenByDescending(t => string.Equals(t.SkinId, "Ez2OnNote_reboot", StringComparison.OrdinalIgnoreCase))
+                .ThenBy(t => t.GetName(), StringComparer.OrdinalIgnoreCase)
+                .Cast<IEventRenderer>()
+                .ToList();
+
+            var skinEntries = new List<StudioPopupListBox.Entry>();
+            int activeSkinIndex = -1;
+            int popupWidth = 220;
+            System.Drawing.Font skinFont = m_noteSkinListBox.Font ?? StudioTheme.BodyFont(8.75f);
+
+            Action<IEnumerable<IEventRenderer>, bool> appendGroup = (group, addSep) =>
+            {
+                bool any = false;
+                foreach (var theme in group)
+                {
+                    if (!any && addSep && skinEntries.Count > 0)
+                    {
+                        skinEntries.Add(new StudioPopupListBox.Entry(string.Empty, null, true));
+                    }
+                    any = true;
+                    string label = FormatSkinDisplayName(theme);
+                    System.Drawing.Size sz = TextRenderer.MeasureText(
+                        label,
+                        skinFont,
+                        new System.Drawing.Size(int.MaxValue, int.MaxValue),
+                        TextFormatFlags.SingleLine);
+                    popupWidth = Math.Max(popupWidth, sz.Width + 46);
+                    if (activeSkinIndex < 0 &&
+                        currentTheme != null &&
+                        string.Equals(currentTheme.GetName(), theme.GetName(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        activeSkinIndex = skinEntries.Count;
+                    }
+                    skinEntries.Add(new StudioPopupListBox.Entry(label, theme, false));
+                }
+            };
+
+            appendGroup(pinnedThemes, false);
+            appendGroup(technikaNoteSkins, true);
+            appendGroup(respectVNoteSkins, true);
+            appendGroup(trilogyNoteSkins, true);
+            appendGroup(ez2OnNoteSkins, true);
+
+            const int maxVisibleSkinRows = 18;
+            if (skinEntries.Count > maxVisibleSkinRows)
+            {
+                popupWidth += SystemInformation.VerticalScrollBarWidth;
+            }
+            popupWidth = Math.Min(popupWidth, 340);
+
+            m_noteSkinListBox.SetEntries(skinEntries, activeSkinIndex);
+            m_noteSkinListBox.Size = new System.Drawing.Size(popupWidth, m_noteSkinListBox.ComputeHeight(maxVisibleSkinRows));
         }
 
         private void ApplyEventsTheme(IEventRenderer theme)
@@ -3291,37 +4319,288 @@ namespace DJMaxEditor
                 return;
             }
 
+            if (theme is TechnikaSpriteEventRenderer techSkin)
+            {
+                DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.ApplySpriteDirectory(techSkin.NoteRoot);
+            }
+            else if (theme is TechnikaThemeRenderer)
+            {
+                DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.ApplySpriteDirectory(null);
+            }
+
             m_currentEventsTheme = theme;
             foreach (EditorForm form in AllEditorForms())
             {
                 form.Editor.CurrentEventsTheme = theme;
             }
-            ThemeDropDownButton.Text = "Events theme  " + theme.GetName();
+            ThemeDropDownButton.Text = StudioLocale.T("Skin  ", "皮肤  ") + FormatSkinDisplayName(theme);
+            if (m_noteSkinListBox != null && !m_noteSkinListBox.IsDisposed)
+            {
+                m_noteSkinListBox.SetActiveByTag(
+                    theme.GetName(),
+                    (tag, target) => tag is IEventRenderer r &&
+                        string.Equals(r.GetName(), target as string, StringComparison.OrdinalIgnoreCase));
+            }
             m_notes.ApplyTheme(theme);
         }
 
-        // .pt (PTFF), .bytes (Technika Q trailer) and .tech (TECHMANIA) charts all speak the
-        // TECHNIKA note vocabulary: switch the events and zones themes to Technika so the
-        // lanes render properly.
-        private void ApplyTechnikaThemesForChart(DJMaxEditor.Files.FormatDetection.ChartFormat? sourceFormat)
+        // Apply appropriate Note Skin & Lane Guide when opening or activating a chart tab:
+        // - Respect V VSRG (.bytes 4B/5B/6B/8B) preserves any chosen Respect V Note skin (or picks Respect V: Default)
+        //   and auto-selects the matching Respect V 4B/5B/6B/8B Lane Guide.
+        // - DJMax Trilogy (.pt 4K..8K) preserves any chosen Trilogy Note skin (or picks Trilogy: Basic)
+        //   and syncs the Trilogy Preview skin set + Trilogy 4-8 keys Lane Guide.
+        // - EZ2ON (.ez / BMS) switches away from non-matching game skins to EZ2ON skins.
+        // - Classic Technika (.pt / .tech / Technika Q .bytes) switches to Technika (Touch) & Lane Guide.
+        private void ApplyThemesForChart(PlayerData playerData)
         {
-            if (sourceFormat != DJMaxEditor.Files.FormatDetection.ChartFormat.PtffDecrypted &&
-                sourceFormat != DJMaxEditor.Files.FormatDetection.ChartFormat.PtffEncryptedTechnika &&
-                sourceFormat != DJMaxEditor.Files.FormatDetection.ChartFormat.TrailerRespectV &&
-                sourceFormat != DJMaxEditor.Files.FormatDetection.ChartFormat.TechmaniaTrack)
+            if (playerData == null)
             {
                 return;
             }
 
-            var editor = m_editorForm.Editor;
-            var eventsTheme = editor.EventsThemeList.FirstOrDefault(theme => theme.GetName() == "Technika");
-            if (eventsTheme != null && !object.ReferenceEquals(eventsTheme, m_currentEventsTheme))
+            var activeForm = _activeDocument?.Form ?? m_editorForm;
+            if (activeForm == null || activeForm.IsDisposed || activeForm.Editor == null)
             {
-                CheckThemeItem(ThemeDropDownButton, eventsTheme.GetName());
-                ApplyEventsTheme(eventsTheme);
+                return;
+            }
+            var editor = activeForm.Editor;
+            ApplyZoneGuideForChart(playerData);
+
+            if (DJMaxEditor.Modes.VsrgModeResolver.IsRespectVVsrgChart(playerData))
+            {
+                bool alreadyRespectV = m_currentEventsTheme is RespectVNoteEventRenderer curRv &&
+                    !curRv.Descriptor.IsEz2On && !curRv.Descriptor.IsTrilogy;
+                if (!alreadyRespectV)
+                {
+                    string savedSkin = FeatureFlags.EditorNoteSkin;
+                    IEventRenderer target = null;
+                    if (!string.IsNullOrWhiteSpace(savedSkin))
+                    {
+                        target = editor.EventsThemeList.FirstOrDefault(theme =>
+                            theme is RespectVNoteEventRenderer rv &&
+                            !rv.Descriptor.IsEz2On && !rv.Descriptor.IsTrilogy &&
+                            string.Equals(theme.GetName(), savedSkin, StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (target == null)
+                    {
+                        target = editor.EventsThemeList
+                            .OfType<RespectVNoteEventRenderer>()
+                            .FirstOrDefault(theme => string.Equals(theme.SkinId, "NoteDefault", StringComparison.OrdinalIgnoreCase))
+                            ?? (IEventRenderer)editor.EventsThemeList
+                                .OfType<RespectVNoteEventRenderer>()
+                                .FirstOrDefault(theme => !theme.Descriptor.IsEz2On && !theme.Descriptor.IsTrilogy);
+                    }
+                    if (target != null)
+                    {
+                        CheckThemeItem(ThemeDropDownButton, target.GetName());
+                        ApplyEventsTheme(target);
+                        SyncSkinSetToGameplayPreview(target);
+                    }
+                }
+                return;
             }
 
-            var zonesTheme = editor.ZonesThemeList.FirstOrDefault(theme => theme.GetName() == "Technika");
+            if (DJMaxEditor.Modes.VsrgModeResolver.IsTrilogyPtffChart(playerData))
+            {
+                bool alreadyTrilogy = (m_currentEventsTheme is TrilogyThemeRenderer) ||
+                    (m_currentEventsTheme is RespectVNoteEventRenderer curTr && curTr.Descriptor.IsTrilogy);
+                if (!alreadyTrilogy)
+                {
+                    string savedSkin = FeatureFlags.EditorNoteSkin;
+                    IEventRenderer target = null;
+                    if (!string.IsNullOrWhiteSpace(savedSkin))
+                    {
+                        target = editor.EventsThemeList.FirstOrDefault(theme =>
+                            theme is RespectVNoteEventRenderer rv && rv.Descriptor.IsTrilogy &&
+                            string.Equals(theme.GetName(), savedSkin, StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (target == null)
+                    {
+                        target = editor.EventsThemeList
+                            .OfType<RespectVNoteEventRenderer>()
+                            .FirstOrDefault(theme => string.Equals(theme.SkinId, "TrilogyNote_01", StringComparison.OrdinalIgnoreCase))
+                            ?? (IEventRenderer)editor.EventsThemeList
+                                .OfType<RespectVNoteEventRenderer>()
+                                .FirstOrDefault(theme => theme.Descriptor.IsTrilogy)
+                            ?? editor.EventsThemeList.FirstOrDefault(theme => theme is TrilogyThemeRenderer);
+                    }
+                    if (target != null)
+                    {
+                        CheckThemeItem(ThemeDropDownButton, target.GetName());
+                        ApplyEventsTheme(target);
+                        SyncSkinSetToGameplayPreview(target);
+                    }
+                }
+                return;
+            }
+
+            if (playerData.SourceFormat == DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff ||
+                playerData.SourceFormat == DJMaxEditor.Files.FormatDetection.ChartFormat.BmsClassic)
+            {
+                bool alreadyEz2On = m_currentEventsTheme is RespectVNoteEventRenderer curEz && curEz.Descriptor.IsEz2On;
+                bool isNonVsrgTouchTheme = m_currentEventsTheme is TechnikaThemeRenderer || m_currentEventsTheme is CyclonThemeRenderer;
+                bool shouldSwitch = playerData.SourceFormat == DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff
+                    ? !alreadyEz2On
+                    : isNonVsrgTouchTheme || (m_currentEventsTheme is RespectVNoteEventRenderer curOther && !curOther.Descriptor.IsEz2On);
+                if (shouldSwitch)
+                {
+                    string savedSkin = FeatureFlags.EditorNoteSkin;
+                    IEventRenderer target = null;
+                    if (!string.IsNullOrWhiteSpace(savedSkin))
+                    {
+                        target = editor.EventsThemeList.FirstOrDefault(theme =>
+                            theme is RespectVNoteEventRenderer rv && rv.Descriptor.IsEz2On &&
+                            string.Equals(theme.GetName(), savedSkin, StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (target == null)
+                    {
+                        target = editor.EventsThemeList
+                            .OfType<RespectVNoteEventRenderer>()
+                            .FirstOrDefault(theme => string.Equals(theme.SkinId, "Ez2OnNote_ez2on", StringComparison.OrdinalIgnoreCase))
+                            ?? (IEventRenderer)editor.EventsThemeList
+                                .OfType<RespectVNoteEventRenderer>()
+                                .FirstOrDefault(theme => theme.Descriptor.IsEz2On);
+                    }
+                    if (target != null)
+                    {
+                        CheckThemeItem(ThemeDropDownButton, target.GetName());
+                        ApplyEventsTheme(target);
+                        SyncSkinSetToGameplayPreview(target);
+                    }
+                }
+                return;
+            }
+
+            string autoZone = DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(playerData);
+            if (string.Equals(autoZone, "Cyclon", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!(m_currentEventsTheme is CyclonThemeRenderer))
+                {
+                    IEventRenderer target = editor.EventsThemeList.FirstOrDefault(theme => theme is CyclonThemeRenderer);
+                    if (target != null && !object.ReferenceEquals(target, m_currentEventsTheme))
+                    {
+                        CheckThemeItem(ThemeDropDownButton, target.GetName());
+                        ApplyEventsTheme(target);
+                    }
+                }
+                return;
+            }
+            if (string.Equals(autoZone, "Technika", StringComparison.OrdinalIgnoreCase))
+            {
+                bool alreadyTechnika = m_currentEventsTheme is TechnikaThemeRenderer;
+                if (!alreadyTechnika)
+                {
+                    IEventRenderer target = FindPreferredTechnikaTheme(editor.EventsThemeList);
+                    if (target != null && !object.ReferenceEquals(target, m_currentEventsTheme))
+                    {
+                        CheckThemeItem(ThemeDropDownButton, target.GetName());
+                        ApplyEventsTheme(target);
+                    }
+                }
+            }
+        }
+
+        private static IEventRenderer MatchTechnikaSkinForStyle(
+            IEnumerable<IEventRenderer> themes,
+            TechnikaSpriteStyle style)
+        {
+            if (themes == null || style == null)
+            {
+                return null;
+            }
+            if (style.IsPackaged)
+            {
+                return themes.FirstOrDefault(t =>
+                    !(t is TechnikaSpriteEventRenderer) && t is TechnikaThemeRenderer);
+            }
+            TechnikaSpriteEventRenderer exact = themes
+                .OfType<TechnikaSpriteEventRenderer>()
+                .FirstOrDefault(t => string.Equals(t.StyleId, style.Id, StringComparison.OrdinalIgnoreCase));
+            if (exact != null)
+            {
+                return exact;
+            }
+            if (style.Id.StartsWith("t3:", StringComparison.OrdinalIgnoreCase) && style.SetNumber >= 0)
+            {
+                TechnikaSpriteEventRenderer bySet = themes
+                    .OfType<TechnikaSpriteEventRenderer>()
+                    .FirstOrDefault(t =>
+                        t.StyleId.StartsWith("t3:", StringComparison.OrdinalIgnoreCase) &&
+                        t.SetNumber == style.SetNumber);
+                if (bySet != null)
+                {
+                    return bySet;
+                }
+            }
+            return themes.FirstOrDefault(t =>
+                !(t is TechnikaSpriteEventRenderer) && t is TechnikaThemeRenderer);
+        }
+
+        private static IEventRenderer FindPreferredTechnikaTheme(IEnumerable<IEventRenderer> themes)
+        {
+            if (themes == null)
+            {
+                return null;
+            }
+            string persistedStyleId = FeatureFlags.PreviewSpriteStyleId;
+            if (!string.IsNullOrWhiteSpace(persistedStyleId) &&
+                !string.Equals(persistedStyleId, TechnikaSpriteStyle.AutoId, StringComparison.OrdinalIgnoreCase))
+            {
+                TechnikaSpriteEventRenderer exact = themes
+                    .OfType<TechnikaSpriteEventRenderer>()
+                    .FirstOrDefault(t => string.Equals(t.StyleId, persistedStyleId, StringComparison.OrdinalIgnoreCase));
+                if (exact != null)
+                {
+                    return exact;
+                }
+                if (persistedStyleId.StartsWith("t3:", StringComparison.OrdinalIgnoreCase))
+                {
+                    int lastColon = persistedStyleId.LastIndexOf(':');
+                    int parsedSet;
+                    if (lastColon >= 0 &&
+                        int.TryParse(persistedStyleId.Substring(lastColon + 1), out parsedSet))
+                    {
+                        TechnikaSpriteEventRenderer bySet = themes
+                            .OfType<TechnikaSpriteEventRenderer>()
+                            .FirstOrDefault(t =>
+                                t.StyleId.StartsWith("t3:", StringComparison.OrdinalIgnoreCase) &&
+                                t.SetNumber == parsedSet);
+                        if (bySet != null)
+                        {
+                            return bySet;
+                        }
+                    }
+                }
+            }
+            string savedSkin = FeatureFlags.EditorNoteSkin;
+            if (!string.IsNullOrWhiteSpace(savedSkin))
+            {
+                IEventRenderer savedTech = themes.FirstOrDefault(t =>
+                    t is TechnikaThemeRenderer &&
+                    string.Equals(t.GetName(), savedSkin, StringComparison.OrdinalIgnoreCase));
+                if (savedTech != null)
+                {
+                    return savedTech;
+                }
+            }
+            return (IEventRenderer)themes
+                .OfType<TechnikaSpriteEventRenderer>()
+                .FirstOrDefault(t =>
+                    t.StyleId.StartsWith("t3:", StringComparison.OrdinalIgnoreCase) &&
+                    t.SetNumber == 0)
+                ?? themes.FirstOrDefault(t =>
+                    !(t is TechnikaSpriteEventRenderer) && t is TechnikaThemeRenderer);
+        }
+
+        private void ApplyZoneGuideForChart(PlayerData playerData)
+        {
+            if (playerData == null || m_editorForm == null || m_editorForm.IsDisposed)
+            {
+                return;
+            }
+            string targetZoneName = DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(playerData);
+            var zonesTheme = m_editorForm.Editor.ZonesThemeList.FirstOrDefault(theme =>
+                string.Equals(theme.GetName(), targetZoneName, StringComparison.OrdinalIgnoreCase));
             if (zonesTheme != null && !object.ReferenceEquals(zonesTheme, m_currentZonesTheme))
             {
                 CheckThemeItem(zoneRendererToolStripDropDownButton, zonesTheme.GetName());
@@ -3353,7 +4632,7 @@ namespace DJMaxEditor
             {
                 form.Editor.CurrentZonesTheme = theme;
             }
-            zoneRendererToolStripDropDownButton.Text = "Zones theme  " + theme.GetName();
+            zoneRendererToolStripDropDownButton.Text = StudioLocale.T("Lane Guide  ", "轨道线  ") + theme.GetName();
         }
 
         private IEnumerable<EditorForm> AllEditorForms()
@@ -3369,6 +4648,19 @@ namespace DJMaxEditor
         }
 
 
+        private static string FormatEventDisplayModeLabel(EventDisplayMode mode)
+        {
+            switch (mode)
+            {
+                case EventDisplayMode.Attribute: return StudioLocale.T("Attribute", "属性/编号");
+                case EventDisplayMode.Instrument: return StudioLocale.T("Instrument", "音频编号");
+                case EventDisplayMode.Duration: return StudioLocale.T("Duration", "音符时长");
+                case EventDisplayMode.Pan: return StudioLocale.T("Pan", "声像平衡");
+                case EventDisplayMode.Velocity: return StudioLocale.T("Velocity", "音量力度");
+                default: return mode.ToString();
+            }
+        }
+
         private void eventDisplayModeToolStripDropDownButton_DropDownItemClicked(object sender, ToolStripItemClickedEventArgs e)
         {
             if (!(sender is ToolStripDropDownButton toolStripDropDownButton))
@@ -3381,22 +4673,16 @@ namespace DJMaxEditor
                 return;
             }
 
-            var eventDisplayModes = GetAll<EventDisplayMode>();
-            foreach (var eventDisplayMode in eventDisplayModes)
+            if (toolStripMenuItem.Tag is EventDisplayMode selectedMode)
             {
-                if (eventDisplayMode.Value != toolStripMenuItem.Text)
-                {
-                    continue;
-                }
-
                 foreach (ToolStripMenuItem it in toolStripDropDownButton.DropDown.Items)
                 {
                     it.Checked = false;
                 }
 
-                m_editorForm.Editor.EventDisplayMode = (EventDisplayMode)eventDisplayMode.Key;
+                m_editorForm.Editor.EventDisplayMode = selectedMode;
                 toolStripMenuItem.Checked = true;
-                toolStripDropDownButton.Text = eventDisplayMode.Value;
+                toolStripDropDownButton.Text = FormatEventDisplayModeLabel(selectedMode);
             }
         }
 
@@ -3521,6 +4807,10 @@ namespace DJMaxEditor
 
         private int m_playbackLoopsRunning;
 
+        private int m_awaitingIdlePaint;
+
+        private bool m_idleHooked;
+
         private bool m_timerPeriodRequested;
 
         private Thread m_sequencerThread;
@@ -3558,6 +4848,13 @@ namespace DJMaxEditor
             m_lastPlaybackVirtualTick = -1;
             m_playbackPumpWasPlaying = true;
 
+            if (!m_idleHooked)
+            {
+                Application.Idle += OnApplicationIdle;
+                m_idleHooked = true;
+            }
+            Interlocked.Exchange(ref m_awaitingIdlePaint, 0);
+
             m_renderFrameDone?.Dispose();
             m_renderFrameDone = new ManualResetEventSlim(true);
 
@@ -3590,13 +4887,29 @@ namespace DJMaxEditor
             ManualResetEventSlim frameDone = m_renderFrameDone;
             Action pumpUiAction = () =>
             {
+                bool deferUntilIdle = false;
                 try
                 {
-                    PumpPlaybackUiFrame();
+                    if (!IsDisposed && !Disposing && Visible && WindowState != FormWindowState.Minimized)
+                    {
+                        PumpPlaybackUiFrame();
+                        deferUntilIdle = m_player.IsPlaying;
+                    }
                 }
                 finally
                 {
-                    try { frameDone.Set(); } catch (ObjectDisposedException) { }
+                    if (deferUntilIdle)
+                    {
+                        // Release frameDone only on Application.Idle (after Win32 has dispatched
+                        // WM_PAINT to EVERY dirty control in the window). Without this true
+                        // backpressure, a 240 Hz BeginInvoke loop starves sibling controls'
+                        // WM_PAINT after Alt+Tab whenever a frame takes longer than 1/refreshHz.
+                        Interlocked.Exchange(ref m_awaitingIdlePaint, 1);
+                    }
+                    else
+                    {
+                        try { frameDone.Set(); } catch (ObjectDisposedException) { }
+                    }
                 }
             };
 
@@ -3621,7 +4934,10 @@ namespace DJMaxEditor
 
                     if (!frameDone.Wait(0))
                     {
-                        nextSlotAt = now + slotIntervalMs;
+                        // Wait cleanly until Application.Idle signals that Win32 has drained
+                        // WM_PAINT for all dirty controls, instead of skipping an entire
+                        // display slot (which halves 240 fps -> 120 fps on a 0.1ms overrun).
+                        frameDone.Wait(12);
                         continue;
                     }
 
@@ -3646,7 +4962,7 @@ namespace DJMaxEditor
                         break;
                     }
 
-                    nextSlotAt = now + slotIntervalMs;
+                    nextSlotAt = sw.Elapsed.TotalMilliseconds + slotIntervalMs;
                 }
             })
             {
@@ -3656,10 +4972,32 @@ namespace DJMaxEditor
             m_renderPacerThread.Start();
         }
 
+        private void OnApplicationIdle(object sender, EventArgs e)
+        {
+            if (Interlocked.Exchange(ref m_awaitingIdlePaint, 0) != 0)
+            {
+                ManualResetEventSlim done = m_renderFrameDone;
+                if (done != null)
+                {
+                    try { done.Set(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
         private void StopPlaybackLoops()
         {
             Interlocked.Exchange(ref m_playbackLoopsRunning, 0);
+            Interlocked.Exchange(ref m_awaitingIdlePaint, 0);
             m_playbackPumpWasPlaying = false;
+            if (m_idleHooked)
+            {
+                Application.Idle -= OnApplicationIdle;
+                m_idleHooked = false;
+            }
+            if (m_renderFrameDone != null)
+            {
+                try { m_renderFrameDone.Set(); } catch (ObjectDisposedException) { }
+            }
 
             Thread seq = m_sequencerThread;
             m_sequencerThread = null;
@@ -3698,15 +5036,12 @@ namespace DJMaxEditor
             m_lastProgressTextUpdateMs = now;
 
             long currentMs = Math.Max(0L, m_player.GetCurrentMsTime());
-            var tm = TimeSpan.FromMilliseconds(currentMs);
             var tick = m_player.GetCurrentTick();
 
             string progressText = string.Format(
                 CultureInfo.InvariantCulture,
-                "{0:00}:{1:02}:{2:02}  |  TICK {3}",
-                (int)tm.TotalHours,
-                tm.Minutes,
-                tm.Seconds,
+                "{0}  |  TICK {1}",
+                PlayTickDialog.FormatTimeMs(currentMs),
                 tick);
             if (currentProgress.Text != progressText)
             {
@@ -3768,7 +5103,7 @@ namespace DJMaxEditor
                     m_bgaPreview.RefreshPlayback();
                 }
             }
-            if (m_preview != null && !m_preview.IsDisposed)
+            if (m_preview != null && !m_preview.IsDisposed && m_preview.Visible)
             {
                 m_preview.RefreshPlayback();
             }
@@ -3783,6 +5118,14 @@ namespace DJMaxEditor
                     if (editor.DebugClockNowMs - editor.DebugLastPaintAtMs < 100)
                     {
                         frameDelta = editor.DebugLastPaintDeltaMs;
+                    }
+                }
+                else if (editorForm.VerticalSurface != null)
+                {
+                    var vertical = editorForm.VerticalSurface;
+                    if (vertical.DebugClockNowMs - vertical.DebugLastPaintAtMs < 100)
+                    {
+                        frameDelta = vertical.DebugLastPaintDeltaMs;
                     }
                 }
                 else
@@ -3816,21 +5159,26 @@ namespace DJMaxEditor
 
         private void currentProgress_Click(object sender, EventArgs e)
         {
-            using (PlayTickDialog t = new PlayTickDialog(GetPlayheadNativeTick()))
+            PlayPositionFocus initialFocus = PlayPositionFocus.Tick;
+            if (currentProgress.Owner != null && !currentProgress.Owner.IsDisposed)
+            {
+                System.Drawing.Point local = currentProgress.Owner.PointToClient(Cursor.Position);
+                int splitX = currentProgress.Bounds.Left + (int)(currentProgress.Bounds.Width * 0.48);
+                if (local.X < splitX)
+                {
+                    initialFocus = PlayPositionFocus.Time;
+                }
+            }
+
+            PlayerData model = _documentContext != null ? _documentContext.Model : null;
+            using (PlayTickDialog t = new PlayTickDialog(GetPlayheadNativeTick(), model, initialFocus))
             {
                 if (t.ShowDialog(this) != DialogResult.OK)
                 {
                     return;
                 }
-                if (!int.TryParse(t.SetTick, NumberStyles.Integer, CultureInfo.InvariantCulture, out int target) ||
-                    target < 0)
-                {
-                    MessageBox.Show(this, "Please enter a valid non-negative tick number.",
-                        "Invalid tick", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                int clampedTick = Math.Min(target, PlayerData.MaxSafeTick);
-                SeekPlayheadAndMaybePlay(clampedTick * EventData.VirtualTickSize, forcePlay: true);
+                int clampedTick = Math.Max(0, Math.Min(t.TargetTick, PlayerData.MaxSafeTick));
+                SeekPlayheadAndMaybePlay(clampedTick * EventData.VirtualTickSize, forcePlay: t.ShouldAutoPlay);
             }
         }
 
@@ -3857,7 +5205,16 @@ namespace DJMaxEditor
             }
 
             int nativeTick = virtualTick / EventData.VirtualTickSize;
-            currentProgress.Text = "00:00:00  |  TICK " + nativeTick;
+            double seekMs = 0.0;
+            if (_documentContext != null && _documentContext.Model != null)
+            {
+                seekMs = DJMaxEditor.Modes.TempoTimeMap.Build(_documentContext.Model).TickToMs(nativeTick);
+            }
+            currentProgress.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}  |  TICK {1}",
+                PlayTickDialog.FormatTimeMs(seekMs),
+                nativeTick);
             // Force the next pump to treat this as a fresh position.
             m_lastPlaybackVirtualTick = -1;
             m_pausedNativeTick = -1;
@@ -3887,7 +5244,7 @@ namespace DJMaxEditor
         /// </summary>
         private void SyncPreviewToPlayhead()
         {
-            if (m_preview != null && !m_preview.IsDisposed)
+            if (m_preview != null && !m_preview.IsDisposed && m_preview.Visible)
             {
                 m_preview.RefreshPlaybackImmediately();
             }
@@ -4002,6 +5359,10 @@ namespace DJMaxEditor
             for (int i = 0; i < voices.Count; i++)
             {
                 RestoredVoice voice = voices[i];
+                if (m_playerData.TrackMixer != null && !m_playerData.TrackMixer.IsAudible(voice.TrackIndex))
+                {
+                    continue;
+                }
                 if (!m_audioPlayer.PlaySound(
                         voice.TrackIndex,
                         voice.SoundIndex,

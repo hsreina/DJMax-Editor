@@ -48,7 +48,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Zones
                     num2x = vx;
                 }
 
-                DrawString(g, text, InfoFont2, brush, num2x + 40, trackY + height - 50);
+                g.DrawCachedString(text, InfoFont2, brush, num2x + 40, trackY + height - 50);
             }
         }
     }

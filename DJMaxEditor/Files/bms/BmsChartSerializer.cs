@@ -28,6 +28,7 @@ namespace DJMaxEditor.Files.bms
             var metadata = new BmsMetadata();
             var wav = new Dictionary<int, string>();
             var bpmDefinitions = new Dictionary<int, double>();
+            var stopDefinitions = new Dictionary<int, double>();
             var bgmSequences = new List<Sequence>();
             var mergedSequences = new Dictionary<string, Sequence>();
             double initialBpm = 120;
@@ -66,7 +67,7 @@ namespace DJMaxEditor.Files.bms
                         throw Malformed(lineNumber, "object data must contain two characters per slot");
                     if (content.Length == 0) continue;
 
-                    if (channel != "01" && channel != "03" && channel != "08" &&
+                    if (channel != "01" && channel != "03" && channel != "08" && channel != "09" &&
                         CanonicalPlayableChannel(channel) == null)
                     {
                         metadata.PreservedDataLines.Add("#" +
@@ -116,6 +117,11 @@ namespace DJMaxEditor.Files.bms
                 {
                     int id = ParseBase36(command.Substring(3));
                     if (id >= 0) bpmDefinitions[id] = ParsePositiveDouble(value, lineNumber, command);
+                }
+                else if (command.StartsWith("STOP", StringComparison.Ordinal) && command.Length == 6)
+                {
+                    int id = ParseBase36(command.Substring(4));
+                    if (id >= 0) stopDefinitions[id] = ParseNonNegativeDouble(value, lineNumber, command);
                 }
                 else
                 {
@@ -179,6 +185,11 @@ namespace DJMaxEditor.Files.bms
                 tempoTrack.AddEvents(tempoEvents);
             }
 
+            foreach (var stop in ReadStopEvents(mergedSequences.Values, measureStarts, stopDefinitions))
+            {
+                player.Stops.Add(stop);
+            }
+
             // A valid BMS may contain timing only. Keep the generic model safe from empty-track Max().
             if (player.Tracks.Count == 0) AddTrack(player, metadata, "BMS BGM", "01");
             return player;
@@ -219,8 +230,9 @@ namespace DJMaxEditor.Files.bms
             }
 
             var tempoIds = new Dictionary<double, int>();
+            var stopIds = new Dictionary<double, int>();
             var entries = new List<OutputEntry>();
-            var respectTrackChannels = InferRespectTrackChannels(player);
+            var respectTrackChannels = InferRespectTrackChannels(player) ?? InferEzffTrackChannels(player);
             int defaultLane = 0;
             int maxVirtual = 0;
 
@@ -285,11 +297,38 @@ namespace DJMaxEditor.Files.bms
                 }
             }
 
+            if (player.Stops != null && player.Stops.Count > 0)
+            {
+                var timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(player);
+                foreach (var stop in player.Stops.Where(s => s != null && s.HasPositiveDuration).OrderBy(s => s.VirtualTick))
+                {
+                    double bpmAtStop = timeMap.BpmAtTick(stop.Tick);
+                    double units = Math.Round(stop.ResolveBmsStopUnits(bpmAtStop), 6);
+                    if (units <= 0.0) continue;
+                    maxVirtual = Math.Max(maxVirtual, stop.VirtualTick);
+                    int id;
+                    if (!stopIds.TryGetValue(units, out id))
+                    {
+                        id = stopIds.Count + 1;
+                        if (id >= 1296) throw new InvalidOperationException("BMS supports at most 1295 #STOP definitions.");
+                        stopIds[units] = id;
+                    }
+                    entries.Add(new OutputEntry(stop.VirtualTick, "09", id));
+                }
+            }
+
             if (tempoIds.Count > 0)
             {
                 sb.AppendLine();
                 foreach (var tempo in tempoIds.OrderBy(x => x.Value))
                     sb.AppendLine("#BPM" + ToBase36(tempo.Value) + " " + FormatNumber(tempo.Key));
+            }
+
+            if (stopIds.Count > 0)
+            {
+                sb.AppendLine();
+                foreach (var stop in stopIds.OrderBy(x => x.Value))
+                    sb.AppendLine("#STOP" + ToBase36(stop.Value) + " " + FormatNumber(stop.Key));
             }
 
             var measures = BuildOutputMeasures(metadata, maxVirtual);
@@ -592,6 +631,30 @@ namespace DJMaxEditor.Files.bms
             return result;
         }
 
+        internal static Dictionary<uint, string> InferEzffTrackChannels(PlayerData player)
+        {
+            if (player.SourceFormat != ChartFormat.Ez2OnEzff)
+                return null;
+
+            var profile = DJMaxEditor.Modes.VsrgModeResolver.Resolve(player, DJMaxEditor.Modes.VsrgGameStyle.Ez2OnReboot);
+            string[] channels;
+            switch (profile.KeyCount)
+            {
+                case 4: channels = new[] { "11", "12", "13", "14" }; break;
+                case 5: channels = new[] { "11", "12", "13", "14", "15" }; break;
+                case 6: channels = new[] { "11", "12", "13", "14", "15", "18" }; break;
+                case 7: channels = new[] { "11", "12", "13", "14", "15", "18", "19" }; break;
+                default: channels = new[] { "16", "11", "12", "13", "14", "15", "18", "19" }; break;
+            }
+
+            var result = new Dictionary<uint, string>();
+            for (int i = 0; i < profile.Lanes.Count && i < channels.Length; i++)
+            {
+                result[profile.Lanes[i].SourceTrackIdx] = channels[i];
+            }
+            return result;
+        }
+
         private static string CanonicalPlayableChannel(string channel)
         {
             if (channel == null || channel.Length != 2) return null;
@@ -669,6 +732,40 @@ namespace DJMaxEditor.Files.bms
                 double.IsNaN(parsed) || double.IsInfinity(parsed) || parsed <= 0)
                 throw Malformed(line, command + " must be a positive number");
             return parsed;
+        }
+
+        private static double ParseNonNegativeDouble(string value, int line, string command)
+        {
+            double parsed;
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ||
+                double.IsNaN(parsed) || double.IsInfinity(parsed) || parsed < 0)
+                throw Malformed(line, command + " must be a non-negative number");
+            return parsed;
+        }
+
+        private static IEnumerable<ChartStopEvent> ReadStopEvents(
+            IEnumerable<Sequence> all,
+            int[] starts,
+            Dictionary<int, double> stopDefinitions)
+        {
+            var stopsByVirtualTick = new SortedDictionary<int, double>();
+            foreach (var item in EnumerateObjects(all.Where(x => x.Channel == "09"), starts))
+            {
+                double stopUnits;
+                if (!stopDefinitions.TryGetValue(item.ObjectId, out stopUnits) || stopUnits <= 0.0)
+                {
+                    continue;
+                }
+                double existing;
+                stopsByVirtualTick[item.VirtualTick] = stopsByVirtualTick.TryGetValue(item.VirtualTick, out existing)
+                    ? existing + stopUnits
+                    : stopUnits;
+            }
+
+            foreach (var kv in stopsByVirtualTick)
+            {
+                yield return new ChartStopEvent(kv.Key, kv.Value);
+            }
         }
 
         private static string SafeHeader(string value)

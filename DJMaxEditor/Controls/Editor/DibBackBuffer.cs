@@ -101,7 +101,7 @@ namespace DJMaxEditor.Controls.Editor
             }
         }
 
-        public void CopyFrom(DibBackBuffer source, Rectangle clipRect)
+        public void CopyFrom(DibBackBuffer source, Rectangle clipRect, bool flushSource = true)
         {
             if (_disposed || source == null || source._disposed ||
                 _graphics == null || _memDc == IntPtr.Zero ||
@@ -121,8 +121,10 @@ namespace DJMaxEditor.Controls.Editor
                 return;
             }
 
-            source._graphics.Flush(FlushIntention.Sync);
-            _graphics.Flush(FlushIntention.Sync);
+            if (flushSource)
+            {
+                source._graphics.Flush(FlushIntention.Sync);
+            }
             BitBlt(_memDc, x, y, w, h, source._memDc, x, y, SRCCOPY);
         }
 

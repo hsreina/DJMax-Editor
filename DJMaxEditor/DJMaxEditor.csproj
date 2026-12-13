@@ -71,8 +71,8 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="Microsoft.Bcl.AsyncInterfaces, Version=10.0.0.12, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\Microsoft.Bcl.AsyncInterfaces.10.0.12\lib\net462\Microsoft.Bcl.AsyncInterfaces.dll</HintPath>
+    <Reference Include="Microsoft.Bcl.AsyncInterfaces, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\Microsoft.Bcl.AsyncInterfaces.11.0.1\lib\net462\Microsoft.Bcl.AsyncInterfaces.dll</HintPath>
     </Reference>
     <Reference Include="Newtonsoft.Json, Version=13.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
       <HintPath>..\packages\Newtonsoft.Json.13.0.4\lib\net45\Newtonsoft.Json.dll</HintPath>
@@ -97,8 +97,8 @@
       <HintPath>..\packages\System.Buffers.4.6.1\lib\net462\System.Buffers.dll</HintPath>
     </Reference>
     <Reference Include="System.Core" />
-    <Reference Include="System.IO.Pipelines, Version=10.0.0.12, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.IO.Pipelines.10.0.12\lib\net462\System.IO.Pipelines.dll</HintPath>
+    <Reference Include="System.IO.Pipelines, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.IO.Pipelines.11.0.1\lib\net462\System.IO.Pipelines.dll</HintPath>
     </Reference>
     <Reference Include="System.Memory, Version=4.0.5.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Memory.4.6.3\lib\net462\System.Memory.dll</HintPath>
@@ -110,11 +110,11 @@
     <Reference Include="System.Runtime.CompilerServices.Unsafe, Version=6.0.3.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Runtime.CompilerServices.Unsafe.6.1.2\lib\net462\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
     </Reference>
-    <Reference Include="System.Text.Encodings.Web, Version=10.0.0.12, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Text.Encodings.Web.10.0.12\lib\net462\System.Text.Encodings.Web.dll</HintPath>
+    <Reference Include="System.Text.Encodings.Web, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Text.Encodings.Web.11.0.1\lib\net462\System.Text.Encodings.Web.dll</HintPath>
     </Reference>
-    <Reference Include="System.Text.Json, Version=10.0.0.12, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
-      <HintPath>..\packages\System.Text.Json.10.0.12\lib\net462\System.Text.Json.dll</HintPath>
+    <Reference Include="System.Text.Json, Version=11.0.0.1, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
+      <HintPath>..\packages\System.Text.Json.11.0.1\lib\net462\System.Text.Json.dll</HintPath>
     </Reference>
     <Reference Include="System.Threading.Tasks.Extensions, Version=4.2.4.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51, processorArchitecture=MSIL">
       <HintPath>..\packages\System.Threading.Tasks.Extensions.4.6.3\lib\net462\System.Threading.Tasks.Extensions.dll</HintPath>
@@ -137,39 +137,18 @@
       <DependentUpon>AboutForm.cs</DependentUpon>
     </Compile>
     <Compile Include="AudioPlayer\AudioPlayerFmodEx.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineCoordinateSystem.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineEventIndex.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineFrame.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineItem.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineInputBindings.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRow.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRowRange.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRulerCalculator.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineTimeRange.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineViewport.cs" />
-    <Compile Include="Controls\TimelineV2\TimelinePerformanceMonitor.cs" />
-    <Compile Include="Controls\TimelineV2\PlaybackFrameScheduler.cs" />
-    <Compile Include="Controls\TimelineV2\TechnikaNoteClassifier.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineV2Control.cs">
+    <Compile Include="Controls\VerticalEditor\VerticalChartRenderer.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalChartSurface.cs">
       <SubType>UserControl</SubType>
     </Compile>
-    <Compile Include="Controls\TimelineV2\Projection\ITimelineProjection.cs" />
-    <Compile Include="Controls\TimelineV2\Projection\RawTrackProjection.cs" />
-    <Compile Include="Controls\TimelineV2\Projection\TimelineProjectionResult.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\FallbackArtRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\GridRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\ItemRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\MinimapRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\PlayheadRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\RulerRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TechnikaNoteArt.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TimelineRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TimelineRenderTheme.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalEditorLayout.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalWaveformCache.cs" />
     <Compile Include="Editor\Commands\StudioCommand.cs" />
     <Compile Include="Editor\Commands\StudioCommandRegistry.cs" />
     <Compile Include="Editor\EditorSurfaceSelection.cs" />
     <Compile Include="Editor\IEditorSurface.cs" />
     <Compile Include="Editor\LegacyEditorSurfaceAdapter.cs" />
+    <Compile Include="Editor\PlaybackFrameScheduler.cs" />
     <Compile Include="FeatureFlags.cs" />
     <Compile Include="Preview\GameplayPreviewControl.cs">
       <SubType>Component</SubType>
@@ -178,6 +157,7 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="Preview\GameplayPreviewProjector.cs" />
+    <Compile Include="Preview\IGameplayPlayfieldRenderer.cs" />
     <Compile Include="Preview\TechnikaCountIn.cs" />
     <Compile Include="Preview\TechnikaEffectors.cs" />
     <Compile Include="Preview\TechnikaHitEffectProfile.cs" />
@@ -187,6 +167,13 @@
     <Compile Include="Preview\TechnikaPlayfieldRenderer.cs" />
     <Compile Include="Preview\TechnikaPlayfieldTheme.cs" />
     <Compile Include="Preview\TechnikaSpriteStyles.cs" />
+    <Compile Include="Preview\TechnikaStageTheme.cs" />
+    <Compile Include="Preview\RespectVSkinCatalog.cs" />
+    <Compile Include="Preview\RespectVSkinSet.cs" />
+    <Compile Include="Preview\VsrgPlayfieldProjection.cs" />
+    <Compile Include="Preview\VsrgPlayfieldRenderer.cs" />
+    <Compile Include="Preview\CyclonPlayfieldProjection.cs" />
+    <Compile Include="Preview\CyclonPlayfieldRenderer.cs" />
     <Compile Include="UI\StudioDesignSystem.cs" />
     <Compile Include="UI\StudioCommandPaletteForm.cs">
       <SubType>Form</SubType>
@@ -203,6 +190,12 @@
       <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="UI\StudioTheme.cs" />
+    <Compile Include="UI\StudioLocale.cs" />
+    <Compile Include="UI\StudioScrollBar.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\Editor\HorizontalTrackRoleResolver.cs" />
+    <Compile Include="Preview\TechnikaNoteArt.cs" />
     <Compile Include="Video\BgaClockMap.cs" />
     <Compile Include="Video\BgaPlayer.cs" />
     <Compile Include="Video\BgaPreviewControl.cs">
@@ -234,14 +227,17 @@
     <Compile Include="Controls\Editor\Renderers\Events\Null\NullEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Technika\TechnikaEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\EventRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Events\RespectVNoteEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Trilogy\TrilogyEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Renderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\CyclonHdAssets.cs" />
     <Compile Include="Controls\Editor\Renderers\TechnikaHdAssets.cs" />
     <Compile Include="Controls\Editor\Renderers\TracksRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\ZonesRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Cyclon\CyclonZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Null\NullZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Respect\Respect5kZoneRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Zones\Respect\RespectZoneRenderers.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Technika\TechnikaZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy4kZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy5kZoneRenderer.cs" />
@@ -256,6 +252,10 @@
     </Compile>
     <Compile Include="Files\tech\TechOpenFile.cs" />
     <Compile Include="Files\tech\TechSaveFile.cs" />
+    <Compile Include="Files\tech\TechnikaNoteClassifier.cs" />
+    <Compile Include="Files\ez2on\EzffChartSerializer.cs" />
+    <Compile Include="Files\ez2on\EzffOpenFile.cs" />
+    <Compile Include="Files\ez2on\EzffSaveFile.cs" />
     <Compile Include="Files\tech\OggVorbisDuration.cs" />
     <Compile Include="Files\bms\BMESaveFile.cs" />
     <Compile Include="Files\bms\BmsChartSerializer.cs" />
@@ -444,6 +444,9 @@
     <Compile Include="DJMRessources.cs" />
     <Compile Include="Controls\Editor\EditorControl.cs">
       <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="Controls\Editor\EditorControl.Headers.cs">
+      <DependentUpon>EditorControl.cs</DependentUpon>
     </Compile>
     <Compile Include="Controls\Editor\EditorControl.Designer.cs">
       <DependentUpon>EditorControl.cs</DependentUpon>
@@ -810,16 +813,18 @@
   </Target>
   -->
   <!--
-    The TECHNIKA playfield resolves the owner's own arcade sprite extraction from
-    LocalAssets\Technika2 beside the exe (or the DJMAX_EDITOR_TECHNIKA_ASSETS env var).
-    Assets are machine-local and gitignored; this wildcard flows them to the output
-    folder when they exist, exactly like the reference project's Studio shell.
+    Machine-local unpacked skin/theme/Technika arcade assets live under $(ProjectDir)LocalAssets
+    (gitignored) and are incrementally synced into $(TargetDir)LocalAssets on every Build/Rebuild
+    so cleaning or deleting bin\ never loses deployed skins.
   -->
-  <ItemGroup>
-    <Content Include="LocalAssets\Technika2\**\*.png">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-  </ItemGroup>
+  <Target Name="SyncLocalAssets" AfterTargets="Build" Condition="Exists('$(ProjectDir)LocalAssets')">
+    <ItemGroup>
+      <_LocalAssetFiles Include="$(ProjectDir)LocalAssets\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_LocalAssetFiles)"
+          DestinationFiles="@(_LocalAssetFiles->'$(TargetDir)LocalAssets\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets" Condition="Exists('..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets')" />
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>

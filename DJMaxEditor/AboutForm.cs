@@ -9,6 +9,7 @@ using System.Windows.Forms;
 using System.Reflection;
 using System.Deployment.Application;
 using System.Diagnostics;
+using DJMaxEditor.UI;
 
 namespace DJMaxEditor {
     public partial class AboutForm : Form {
@@ -22,7 +23,9 @@ namespace DJMaxEditor {
                 TimeSpan.TicksPerDay * Math.Max(0, version.Build) +
                 TimeSpan.TicksPerSecond * 2L * Math.Max(0, version.Revision)));
 
-            label1.Text = "DJMax Editor - build " + buildDateTime.ToString();
+            Text = StudioLocale.T("About DJMax Editor", "关于 DJMax Editor");
+            label1.Text = StudioLocale.T("DJMax Editor - build ", "DJMax Editor - 构建时间 ") + buildDateTime.ToString();
+            button1.Text = StudioLocale.T("OK", "确定");
         }
 
         private void button1_Click(object sender, EventArgs e) {

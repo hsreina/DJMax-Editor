@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -27,6 +28,7 @@ namespace DJMaxEditor.UI
         private int _selectedIndex = -1;
         private bool _hot;
         private ToolStripDropDown _popup;
+        private long _lastClosedBySelfClickMs;
 
         private TextBox _editor;
         private bool _editable;
@@ -46,8 +48,8 @@ namespace DJMaxEditor.UI
                 ControlStyles.UserPaint, true);
             BackColor = StudioDesignSystem.Deck;
             ForeColor = StudioDesignSystem.Frost;
-            Font = StudioDesignSystem.UtilityFont(8f);
-            Size = new Size(126, 21);
+            Font = StudioDesignSystem.BodyFont(8.5f);
+            Size = new Size(126, 22);
             TabStop = true;
         }
 
@@ -260,11 +262,23 @@ namespace DJMaxEditor.UI
             if (DroppedDown)
             {
                 CloseDropdown();
+                return;
             }
-            else
+            // When the popup is already open with AutoClose=true, clicking this button causes
+            // ToolStripDropDown to close on WM_LBUTTONDOWN milliseconds before OnMouseDown fires.
+            // Suppress immediate re-open so a second left-click cleanly toggles the popup closed.
+            if (_lastClosedBySelfClickMs > 0 && (NowMs() - _lastClosedBySelfClickMs) < 400)
             {
-                OpenDropdown(null);
+                _lastClosedBySelfClickMs = 0;
+                return;
             }
+            _lastClosedBySelfClickMs = 0;
+            OpenDropdown(null);
+        }
+
+        private static long NowMs()
+        {
+            return (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -486,19 +500,27 @@ namespace DJMaxEditor.UI
             }
             CloseDropdown();
 
-            var dropDown = new ToolStripDropDown
+            if (filter == null)
+            {
+                OpenScrollableDropdown();
+                return;
+            }
+
+            var dropDown = new ToolStripDropDownMenu
             {
                 BackColor = StudioDesignSystem.Deck,
                 ForeColor = StudioDesignSystem.Frost,
                 Renderer = DarkPopupRenderer.Instance,
                 Padding = new Padding(2),
-                MaximumSize = new Size(0, 22 * 10 + 8)
+                ShowImageMargin = false,
+                ShowCheckMargin = true,
+                MaximumSize = new Size(0, 24 * 16 + 8)
             };
 
             int width = Width;
             for (int position = 0; position < count; position++)
             {
-                int index = filter == null ? position : filter[position];
+                int index = filter[position];
                 string text = _items[index].ToString();
                 Size textSize = TextRenderer.MeasureText(
                     text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
@@ -512,36 +534,132 @@ namespace DJMaxEditor.UI
                     AutoSize = true
                 };
                 int picked = index;
-                if (filter == null)
+                item.Click += delegate
                 {
-                    item.Checked = index == _selectedIndex;
-                    item.Click += delegate
-                    {
-                        if (_editable)
-                        {
-                            CommitItem(picked);
-                        }
-                        else
-                        {
-                            SelectedIndex = picked;
-                            CloseDropdown();
-                        }
-                    };
-                }
-                else
+                    CommitItem(picked);
+                };
+                if (position == 0)
                 {
-                    item.Click += delegate
-                    {
-                        CommitItem(picked);
-                    };
-                    if (position == 0)
-                    {
-                        item.Select();
-                    }
+                    item.Select();
                 }
                 dropDown.Items.Add(item);
             }
             dropDown.MinimumSize = new Size(width, 0);
+            AttachPopupLifecycle(dropDown, true);
+            _popup = dropDown;
+            _suggesting = true;
+            _highlightIndex = 0;
+            Invalidate();
+            dropDown.Show(this, new Point(0, Height));
+        }
+
+        private void OpenScrollableDropdown()
+        {
+            int count = _items.Count;
+            int width = Width;
+            var labels = new List<StudioPopupListBox.Entry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                string text = _items[i].ToString();
+                Size textSize = TextRenderer.MeasureText(
+                    text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
+                width = Math.Max(width, textSize.Width + 40);
+                labels.Add(new StudioPopupListBox.Entry(text, i, false));
+            }
+
+            int visibleRows = Math.Min(count, 16);
+            bool needsScroll = count > visibleRows;
+            if (needsScroll)
+            {
+                width += SystemInformation.VerticalScrollBarWidth;
+            }
+            width = Math.Min(Math.Max(width, Width), 360);
+
+            var listBox = new StudioPopupListBox
+            {
+                Font = Font
+            };
+            listBox.SetEntries(labels, _selectedIndex);
+            int listHeight = listBox.ComputeHeight(visibleRows);
+            listBox.Size = new Size(width, listHeight);
+
+            var host = new ToolStripControlHost(listBox)
+            {
+                AutoSize = false,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty,
+                Size = listBox.Size
+            };
+
+            var dropDown = new ToolStripDropDown
+            {
+                AutoSize = true,
+                BackColor = StudioDesignSystem.Border,
+                Padding = new Padding(1),
+                Margin = Padding.Empty
+            };
+            dropDown.Items.Add(host);
+
+            listBox.EntryActivated += delegate(object sender, StudioPopupListBox.EntryEventArgs e)
+            {
+                if (e.Entry == null || e.Entry.IsSeparator)
+                {
+                    return;
+                }
+                int picked = (int)e.Entry.Tag;
+                if (_editable)
+                {
+                    CommitItem(picked);
+                }
+                else
+                {
+                    SelectedIndex = picked;
+                    CloseDropdown();
+                }
+            };
+            listBox.CancelRequested += delegate
+            {
+                CloseDropdown();
+            };
+
+            listBox.AttachWheelFilter(dropDown);
+            dropDown.Opened += delegate
+            {
+                listBox.ScrollActiveIntoView();
+                listBox.Focus();
+            };
+
+            AttachPopupLifecycle(dropDown, false);
+            _popup = dropDown;
+            _suggesting = false;
+            _highlightIndex = -1;
+            Invalidate();
+            dropDown.Show(this, new Point(0, Height));
+        }
+
+        private void AttachPopupLifecycle(ToolStripDropDown dropDown, bool suggesting)
+        {
+            dropDown.Closing += delegate(object sender, ToolStripDropDownClosingEventArgs e)
+            {
+                if (e.CloseReason == ToolStripDropDownCloseReason.AppClicked ||
+                    e.CloseReason == ToolStripDropDownCloseReason.AppFocusChange)
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            Point localPt = PointToClient(Cursor.Position);
+                            if (ClientRectangle.Contains(localPt))
+                            {
+                                _lastClosedBySelfClickMs = NowMs();
+                            }
+                        }
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            };
             dropDown.Closed += delegate
             {
                 if (_popup == dropDown)
@@ -553,11 +671,6 @@ namespace DJMaxEditor.UI
                 }
                 ScheduleDropDownDispose(dropDown);
             };
-            _popup = dropDown;
-            _suggesting = filter != null;
-            _highlightIndex = filter == null ? -1 : 0;
-            Invalidate();
-            dropDown.Show(this, new Point(0, Height));
         }
 
         private void MoveHighlight(int delta)
@@ -820,6 +933,434 @@ namespace DJMaxEditor.UI
             {
                 return _items.GetEnumerator();
             }
+        }
+    }
+
+    /// <summary>
+    /// Dark-themed owner-drawn scrollable popup list hosted inside a <see cref="ToolStripDropDown"/>
+    /// via <see cref="ToolStripControlHost"/>. Supports native vertical scrollbar, instant mouse-wheel
+    /// scrolling, hover highlight, separator rows, keyboard navigation, and active checkmark.
+    /// Shared by <see cref="StudioDropdown"/> and the toolbar Note Skin picker.
+    /// </summary>
+    internal sealed class StudioPopupListBox : ListBox
+    {
+        internal sealed class Entry
+        {
+            public Entry(string text, object tag, bool isSeparator)
+            {
+                Text = text ?? string.Empty;
+                Tag = tag;
+                IsSeparator = isSeparator;
+            }
+
+            public string Text { get; }
+            public object Tag { get; }
+            public bool IsSeparator { get; }
+
+            public override string ToString()
+            {
+                return Text;
+            }
+        }
+
+        internal sealed class EntryEventArgs : EventArgs
+        {
+            public EntryEventArgs(Entry entry, int index)
+            {
+                Entry = entry;
+                Index = index;
+            }
+
+            public Entry Entry { get; }
+            public int Index { get; }
+        }
+
+        private const int RowHeight = 24;
+        private int _activeIndex = -1;
+        private int _hoverIndex = -1;
+        private bool _mouseDownOnClient;
+        private ToolStripDropDown _wheelDropDown;
+
+        private sealed class PopupWheelMessageFilter : IMessageFilter
+        {
+            private const int WM_MOUSEWHEEL = 0x020A;
+            private static readonly PopupWheelMessageFilter Instance = new PopupWheelMessageFilter();
+            private static readonly List<StudioPopupListBox> ActivePopups = new List<StudioPopupListBox>();
+            private static bool _installed;
+
+            public static void Register(StudioPopupListBox listBox)
+            {
+                if (listBox == null) return;
+                if (!ActivePopups.Contains(listBox))
+                {
+                    ActivePopups.Add(listBox);
+                }
+                if (!_installed && ActivePopups.Count > 0)
+                {
+                    Application.AddMessageFilter(Instance);
+                    _installed = true;
+                }
+            }
+
+            public static void Unregister(StudioPopupListBox listBox)
+            {
+                if (listBox == null) return;
+                ActivePopups.Remove(listBox);
+                if (_installed && ActivePopups.Count == 0)
+                {
+                    Application.RemoveMessageFilter(Instance);
+                    _installed = false;
+                }
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != WM_MOUSEWHEEL || ActivePopups.Count == 0)
+                {
+                    return false;
+                }
+                for (int i = ActivePopups.Count - 1; i >= 0; i--)
+                {
+                    StudioPopupListBox lb = ActivePopups[i];
+                    if (lb == null || lb.IsDisposed || lb._wheelDropDown == null || lb._wheelDropDown.IsDisposed)
+                    {
+                        ActivePopups.RemoveAt(i);
+                        continue;
+                    }
+                    if (!lb._wheelDropDown.Visible || !lb.IsHandleCreated)
+                    {
+                        continue;
+                    }
+                    int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                    lb.ScrollByWheelDelta(delta);
+                    return true;
+                }
+                if (ActivePopups.Count == 0 && _installed)
+                {
+                    Application.RemoveMessageFilter(Instance);
+                    _installed = false;
+                }
+                return false;
+            }
+        }
+
+        public void AttachWheelFilter(ToolStripDropDown dropDown)
+        {
+            if (dropDown == null) return;
+            _wheelDropDown = dropDown;
+            dropDown.Opened += delegate { PopupWheelMessageFilter.Register(this); };
+            dropDown.Closed += delegate { PopupWheelMessageFilter.Unregister(this); };
+            dropDown.Disposed += delegate { PopupWheelMessageFilter.Unregister(this); };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                PopupWheelMessageFilter.Unregister(this);
+            }
+            base.Dispose(disposing);
+        }
+
+        public StudioPopupListBox()
+        {
+            BackColor = StudioDesignSystem.Deck;
+            ForeColor = StudioDesignSystem.Frost;
+            BorderStyle = BorderStyle.None;
+            DrawMode = DrawMode.OwnerDrawFixed;
+            ItemHeight = RowHeight;
+            IntegralHeight = false;
+            DoubleBuffered = true;
+            TabStop = true;
+        }
+
+        public event EventHandler<EntryEventArgs> EntryActivated;
+        public event EventHandler CancelRequested;
+
+        public int ActiveIndex
+        {
+            get { return _activeIndex; }
+            set
+            {
+                if (_activeIndex == value) return;
+                int prev = _activeIndex;
+                _activeIndex = value;
+                InvalidateItem(prev);
+                InvalidateItem(_activeIndex);
+            }
+        }
+
+        public int ComputeHeight(int maxVisibleRows)
+        {
+            int rows = Math.Max(1, Math.Min(Items.Count, Math.Max(1, maxVisibleRows)));
+            return rows * RowHeight + 2;
+        }
+
+        public void SetEntries(IList<Entry> entries, int activeIndex)
+        {
+            BeginUpdate();
+            try
+            {
+                Items.Clear();
+                if (entries != null)
+                {
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        Items.Add(entries[i]);
+                    }
+                }
+                _activeIndex = activeIndex;
+                _hoverIndex = activeIndex;
+                if (activeIndex >= 0 && activeIndex < Items.Count)
+                {
+                    SelectedIndex = activeIndex;
+                }
+            }
+            finally
+            {
+                EndUpdate();
+            }
+        }
+
+        public void SetActiveByTag(object tag, Func<object, object, bool> equals)
+        {
+            int found = -1;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                var entry = Items[i] as Entry;
+                if (entry != null && !entry.IsSeparator && equals(entry.Tag, tag))
+                {
+                    found = i;
+                    break;
+                }
+            }
+            ActiveIndex = found;
+            if (found >= 0 && found < Items.Count)
+            {
+                SelectedIndex = found;
+            }
+        }
+
+        public void ScrollActiveIntoView()
+        {
+            if (Items.Count == 0) return;
+            int target = _activeIndex >= 0 && _activeIndex < Items.Count ? _activeIndex : 0;
+            int visible = Math.Max(1, ClientSize.Height / RowHeight);
+            int maxTop = Math.Max(0, Items.Count - visible);
+            TopIndex = Math.Max(0, Math.Min(maxTop, target - visible / 3));
+            _hoverIndex = target;
+            Invalidate();
+        }
+
+        public void ScrollByWheelDelta(int delta)
+        {
+            if (Items.Count == 0 || delta == 0)
+            {
+                return;
+            }
+            int visible = Math.Max(1, ClientSize.Height / RowHeight);
+            int maxTop = Math.Max(0, Items.Count - visible);
+            if (maxTop <= 0)
+            {
+                return;
+            }
+            int notches = Math.Max(1, Math.Abs(delta) / 120);
+            int lines = Math.Max(1, SystemInformation.MouseWheelScrollLines) * notches;
+            int step = delta > 0 ? -lines : lines;
+            int nextTop = Math.Max(0, Math.Min(maxTop, TopIndex + step));
+            if (nextTop != TopIndex)
+            {
+                TopIndex = nextTop;
+                if (IsHandleCreated)
+                {
+                    Point client = PointToClient(Cursor.Position);
+                    if (ClientRectangle.Contains(client))
+                    {
+                        UpdateHover(IndexFromPoint(client));
+                    }
+                }
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            ScrollByWheelDelta(e.Delta);
+            if (e is HandledMouseEventArgs hme)
+            {
+                hme.Handled = true;
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            UpdateHover(IndexFromPoint(e.Location));
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            UpdateHover(-1);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            _mouseDownOnClient = (e.Button == MouseButtons.Left) && ClientRectangle.Contains(e.Location);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            bool allowActivate = _mouseDownOnClient;
+            _mouseDownOnClient = false;
+            if (!allowActivate || e.Button != MouseButtons.Left || !ClientRectangle.Contains(e.Location))
+            {
+                return;
+            }
+            int idx = IndexFromPoint(e.Location);
+            ActivateIndex(idx);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                CancelRequested?.Invoke(this, EventArgs.Empty);
+                e.Handled = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Enter)
+            {
+                int idx = _hoverIndex >= 0 ? _hoverIndex : SelectedIndex;
+                ActivateIndex(idx);
+                e.Handled = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up)
+            {
+                int dir = e.KeyCode == Keys.Down ? 1 : -1;
+                int idx = _hoverIndex >= 0 ? _hoverIndex : (_activeIndex >= 0 ? _activeIndex : 0);
+                for (int tries = 0; tries < Items.Count; tries++)
+                {
+                    idx = (idx + dir + Items.Count) % Items.Count;
+                    var entry = Items[idx] as Entry;
+                    if (entry != null && !entry.IsSeparator)
+                    {
+                        SelectedIndex = idx;
+                        UpdateHover(idx);
+                        break;
+                    }
+                }
+                e.Handled = true;
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        private void ActivateIndex(int idx)
+        {
+            if (idx < 0 || idx >= Items.Count)
+            {
+                return;
+            }
+            var entry = Items[idx] as Entry;
+            if (entry == null || entry.IsSeparator)
+            {
+                return;
+            }
+            ActiveIndex = idx;
+            EntryActivated?.Invoke(this, new EntryEventArgs(entry, idx));
+        }
+
+        private void UpdateHover(int idx)
+        {
+            if (idx < 0 || idx >= Items.Count)
+            {
+                idx = -1;
+            }
+            else if (Items[idx] is Entry e && e.IsSeparator)
+            {
+                idx = -1;
+            }
+            if (_hoverIndex == idx)
+            {
+                return;
+            }
+            int prev = _hoverIndex;
+            _hoverIndex = idx;
+            InvalidateItem(prev);
+            InvalidateItem(_hoverIndex);
+        }
+
+        private void InvalidateItem(int idx)
+        {
+            if (idx >= 0 && idx < Items.Count && IsHandleCreated)
+            {
+                Rectangle rect = GetItemRectangle(idx);
+                if (!rect.IsEmpty)
+                {
+                    Invalidate(rect);
+                }
+            }
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= Items.Count)
+            {
+                return;
+            }
+            var entry = Items[e.Index] as Entry;
+            if (entry == null)
+            {
+                return;
+            }
+
+            Rectangle bounds = e.Bounds;
+            if (entry.IsSeparator)
+            {
+                using (var bg = new SolidBrush(StudioDesignSystem.Deck))
+                using (var pen = new Pen(StudioDesignSystem.Border))
+                {
+                    e.Graphics.FillRectangle(bg, bounds);
+                    int y = bounds.Top + bounds.Height / 2;
+                    e.Graphics.DrawLine(pen, bounds.Left + 8, y, bounds.Right - 8, y);
+                }
+                return;
+            }
+
+            bool isHovered = e.Index == _hoverIndex;
+            bool isActive = e.Index == _activeIndex;
+            Color fill = isHovered
+                ? StudioDesignSystem.Hover
+                : (isActive ? Color.FromArgb(255, 28, 38, 56) : StudioDesignSystem.Deck);
+            using (var bg = new SolidBrush(fill))
+            {
+                e.Graphics.FillRectangle(bg, bounds);
+            }
+
+            if (isActive)
+            {
+                // Draw crisp cyan checkmark in the left gutter.
+                using (var pen = new Pen(StudioDesignSystem.PulseCyan, 1.8f))
+                {
+                    int cx = bounds.Left + 10;
+                    int cy = bounds.Top + bounds.Height / 2;
+                    e.Graphics.DrawLine(pen, cx - 3, cy, cx, cy + 3);
+                    e.Graphics.DrawLine(pen, cx, cy + 3, cx + 5, cy - 4);
+                }
+            }
+
+            Rectangle textRect = new Rectangle(bounds.Left + 24, bounds.Top, Math.Max(0, bounds.Width - 28), bounds.Height);
+            Color fg = isActive ? Color.White : StudioDesignSystem.Frost;
+            TextRenderer.DrawText(
+                e.Graphics,
+                entry.Text,
+                Font,
+                textRect,
+                fg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         }
     }
 }

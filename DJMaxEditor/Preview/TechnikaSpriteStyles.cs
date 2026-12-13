@@ -32,11 +32,20 @@ namespace DJMaxEditor.Preview
         /// <summary>The legacy single-root source: env var or <c>LocalAssets\Technika2</c>.</summary>
         public const string Technika2LocalId = "t2local";
 
-        internal TechnikaSpriteStyle(string id, string displayName, string noteRoot)
+        internal TechnikaSpriteStyle(
+            string id,
+            string displayName,
+            string noteRoot,
+            string skinName = null,
+            string mode = null,
+            int setNumber = -1)
         {
             Id = id;
             DisplayName = displayName;
             NoteRoot = noteRoot;
+            SkinName = skinName;
+            Mode = mode;
+            SetNumber = setNumber;
         }
 
         /// <summary>The persisted, machine-independent identifier.</summary>
@@ -51,6 +60,18 @@ namespace DJMaxEditor.Preview
         /// stored: rebuilt from the catalog probe on every session.
         /// </summary>
         public string NoteRoot { get; private set; }
+
+        /// <summary>
+        /// Human-readable skin name without the mode prefix (e.g. <c>"Rainbow"</c>,
+        /// <c>"NB Ranger"</c>, <c>"Animal"</c>), used by the top toolbar Skin picker.
+        /// </summary>
+        public string SkinName { get; private set; }
+
+        /// <summary>Arcade mode folder (<c>"star"</c> or <c>"pop"</c>), or null if flat.</summary>
+        public string Mode { get; private set; }
+
+        /// <summary>Numeric set index (0..12 for official Technika 3 sets), or -1 if unnumbered.</summary>
+        public int SetNumber { get; private set; }
 
         /// <summary>True when the style re-probes the filesystem like the pre-style preview did.</summary>
         public bool IsAuto
@@ -113,6 +134,117 @@ namespace DJMaxEditor.Preview
         private static bool _installedProbeCompleted;
         private static string _cachedInstalledTechnika3Root;
 
+        /// <summary>
+        /// Official DJMAX TECHNIKA 3 note skin names for arcade set indices 0..12.
+        /// Returns null for custom/modded indices outside the 13 official sets.
+        /// </summary>
+        internal static string GetTechnika3SkinName(int setNumber)
+        {
+            switch (setNumber)
+            {
+                case 0:  return "Technika 3";
+                case 1:  return "Rainbow";
+                case 2:  return "Speaker";
+                case 3:  return "Radar";
+                case 4:  return "LED";
+                case 5:  return "Mirrorball";
+                case 6:  return "Crystal";
+                case 7:  return "NB Ranger";
+                case 8:  return "Son of Sun";
+                case 9:  return "Black";
+                case 10: return "Technika 2";
+                case 11: return "Hexagon";
+                case 12: return "Animal";
+                default: return null;
+            }
+        }
+
+        /// <summary>
+        /// Returns the deduplicated list of concrete Technika note skins suitable for the
+        /// top toolbar Skin dropdown. Since Technika 3's <c>pop</c> and <c>star</c> trees
+        /// share the same 13 visual skins, each numbered set is exposed once (preferring
+        /// <c>pop</c>, which matches the 4-line editor resolution).
+        /// </summary>
+        public static IList<TechnikaSpriteStyle> BuildEditorSkinStyles()
+        {
+            return BuildEditorSkinStyles(Build());
+        }
+
+        internal static IList<TechnikaSpriteStyle> BuildEditorSkinStyles(
+            IList<TechnikaSpriteStyle> catalog)
+        {
+            var result = new List<TechnikaSpriteStyle>();
+            if (catalog == null || catalog.Count == 0)
+            {
+                return result;
+            }
+
+            // Collect official Technika 3 sets deduplicated by SetNumber (preferring Pop).
+            var t3ByNumber = new SortedDictionary<int, TechnikaSpriteStyle>();
+            var mirroredByKey = new Dictionary<string, TechnikaSpriteStyle>(StringComparer.OrdinalIgnoreCase);
+            var mirroredOrder = new List<string>();
+            var others = new List<TechnikaSpriteStyle>();
+
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                TechnikaSpriteStyle style = catalog[i];
+                if (style == null || style.IsAuto || style.IsPackaged || string.IsNullOrWhiteSpace(style.NoteRoot))
+                {
+                    continue;
+                }
+
+                if (style.Id.StartsWith("t3:", StringComparison.OrdinalIgnoreCase) && style.SetNumber >= 0)
+                {
+                    TechnikaSpriteStyle existing;
+                    bool isPop = string.Equals(style.Mode, PopMode, StringComparison.OrdinalIgnoreCase);
+                    if (!t3ByNumber.TryGetValue(style.SetNumber, out existing) || isPop)
+                    {
+                        t3ByNumber[style.SetNumber] = style;
+                    }
+                    continue;
+                }
+
+                if (style.Id.StartsWith("local:", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(style.Mode) &&
+                    style.SetNumber >= 0)
+                {
+                    int firstColon = style.Id.IndexOf(':');
+                    int secondColon = firstColon >= 0 ? style.Id.IndexOf(':', firstColon + 1) : -1;
+                    string packName = secondColon > firstColon
+                        ? style.Id.Substring(firstColon + 1, secondColon - firstColon - 1)
+                        : style.Id;
+                    string dedupeKey = packName + ":" + style.SetNumber.ToString(CultureInfo.InvariantCulture);
+                    bool isPop = string.Equals(style.Mode, PopMode, StringComparison.OrdinalIgnoreCase);
+                    if (!mirroredByKey.ContainsKey(dedupeKey))
+                    {
+                        mirroredOrder.Add(dedupeKey);
+                        mirroredByKey[dedupeKey] = style;
+                    }
+                    else if (isPop)
+                    {
+                        mirroredByKey[dedupeKey] = style;
+                    }
+                    continue;
+                }
+
+                others.Add(style);
+            }
+
+            foreach (KeyValuePair<int, TechnikaSpriteStyle> kv in t3ByNumber)
+            {
+                result.Add(kv.Value);
+            }
+            for (int i = 0; i < others.Count; i++)
+            {
+                result.Add(others[i]);
+            }
+            for (int i = 0; i < mirroredOrder.Count; i++)
+            {
+                result.Add(mirroredByKey[mirroredOrder[i]]);
+            }
+            return result;
+        }
+
         /// <summary>Builds the catalog against the persisted user setting.</summary>
         public static IList<TechnikaSpriteStyle> Build()
         {
@@ -136,7 +268,10 @@ namespace DJMaxEditor.Preview
             if (legacy != null)
             {
                 styles.Add(new TechnikaSpriteStyle(
-                    TechnikaSpriteStyle.Technika2LocalId, "TECHNIKA 2 (LOCAL)", legacy));
+                    TechnikaSpriteStyle.Technika2LocalId,
+                    "TECHNIKA 2 (LOCAL)",
+                    legacy,
+                    skinName: "Technika 2 (Local)"));
             }
 
             string mainGame = ResolveTechnika3Root(technika3AssetPath);
@@ -501,7 +636,8 @@ namespace DJMaxEditor.Preview
                     styles.Add(new TechnikaSpriteStyle(
                         "local:" + name,
                         name.ToUpperInvariant(),
-                        Path.GetFullPath(folder)));
+                        Path.GetFullPath(folder),
+                        skinName: name));
                     continue;
                 }
 
@@ -516,7 +652,12 @@ namespace DJMaxEditor.Preview
         private static bool IsReservedLocalFolder(string name)
         {
             return string.Equals(name, "Technika2", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, "Technika3", StringComparison.OrdinalIgnoreCase);
+                string.Equals(name, "Technika3", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "TechnikaThemes", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "RespectV", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "Trilogy", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "Ez2On", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "UIThemes", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -537,15 +678,37 @@ namespace DJMaxEditor.Preview
         {
             List<KeyValuePair<int, string>> sets =
                 EnumerateNumberedSets(Path.Combine(mainGame, "note", mode));
+            bool isOfficialT3 = string.Equals(idPrefix, "t3", StringComparison.OrdinalIgnoreCase);
             string modeName = mode.ToUpperInvariant();
+            string modeTitle = string.Equals(mode, PopMode, StringComparison.OrdinalIgnoreCase)
+                ? "Pop"
+                : "Star";
             for (int i = 0; i < sets.Count; i++)
             {
                 int number = sets[i].Key;
+                string padded = number.ToString("00", CultureInfo.InvariantCulture);
+                string officialName = isOfficialT3 ? GetTechnika3SkinName(number) : null;
+                string displayName;
+                string skinName;
+                if (officialName != null)
+                {
+                    displayName = "T3 " + modeTitle + ": " + officialName;
+                    skinName = officialName;
+                }
+                else
+                {
+                    displayName = displayPrefix + " " + modeName + " #" + padded;
+                    skinName = isOfficialT3
+                        ? ("T3 #" + padded)
+                        : (displayPrefix + " #" + padded);
+                }
                 styles.Add(new TechnikaSpriteStyle(
                     idPrefix + ":" + mode + ":" + number.ToString(CultureInfo.InvariantCulture),
-                    displayPrefix + " " + modeName + " #" +
-                        number.ToString("00", CultureInfo.InvariantCulture),
-                    Path.GetFullPath(sets[i].Value)));
+                    displayName,
+                    Path.GetFullPath(sets[i].Value),
+                    skinName: skinName,
+                    mode: mode,
+                    setNumber: number));
             }
         }
 
@@ -560,10 +723,13 @@ namespace DJMaxEditor.Preview
             for (int i = 0; i < sets.Count; i++)
             {
                 int number = sets[i].Key;
+                string padded = number.ToString("00", CultureInfo.InvariantCulture);
                 styles.Add(new TechnikaSpriteStyle(
                     "local:" + name + ":" + number.ToString(CultureInfo.InvariantCulture),
-                    displayPrefix + " #" + number.ToString("00", CultureInfo.InvariantCulture),
-                    Path.GetFullPath(sets[i].Value)));
+                    displayPrefix + " #" + padded,
+                    Path.GetFullPath(sets[i].Value),
+                    skinName: name + " #" + padded,
+                    setNumber: number));
             }
         }
 

@@ -109,17 +109,32 @@ namespace DJMaxEditor.DJMax
 
         private bool m_eventsDirty;
 
+        private long m_verifiedTickVersion = -1;
+
         public EventData[] Events
         {
             get
             {
-                if (m_eventsDirty || !IsOrderedByVirtualTick(m_events))
+                long tickVersion = EventData.TickMutationVersion;
+                if (m_eventsDirty)
                 {
                     m_events = m_trackData
                         .SelectMany(x => x.Events)
                         .OrderBy(x => x.VirtualTick)
                         .ToArray();
                     m_eventsDirty = false;
+                    m_verifiedTickVersion = tickVersion;
+                }
+                else if (m_verifiedTickVersion != tickVersion)
+                {
+                    if (!IsOrderedByVirtualTick(m_events))
+                    {
+                        m_events = m_trackData
+                            .SelectMany(x => x.Events)
+                            .OrderBy(x => x.VirtualTick)
+                            .ToArray();
+                    }
+                    m_verifiedTickVersion = tickVersion;
                 }
                 return m_events;
             }

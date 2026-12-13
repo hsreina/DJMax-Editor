@@ -230,6 +230,8 @@ namespace DJMaxEditor
                 if (result != FMODEX.RESULT.OK)
                 {
                     sounds[index] = null;
+                    Logs.Write("FMOD LoadSound error ({0} - {1}): {2}",
+                        result, FMODEX.Error.String(result), Path.GetFileName(name ?? string.Empty));
                 }
 
                 return result == FMODEX.RESULT.OK;
@@ -253,6 +255,20 @@ namespace DJMaxEditor
                 return FMODEX.RESULT.ERR_FORMAT;
             }
 
+            FMODEX.RESULT result = CreateSoundFromMemoryBuffer(data, ref sound);
+            if (result != FMODEX.RESULT.OK && IsMissingVorbisBosOgg(data))
+            {
+                FMODEX.RESULT repairedResult = TryLoadRepairedVorbisFromMemory(path, data, ref sound);
+                if (repairedResult == FMODEX.RESULT.OK)
+                {
+                    return FMODEX.RESULT.OK;
+                }
+            }
+            return result;
+        }
+
+        private FMODEX.RESULT CreateSoundFromMemoryBuffer(byte[] data, ref FMODEX.Sound sound)
+        {
             FMODEX.CREATESOUNDEXINFO exinfo = new FMODEX.CREATESOUNDEXINFO();
             exinfo.cbsize = Marshal.SizeOf(exinfo);
             exinfo.length = (uint)data.Length;
@@ -270,6 +286,192 @@ namespace DJMaxEditor
                 ref exinfo,
                 ref sound
             );
+        }
+
+        private static bool IsMissingVorbisBosOgg(byte[] data)
+        {
+            if (data == null || data.Length < 40)
+            {
+                return false;
+            }
+            if (data[0] != (byte)'O' || data[1] != (byte)'g' || data[2] != (byte)'g' || data[3] != (byte)'S')
+            {
+                return false;
+            }
+            // BOS flag (0x02) must be absent and sequence number should be 1 (Page 1: comment+setup).
+            if ((data[5] & 0x02) != 0)
+            {
+                return false;
+            }
+            uint seq = BitConverter.ToUInt32(data, 18);
+            if (seq != 1)
+            {
+                return false;
+            }
+            int payloadOffset = 27 + data[26];
+            if (payloadOffset + 7 > data.Length)
+            {
+                return false;
+            }
+            return data[payloadOffset] == 0x03 &&
+                data[payloadOffset + 1] == (byte)'v' &&
+                data[payloadOffset + 2] == (byte)'o' &&
+                data[payloadOffset + 3] == (byte)'r' &&
+                data[payloadOffset + 4] == (byte)'b' &&
+                data[payloadOffset + 5] == (byte)'i' &&
+                data[payloadOffset + 6] == (byte)'s';
+        }
+
+        private FMODEX.RESULT TryLoadRepairedVorbisFromMemory(string path, byte[] page1AndRest, ref FMODEX.Sound sound)
+        {
+            uint serial = BitConverter.ToUInt32(page1AndRest, 14);
+            List<byte[]> candidates = CollectCandidateVorbisIdents(path);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                byte[] page0 = BuildVorbisBosPage(serial, candidates[i]);
+                byte[] combined = new byte[page0.Length + page1AndRest.Length];
+                Buffer.BlockCopy(page0, 0, combined, 0, page0.Length);
+                Buffer.BlockCopy(page1AndRest, 0, combined, page0.Length, page1AndRest.Length);
+
+                FMODEX.Sound probe = null;
+                FMODEX.RESULT res = CreateSoundFromMemoryBuffer(combined, ref probe);
+                if (res == FMODEX.RESULT.OK && probe != null)
+                {
+                    sound = probe;
+                    return FMODEX.RESULT.OK;
+                }
+                if (probe != null)
+                {
+                    probe.release();
+                }
+            }
+            return FMODEX.RESULT.ERR_FORMAT;
+        }
+
+        private static List<byte[]> CollectCandidateVorbisIdents(string path)
+        {
+            var results = new List<byte[]>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            Action<byte[]> addUnique = ident =>
+            {
+                if (ident == null || ident.Length != 30) return;
+                string key = Convert.ToBase64String(ident);
+                if (seen.Add(key))
+                {
+                    results.Add(ident);
+                }
+            };
+
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    int inspected = 0;
+                    foreach (string sibling in Directory.EnumerateFiles(dir, "*.ogg"))
+                    {
+                        if (sibling.EndsWith("_preview.ogg", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (++inspected > 32)
+                        {
+                            break;
+                        }
+                        try
+                        {
+                            byte[] head = new byte[58];
+                            using (var fs = new FileStream(sibling, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            {
+                                if (fs.Read(head, 0, 58) == 58 &&
+                                    head[0] == (byte)'O' && head[1] == (byte)'g' && head[2] == (byte)'g' && head[3] == (byte)'S' &&
+                                    (head[5] & 0x02) != 0 &&
+                                    head[28] == 0x01 && head[29] == (byte)'v' && head[30] == (byte)'o' &&
+                                    head[31] == (byte)'r' && head[32] == (byte)'b' && head[33] == (byte)'i' && head[34] == (byte)'s')
+                                {
+                                    byte[] ident = new byte[30];
+                                    Buffer.BlockCopy(head, 28, ident, 0, 30);
+                                    addUnique(ident);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // Standard Vorbis ident fallbacks (blocksize 256/2048 = 0xB8, or 256/1024 = 0xA9 for 22kHz).
+            addUnique(CreateVorbisIdentPayload(2, 44100, 160000, 0xB8));
+            addUnique(CreateVorbisIdentPayload(1, 44100, 96000, 0xB8));
+            addUnique(CreateVorbisIdentPayload(2, 48000, 160000, 0xB8));
+            addUnique(CreateVorbisIdentPayload(2, 32000, 120000, 0xB8));
+            addUnique(CreateVorbisIdentPayload(1, 32000, 86000, 0xB8));
+            addUnique(CreateVorbisIdentPayload(2, 22050, 77334, 0xA9));
+            addUnique(CreateVorbisIdentPayload(1, 22050, 45111, 0xA9));
+            return results;
+        }
+
+        private static byte[] CreateVorbisIdentPayload(byte channels, uint sampleRate, int nominalBitrate, byte blocksizeByte)
+        {
+            byte[] p = new byte[30];
+            p[0] = 0x01;
+            p[1] = (byte)'v'; p[2] = (byte)'o'; p[3] = (byte)'r';
+            p[4] = (byte)'b'; p[5] = (byte)'i'; p[6] = (byte)'s';
+            // vorbis_version = 0 (bytes 7..10)
+            p[11] = channels;
+            Buffer.BlockCopy(BitConverter.GetBytes(sampleRate), 0, p, 12, 4);
+            // bitrate_max = 0 (16..19), bitrate_nominal (20..23), bitrate_min = 0 (24..27)
+            Buffer.BlockCopy(BitConverter.GetBytes(nominalBitrate), 0, p, 20, 4);
+            p[28] = blocksizeByte;
+            p[29] = 0x01; // framing flag
+            return p;
+        }
+
+        private static byte[] BuildVorbisBosPage(uint serial, byte[] identPayload)
+        {
+            byte[] page = new byte[58];
+            page[0] = (byte)'O'; page[1] = (byte)'g'; page[2] = (byte)'g'; page[3] = (byte)'S';
+            page[4] = 0x00; // version
+            page[5] = 0x02; // BOS
+            // granule_position = 0 (bytes 6..13)
+            Buffer.BlockCopy(BitConverter.GetBytes(serial), 0, page, 14, 4);
+            // page_sequence_number = 0 (bytes 18..21)
+            // crc_checksum placeholder = 0 (bytes 22..25)
+            page[26] = 1;  // page_segments
+            page[27] = 30; // segment_table[0] = 30 bytes
+            Buffer.BlockCopy(identPayload, 0, page, 28, 30);
+
+            uint crc = ComputeOggCrc32(page);
+            Buffer.BlockCopy(BitConverter.GetBytes(crc), 0, page, 22, 4);
+            return page;
+        }
+
+        private static uint ComputeOggCrc32(byte[] data)
+        {
+            uint crc = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                crc ^= (uint)data[i] << 24;
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    if ((crc & 0x80000000u) != 0)
+                    {
+                        crc = (crc << 1) ^ 0x04C11DB7u;
+                    }
+                    else
+                    {
+                        crc <<= 1;
+                    }
+                }
+            }
+            return crc;
         }
 
         public bool PauseSound(uint channelIndex)
@@ -482,6 +684,220 @@ namespace DJMaxEditor
                 FMODEX.RESULT result = channel.setVolume(volume);
 
                 return result == FMODEX.RESULT.OK;
+            }
+        }
+
+        public bool TryExtractSoundWaveformPeaks(
+            string soundContextKey,
+            uint soundIndex,
+            int bucketsPerSecond,
+            out float[] peaks,
+            out double durationMs)
+        {
+            peaks = null;
+            durationMs = 0.0;
+
+            if (soundIndex >= MAX_SOUND || bucketsPerSecond <= 0)
+            {
+                return false;
+            }
+
+            lock (_audioLock)
+            {
+                if (_disposed || m_system == null)
+                {
+                    return false;
+                }
+
+                string key = soundContextKey ?? _soundContextKey;
+                SoundTable table;
+                if (!_soundTables.TryGetValue(key ?? string.Empty, out table) || table == null)
+                {
+                    return false;
+                }
+
+                FMODEX.Sound sound = table.Sounds[soundIndex];
+                if (sound == null)
+                {
+                    return false;
+                }
+
+                FMODEX.SOUND_TYPE sType = FMODEX.SOUND_TYPE.UNKNOWN;
+                FMODEX.SOUND_FORMAT sFormat = FMODEX.SOUND_FORMAT.NONE;
+                int channels = 0;
+                int bits = 0;
+                if (sound.getFormat(ref sType, ref sFormat, ref channels, ref bits) != FMODEX.RESULT.OK ||
+                    channels <= 0 || bits < 8)
+                {
+                    return false;
+                }
+
+                if (sFormat != FMODEX.SOUND_FORMAT.PCM8 &&
+                    sFormat != FMODEX.SOUND_FORMAT.PCM16 &&
+                    sFormat != FMODEX.SOUND_FORMAT.PCM24 &&
+                    sFormat != FMODEX.SOUND_FORMAT.PCM32 &&
+                    sFormat != FMODEX.SOUND_FORMAT.PCMFLOAT)
+                {
+                    return false;
+                }
+
+                uint lenMs = 0;
+                uint pcmBytes = 0;
+                if (sound.getLength(ref lenMs, FMODEX.TIMEUNIT.MS) != FMODEX.RESULT.OK ||
+                    sound.getLength(ref pcmBytes, FMODEX.TIMEUNIT.PCMBYTES) != FMODEX.RESULT.OK ||
+                    lenMs == 0 || pcmBytes == 0)
+                {
+                    return false;
+                }
+
+                int bytesPerSample = bits / 8;
+                int bytesPerFrame = bytesPerSample * channels;
+                if (bytesPerFrame <= 0)
+                {
+                    return false;
+                }
+
+                long totalFrames = pcmBytes / bytesPerFrame;
+                if (totalFrames <= 0)
+                {
+                    return false;
+                }
+
+                int bucketCount = Math.Max(1, Math.Min(120000, (int)Math.Ceiling((lenMs * (double)bucketsPerSecond) / 1000.0)));
+                var result = new float[bucketCount];
+
+                IntPtr ptr1 = IntPtr.Zero;
+                IntPtr ptr2 = IntPtr.Zero;
+                uint len1 = 0;
+                uint len2 = 0;
+                if (sound.@lock(0, pcmBytes, ref ptr1, ref ptr2, ref len1, ref len2) != FMODEX.RESULT.OK)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    // Decimate gently inside wide buckets so 3-minute 48kHz tracks extract in ~3-5 ms
+                    // while still sampling >100 frames per 12.5 ms bucket.
+                    double framesPerBucket = totalFrames / (double)bucketCount;
+                    int frameStride = framesPerBucket > 256.0 ? 4 : (framesPerBucket > 64.0 ? 2 : 1);
+                    const int chunkBytesTarget = 65536;
+                    int chunkFrames = Math.Max(1, chunkBytesTarget / bytesPerFrame);
+                    byte[] chunk = new byte[chunkFrames * bytesPerFrame];
+
+                    long globalFrame = 0;
+                    ExtractLockedBuffer(ptr1, len1, sFormat, channels, bytesPerSample, bytesPerFrame,
+                        totalFrames, bucketCount, frameStride, chunk, ref globalFrame, result);
+                    if (ptr2 != IntPtr.Zero && len2 > 0)
+                    {
+                        ExtractLockedBuffer(ptr2, len2, sFormat, channels, bytesPerSample, bytesPerFrame,
+                            totalFrames, bucketCount, frameStride, chunk, ref globalFrame, result);
+                    }
+                }
+                finally
+                {
+                    sound.unlock(ptr1, ptr2, len1, len2);
+                }
+
+                peaks = result;
+                durationMs = lenMs;
+                return true;
+            }
+        }
+
+        private static void ExtractLockedBuffer(
+            IntPtr basePtr,
+            uint byteLength,
+            FMODEX.SOUND_FORMAT format,
+            int channels,
+            int bytesPerSample,
+            int bytesPerFrame,
+            long totalFrames,
+            int bucketCount,
+            int frameStride,
+            byte[] chunk,
+            ref long globalFrame,
+            float[] peaks)
+        {
+            if (basePtr == IntPtr.Zero || byteLength == 0)
+            {
+                return;
+            }
+
+            long offset = 0;
+            long maxBytes = byteLength - (byteLength % (uint)bytesPerFrame);
+            double frameToBucket = bucketCount / (double)Math.Max(1L, totalFrames);
+
+            while (offset < maxBytes)
+            {
+                int toCopy = (int)Math.Min(chunk.Length, maxBytes - offset);
+                toCopy -= toCopy % bytesPerFrame;
+                if (toCopy <= 0) break;
+
+                Marshal.Copy(new IntPtr(basePtr.ToInt64() + offset), chunk, 0, toCopy);
+                int framesInChunk = toCopy / bytesPerFrame;
+
+                for (int f = 0; f < framesInChunk; f += frameStride)
+                {
+                    int frameByte = f * bytesPerFrame;
+                    float framePeak = 0f;
+                    for (int ch = 0; ch < channels; ch++)
+                    {
+                        int sOff = frameByte + (ch * bytesPerSample);
+                        float amp = DecodeSampleAmplitude(chunk, sOff, format);
+                        if (amp > framePeak) framePeak = amp;
+                    }
+
+                    int bucket = (int)((globalFrame + f) * frameToBucket);
+                    if (bucket >= bucketCount) bucket = bucketCount - 1;
+                    if (bucket >= 0 && framePeak > peaks[bucket])
+                    {
+                        peaks[bucket] = framePeak;
+                    }
+                }
+
+                globalFrame += framesInChunk;
+                offset += toCopy;
+            }
+        }
+
+        private static float DecodeSampleAmplitude(byte[] buf, int off, FMODEX.SOUND_FORMAT format)
+        {
+            switch (format)
+            {
+                case FMODEX.SOUND_FORMAT.PCM8:
+                    return Math.Abs((buf[off] - 128) / 128f);
+
+                case FMODEX.SOUND_FORMAT.PCM16:
+                {
+                    short s = (short)(buf[off] | (buf[off + 1] << 8));
+                    int abs = s == short.MinValue ? 32768 : Math.Abs((int)s);
+                    return abs / 32768f;
+                }
+
+                case FMODEX.SOUND_FORMAT.PCM24:
+                {
+                    int raw = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+                    if ((raw & 0x800000) != 0) raw |= unchecked((int)0xFF000000);
+                    return Math.Min(1f, Math.Abs(raw) / 8388608f);
+                }
+
+                case FMODEX.SOUND_FORMAT.PCM32:
+                {
+                    int raw = BitConverter.ToInt32(buf, off);
+                    return (float)Math.Min(1.0, Math.Abs((double)raw) / 2147483648.0);
+                }
+
+                case FMODEX.SOUND_FORMAT.PCMFLOAT:
+                {
+                    float val = BitConverter.ToSingle(buf, off);
+                    if (float.IsNaN(val) || float.IsInfinity(val)) return 0f;
+                    float abs = Math.Abs(val);
+                    return abs > 1f ? 1f : abs;
+                }
+
+                default:
+                    return 0f;
             }
         }
 

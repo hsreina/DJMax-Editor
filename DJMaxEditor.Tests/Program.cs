@@ -29,14 +29,12 @@ namespace DJMaxEditor.Tests
         private static int Main(string[] args)
         {
             string fixtures = null;
-            string timelineSnapshots = null;
             string bmsFixtures = null;
             string perfFile = null;
             string genChartPath = null;
             for (int i = 0; i < args.Length - 1; i++)
             {
                 if (args[i] == "--fixtures") fixtures = args[i + 1];
-                if (args[i] == "--timeline-snapshots") timelineSnapshots = args[i + 1];
                 if (args[i] == "--bms-fixtures") bmsFixtures = args[i + 1];
                 if (args[i] == "--perf") perfFile = args[i + 1];
                 if (args[i] == "--gen-chart") genChartPath = args[i + 1];
@@ -334,23 +332,16 @@ namespace DJMaxEditor.Tests
                 });
 
             RunTimelineFoundationTests();
-            RunTimelineCoordinateTests();
-            RunTimelineEventIndexTests();
-            RunTimelineProjectionTests();
-            RunTimelineRulerTests();
-            RunTimelineRenderingTests();
-            RunTimelineSurfaceTests(fixtures);
-            RunTimelineV2ParityTests(fixtures);
             RunGameplayPreviewTests();
             RunTechnikaSpriteStyleTests();
+            RunSkinThemeIntegrationTests();
+            RunCyclonIntegrationTests();
             RunStudioThemeTests();
             RunStudioShellFoundationTests();
+            RunStudioRedesignTests();
+            RunPlaybackPerformanceRegressionTests();
             RunSoundNoteSearchTests();
             RunSecurityAndAuditRegressionTests();
-            if (!string.IsNullOrEmpty(timelineSnapshots))
-            {
-                ExportTimelineSnapshots(fixtures, timelineSnapshots);
-            }
             if (!string.IsNullOrEmpty(perfFile))
             {
                 RunEditorRenderPerfTests(perfFile);

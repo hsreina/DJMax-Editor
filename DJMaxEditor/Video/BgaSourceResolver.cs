@@ -112,8 +112,77 @@ namespace DJMaxEditor.Video
                 return null;
             }
 
-            List<string> stems = new List<string>(5);
-            if (!string.IsNullOrEmpty(songKey))
+            var candidateFolders = new List<string>(3) { folder };
+            string childVideo = Path.Combine(folder, "video");
+            if (Directory.Exists(childVideo))
+            {
+                candidateFolders.Add(childVideo);
+            }
+            if (string.Equals(songKey, "charts", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(songKey, "chart", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    DirectoryInfo parent = Directory.GetParent(
+                        Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (parent != null && parent.Exists)
+                    {
+                        songKey = parent.Name;
+                        string siblingVideo = Path.Combine(parent.FullName, "video");
+                        if (Directory.Exists(siblingVideo))
+                        {
+                            candidateFolders.Add(siblingVideo);
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            // BEATCRAFT CYCLON layout: <game>\Data\Pt\<song>_<diff>.xml -> <game>\Movie\InGameHD\<song>.mp4 or Movie\InGame\<song>.mp4
+            string cyclonBaseStem = null;
+            if (string.Equals(songKey, "pt", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    DirectoryInfo dataDir = Directory.GetParent(
+                        Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    DirectoryInfo gameRoot = dataDir != null && dataDir.Exists ? dataDir.Parent : null;
+                    if (gameRoot != null && gameRoot.Exists)
+                    {
+                        string movieHd = Path.Combine(gameRoot.FullName, "Movie", "InGameHD");
+                        if (Directory.Exists(movieHd))
+                        {
+                            candidateFolders.Add(movieHd);
+                        }
+                        string movieSd = Path.Combine(gameRoot.FullName, "Movie", "InGame");
+                        if (Directory.Exists(movieSd))
+                        {
+                            candidateFolders.Add(movieSd);
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(chartStem))
+                    {
+                        int lastUnderscore = chartStem.LastIndexOf('_');
+                        if (lastUnderscore > 0 && lastUnderscore < chartStem.Length - 1)
+                        {
+                            cyclonBaseStem = chartStem.Substring(0, lastUnderscore);
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            List<string> stems = new List<string>(6);
+            if (!string.IsNullOrEmpty(cyclonBaseStem))
+            {
+                stems.Add(cyclonBaseStem);
+            }
+            if (!string.IsNullOrEmpty(songKey) &&
+                !string.Equals(songKey, "pt", StringComparison.OrdinalIgnoreCase))
             {
                 stems.Add(songKey + "_pre");
                 stems.Add(songKey);
@@ -125,59 +194,70 @@ namespace DJMaxEditor.Video
             }
             stems.Add("bga");
 
-            foreach (string stem in stems)
+            foreach (string searchDir in candidateFolders)
             {
-                foreach (string extension in DiscoveryExtensions)
+                foreach (string stem in stems)
                 {
-                    string candidate = Path.Combine(folder, stem + extension);
-                    try
+                    foreach (string extension in DiscoveryExtensions)
                     {
-                        if (File.Exists(candidate))
+                        string candidate = Path.Combine(searchDir, stem + extension);
+                        try
                         {
-                            return candidate;
+                            if (File.Exists(candidate))
+                            {
+                                return candidate;
+                            }
                         }
-                    }
-                    catch (Exception)
-                    {
+                        catch (Exception)
+                        {
+                        }
                     }
                 }
             }
 
-            try
+            foreach (string searchDir in candidateFolders)
             {
-                string lone = null;
-                foreach (string file in Directory.EnumerateFiles(folder))
+                try
                 {
-                    string extension = Path.GetExtension(file);
-                    bool supported = false;
-                    for (int i = 0; i < DiscoveryExtensions.Length; i++)
+                    string lone = null;
+                    foreach (string file in Directory.EnumerateFiles(searchDir))
                     {
-                        if (string.Equals(extension, DiscoveryExtensions[i], StringComparison.OrdinalIgnoreCase))
+                        if (!IsVideoDiscoveryFile(file))
                         {
-                            supported = true;
+                            continue;
+                        }
+                        if (lone != null)
+                        {
+                            lone = null;
                             break;
                         }
+                        lone = file;
                     }
-
-                    if (!supported)
-                    {
-                        continue;
-                    }
-
                     if (lone != null)
                     {
-                        return null;
+                        return lone;
                     }
-
-                    lone = file;
                 }
+                catch (Exception)
+                {
+                }
+            }
 
-                return lone;
-            }
-            catch (Exception)
+            return null;
+        }
+
+        private static bool IsVideoDiscoveryFile(string path)
+        {
+            string ext;
+            try { ext = Path.GetExtension(path); } catch (ArgumentException) { return false; }
+            for (int i = 0; i < DiscoveryExtensions.Length; i++)
             {
-                return null;
+                if (string.Equals(ext, DiscoveryExtensions[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
+            return false;
         }
 
         /// <summary>

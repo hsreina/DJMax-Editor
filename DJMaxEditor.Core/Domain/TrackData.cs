@@ -35,12 +35,23 @@ namespace DJMaxEditor.DJMax
             get
             {
                 List<EventData> ordered = m_orderedEvents;
-                if (m_orderDirty || !IsOrderedByVirtualTick(ordered))
+                long tickVersion = EventData.TickMutationVersion;
+                if (m_orderDirty)
                 {
                     ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
                     m_orderedEvents = ordered;
                     m_orderDirty = false;
-                    _maxTick = ordered.Count == 0 ? 0 : ordered[ordered.Count - 1].Tick;
+                    m_verifiedTickVersion = tickVersion;
+                    RecomputeMaxEventVirtualDuration(ordered, EventData.DurationMutationVersion);
+                }
+                else if (m_verifiedTickVersion != tickVersion)
+                {
+                    if (!IsOrderedByVirtualTick(ordered))
+                    {
+                        ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
+                        m_orderedEvents = ordered;
+                    }
+                    m_verifiedTickVersion = tickVersion;
                 }
                 return ordered;
             }
@@ -48,6 +59,26 @@ namespace DJMaxEditor.DJMax
             {
                 m_orderedEvents = (value as List<EventData>) ?? new List<EventData>();
                 m_orderDirty = false;
+                m_verifiedTickVersion = EventData.TickMutationVersion;
+                RecomputeMaxEventVirtualDuration(m_orderedEvents, EventData.DurationMutationVersion);
+            }
+        }
+
+        /// <summary>
+        /// Maximum VirtualDuration across all events in this track (cached against
+        /// EventData.DurationMutationVersion) so renderers can binary-search visible events
+        /// without missing long hold notes that start left of the viewport.
+        /// </summary>
+        public int MaxEventVirtualDuration
+        {
+            get
+            {
+                long durVersion = EventData.DurationMutationVersion;
+                if (m_maxDurationDirty || m_verifiedDurationVersion != durVersion)
+                {
+                    RecomputeMaxEventVirtualDuration(m_events, durVersion);
+                }
+                return m_maxEventVirtualDuration;
             }
         }
 
@@ -56,10 +87,24 @@ namespace DJMaxEditor.DJMax
         /// </summary>
         public uint Idx { get; set; }
 
+        /// <summary>
+        /// Maximum end tick across all events in this track, including long-note durations
+        /// (<c>VirtualTick + VirtualDuration</c> for <see cref="EventType.Note"/>). Cached against
+        /// tick and duration mutation versions so playback reads are O(1) while in-place edits
+        /// self-heal immediately.
+        /// </summary>
         public int MaxTick
         {
             get
             {
+                long tickVersion = EventData.TickMutationVersion;
+                long durVersion = EventData.DurationMutationVersion;
+                if (m_maxTickDirty ||
+                    m_verifiedMaxTickVersion != tickVersion ||
+                    m_verifiedMaxTickDurationVersion != durVersion)
+                {
+                    RecomputeMaxTick(tickVersion, durVersion);
+                }
                 return _maxTick;
             }
         }
@@ -125,11 +170,6 @@ namespace DJMaxEditor.DJMax
             eventData.TrackId = Idx;
             m_events.Add(eventData);
             UpdateOrderedList();
-            int tick = eventData.Tick;
-            if (m_events.Count == 1 || tick > _maxTick)
-            {
-                _maxTick = tick;
-            }
             TriggerEventAdded(eventData);
         }
 
@@ -139,16 +179,9 @@ namespace DJMaxEditor.DJMax
             if (eventData == null) return;
             var additions = eventData.Where(x => x != null).ToList();
             if (additions.Count == 0) return;
-            bool wasEmpty = m_events.Count == 0;
             foreach (var item in additions)
             {
                 item.TrackId = Idx;
-                int tick = item.Tick;
-                if (wasEmpty || tick > _maxTick)
-                {
-                    _maxTick = tick;
-                    wasEmpty = false;
-                }
             }
             m_events.AddRange(additions);
             UpdateOrderedList();
@@ -166,14 +199,6 @@ namespace DJMaxEditor.DJMax
                 return;
             }
             UpdateOrderedList();
-            if (m_events.Count == 0)
-            {
-                _maxTick = 0;
-            }
-            else if (eventData.Tick >= _maxTick)
-            {
-                UpdateMaxTick();
-            }
             TriggerEventRemoved(eventData);
         }
 
@@ -186,12 +211,11 @@ namespace DJMaxEditor.DJMax
             }
 
             var toRemove = new HashSet<EventData>();
-            bool affectsMax = false;
             foreach (var item in eventData)
             {
-                if (item != null && toRemove.Add(item) && item.Tick >= _maxTick)
+                if (item != null)
                 {
-                    affectsMax = true;
+                    toRemove.Add(item);
                 }
             }
             if (toRemove.Count == 0)
@@ -206,21 +230,12 @@ namespace DJMaxEditor.DJMax
             }
 
             UpdateOrderedList();
-            if (m_events.Count == 0)
-            {
-                _maxTick = 0;
-            }
-            else if (affectsMax)
-            {
-                UpdateMaxTick();
-            }
             TriggerEventRemoved(null);
         }
 
         internal void NotifyEventsModified()
         {
             UpdateOrderedList();
-            UpdateMaxTick();
         }
 
         private string m_trackName = null;
@@ -231,7 +246,37 @@ namespace DJMaxEditor.DJMax
 
         private bool m_orderDirty;
 
+        private long m_verifiedTickVersion = -1;
+
+        private int m_maxEventVirtualDuration;
+
+        private bool m_maxDurationDirty = true;
+
+        private long m_verifiedDurationVersion = -1;
+
+        private bool m_maxTickDirty = true;
+
+        private long m_verifiedMaxTickVersion = -1;
+
+        private long m_verifiedMaxTickDurationVersion = -1;
+
         private int _maxTick = 0;
+
+        private void RecomputeMaxEventVirtualDuration(List<EventData> list, long durVersion)
+        {
+            int maxDur = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                int vd = list[i].VirtualDuration;
+                if (vd > maxDur)
+                {
+                    maxDur = vd;
+                }
+            }
+            m_maxEventVirtualDuration = maxDur;
+            m_maxDurationDirty = false;
+            m_verifiedDurationVersion = durVersion;
+        }
 
         private static bool IsOrderedByVirtualTick(List<EventData> ordered)
         {
@@ -260,19 +305,44 @@ namespace DJMaxEditor.DJMax
             // Defer the re-sort to the next enumeration; add/remove bursts during
             // imports would otherwise sort once per event.
             m_orderDirty = true;
+            m_maxDurationDirty = true;
+            m_maxTickDirty = true;
         }
 
-        private void UpdateMaxTick()
+        private void RecomputeMaxTick(long tickVersion, long durVersion)
         {
-            var eventsCount = m_events.Count;
-            if (eventsCount == 0)
+            int max = 0;
+            for (int i = 0; i < m_events.Count; i++)
             {
-                _maxTick = 0;
+                int end = EventEndTick(m_events[i]);
+                if (end > max)
+                {
+                    max = end;
+                }
             }
-            else
+            _maxTick = max;
+            m_maxTickDirty = false;
+            m_verifiedMaxTickVersion = tickVersion;
+            m_verifiedMaxTickDurationVersion = durVersion;
+        }
+
+        private static int EventEndTick(EventData ev)
+        {
+            if (ev == null)
             {
-                _maxTick = m_events.Max(x => x.Tick);
+                return 0;
             }
+            if (ev.EventType == EventType.Note && ev.VirtualDuration > 0)
+            {
+                long endVirtual = (long)ev.VirtualTick + ev.VirtualDuration;
+                if (endVirtual <= 0)
+                {
+                    return 0;
+                }
+                long endTick = (endVirtual + EventData.VirtualTickSize - 1) / EventData.VirtualTickSize;
+                return endTick > PlayerData.MaxSafeTick ? PlayerData.MaxSafeTick : (int)endTick;
+            }
+            return Math.Max(0, ev.Tick);
         }
     }
 }

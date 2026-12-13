@@ -577,6 +577,84 @@ namespace DJMaxEditor.Controls.Editor
             graphics.DrawString(s, font, brush, x, y);
         }
 
+        /// <summary>
+        /// Renders a static label (such as a track-zone caption) into a cached
+        /// premultiplied ARGB bitmap keyed by text, font, zoom-scaled size, and color,
+        /// avoiding per-frame GDI+ text layout and glyph rasterization at 240 Hz.
+        /// </summary>
+        public void DrawCachedString(string s, Font font, Brush brush, float x, float y)
+        {
+            var graphics = m_graphics;
+            if (graphics == null || string.IsNullOrEmpty(s) || font == null || brush == null)
+            {
+                return;
+            }
+            if (m_deviceSpace && brush is SolidBrush solidBrush)
+            {
+                Font deviceFont = GetDeviceFont(font);
+                int sizeKey = (int)Math.Round(deviceFont.Size * 20f);
+                var key = new CachedTextKey(s, font.Name, font.Style, font.Unit, sizeKey, solidBrush.Color.ToArgb());
+                Bitmap cached = GetOrCreateCachedTextBitmap(key, s, deviceFont, solidBrush.Color);
+                if (cached != null)
+                {
+                    InterpolationMode prevInterp = graphics.InterpolationMode;
+                    graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    graphics.DrawImageUnscaled(cached, (int)Math.Round(MapX(x, y)), (int)Math.Round(MapY(x, y)));
+                    graphics.InterpolationMode = prevInterp;
+                    return;
+                }
+            }
+            DrawString(s, font, brush, x, y);
+        }
+
+        private static Bitmap GetOrCreateCachedTextBitmap(CachedTextKey key, string text, Font deviceFont, Color color)
+        {
+            lock (CachedTextBitmaps)
+            {
+                Bitmap cached;
+                if (CachedTextBitmaps.TryGetValue(key, out cached))
+                {
+                    return cached;
+                }
+
+                SizeF measured;
+                using (var probe = new Bitmap(1, 1, PixelFormat.Format32bppPArgb))
+                using (var pg = Graphics.FromImage(probe))
+                {
+                    pg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    measured = pg.MeasureString(text, deviceFont);
+                }
+
+                int w = Math.Max(1, (int)Math.Ceiling(measured.Width) + 2);
+                int h = Math.Max(1, (int)Math.Ceiling(measured.Height) + 2);
+                if (w > 1024 || h > 256)
+                {
+                    return null;
+                }
+
+                if (CachedTextBitmaps.Count >= MaxCachedTextBitmapEntries)
+                {
+                    foreach (Bitmap entry in CachedTextBitmaps.Values)
+                    {
+                        entry.Dispose();
+                    }
+                    CachedTextBitmaps.Clear();
+                }
+
+                var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                using (var bg = Graphics.FromImage(bmp))
+                using (var br = new SolidBrush(color))
+                {
+                    bg.Clear(Color.Transparent);
+                    bg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    bg.DrawString(text, deviceFont, br, 0f, 0f);
+                }
+
+                CachedTextBitmaps[key] = bmp;
+                return bmp;
+            }
+        }
+
         public void DrawString(string s, Font font, Brush brush, float x, float y, StringFormat format)
         {
             var graphics = m_graphics;
@@ -666,5 +744,59 @@ namespace DJMaxEditor.Controls.Editor
             new Dictionary<ScaledFontKey, Font>();
 
         private const int MaxScaledFontCacheEntries = 128;
+
+        private struct CachedTextKey : IEquatable<CachedTextKey>
+        {
+            private readonly string m_text;
+            private readonly string m_name;
+            private readonly FontStyle m_style;
+            private readonly GraphicsUnit m_unit;
+            private readonly int m_size;
+            private readonly int m_colorArgb;
+
+            public CachedTextKey(string text, string name, FontStyle style, GraphicsUnit unit, int size, int colorArgb)
+            {
+                m_text = text;
+                m_name = name;
+                m_style = style;
+                m_unit = unit;
+                m_size = size;
+                m_colorArgb = colorArgb;
+            }
+
+            public bool Equals(CachedTextKey other)
+            {
+                return m_size == other.m_size &&
+                    m_colorArgb == other.m_colorArgb &&
+                    m_style == other.m_style &&
+                    m_unit == other.m_unit &&
+                    m_text == other.m_text &&
+                    m_name == other.m_name;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is CachedTextKey && Equals((CachedTextKey)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = m_text != null ? m_text.GetHashCode() : 0;
+                    h = (h * 397) ^ (m_name != null ? m_name.GetHashCode() : 0);
+                    h = (h * 397) ^ ((int)m_style * 31);
+                    h = (h * 397) ^ ((int)m_unit * 17);
+                    h = (h * 397) ^ m_size;
+                    h = (h * 397) ^ m_colorArgb;
+                    return h;
+                }
+            }
+        }
+
+        private static readonly Dictionary<CachedTextKey, Bitmap> CachedTextBitmaps =
+            new Dictionary<CachedTextKey, Bitmap>();
+
+        private const int MaxCachedTextBitmapEntries = 128;
     }
 }

@@ -3,8 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using DJMaxEditor.Controls.TimelineV2;
-using DJMaxEditor.Controls.TimelineV2.Renderers;
+using System.Runtime.CompilerServices;
+using DJMaxEditor.Files.Tech;
 using DJMaxEditor.UI;
 
 namespace DJMaxEditor.Preview
@@ -50,6 +50,8 @@ namespace DJMaxEditor.Preview
 
         private readonly TechnikaPlayfieldTheme _theme = TechnikaPlayfieldTheme.Default;
         private TechnikaNoteSprites _sprites = TechnikaNoteSprites.Load();
+        private TechnikaStageTheme _stageTheme;
+        private string _stageThemeId = TechnikaStageThemeDescriptor.DefaultId;
 
         /// <summary>The id of the style currently driving <see cref="_sprites"/>, so a
         /// re-applied style is recognised and skipped instead of reloading every sheet.
@@ -60,8 +62,40 @@ namespace DJMaxEditor.Preview
         private Bitmap _chrome;
         private int _chromeWidth;
         private int _chromeHeight;
+        private int _chromeLocalX;
+        private int _chromeLocalY;
+        private int _chromeViewportW;
+        private int _chromeViewportH;
         private int _chromeLaneCount = -1;
         private bool _chromeShowBga;
+        private string _chromeStageThemeId;
+        private string _chromeSongTitle;
+        private SolidBrush _backdropBrush;
+        private Color _backdropBrushColor;
+
+        // Pre-composited opaque BGA + transparent _chrome cache: rebuilt only when the BGA
+        // video frame advances (30/60 Hz) so all 240Hz frames do a single SourceCopy blit.
+        private Bitmap _bgaChromeComposite;
+        private Image _bgaChromeFrameRef;
+        private Bitmap _bgaChromeLayerRef;
+        private int _bgaChromeVersion;
+
+        // Per-viewport-scale pre-baked premultiplied ARGB sprite cache:
+        // eliminates per-frame HighQualityBilinear resampling and ColorMatrix passes
+        // on HUD digits, sidebars, groove bar, scanlines, notes, trails, and combo/MAX art.
+        private readonly Dictionary<ScaledSpriteKey, Bitmap> _scaledSpriteCache =
+            new Dictionary<ScaledSpriteKey, Bitmap>(256);
+        private double _spriteCacheScale = -1.0;
+        private string _spriteCacheStageThemeId;
+        private string _spriteCacheSpriteStyleId;
+        private const int MaxScaledSpriteCacheEntries = 768;
+
+        private readonly SolidBrush _sidebarBgBrush = new SolidBrush(Color.FromArgb(255, 8, 12, 20));
+        private readonly int[] _digitScratch = new int[12];
+        private float _vpX;
+        private float _vpY;
+        private int _vpIntX;
+        private int _vpIntY;
 
         private double[] _headAngles = new double[0];
         private int[] _runOf = new int[0];
@@ -72,10 +106,22 @@ namespace DJMaxEditor.Preview
 
         private Font _countdownFont;
         private double _countdownEm = -1.0;
+        private Font _hudTitleFont;
+        private Font _hudModeFont;
+        private Font _hudLevelFont;
+        private double _hudFontScale = -1.0;
+        private string _songTitle = string.Empty;
         private readonly StringFormat _countdownFormat = new StringFormat
         {
             Alignment = StringAlignment.Center,
             LineAlignment = StringAlignment.Center
+        };
+        private readonly StringFormat _leftCenterFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
         };
         private readonly ImageAttributes _opacityAttributes = CreateTileFlipAttributes();
         private readonly ImageAttributes _tileFlipAttributes = CreateTileFlipAttributes();
@@ -125,6 +171,44 @@ namespace DJMaxEditor.Preview
             get { return _sprites.SourceLabel; }
         }
 
+        public string StageThemeId
+        {
+            get { return _stageThemeId; }
+        }
+
+        public string StageThemeLabel
+        {
+            get { return _stageTheme != null ? _stageTheme.DisplayName : TechnikaStageThemeDescriptor.Default.DisplayName; }
+        }
+
+        public string SongTitle
+        {
+            get { return _songTitle; }
+            set { _songTitle = value ?? string.Empty; }
+        }
+
+        public bool SetStageTheme(TechnikaStageThemeDescriptor descriptor)
+        {
+            string targetId = descriptor == null
+                ? TechnikaStageThemeDescriptor.DefaultId
+                : descriptor.Id;
+            if (string.Equals(_stageThemeId, targetId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            TechnikaStageTheme next = TechnikaStageTheme.Load(descriptor);
+            TechnikaStageTheme previous = _stageTheme;
+            _stageTheme = next;
+            _stageThemeId = next != null ? next.Id : TechnikaStageThemeDescriptor.DefaultId;
+            if (previous != null)
+            {
+                previous.Dispose();
+            }
+            DisposeChrome();
+            DisposeScaledSpriteCache();
+            return true;
+        }
+
         /// <summary>
         /// Switches the note set to a catalog style. Rebuilds the sprite cache when the style
         /// differs from the current one and reports whether it did, so the caller knows to
@@ -157,6 +241,7 @@ namespace DJMaxEditor.Preview
             {
                 previous.Dispose();
             }
+            DisposeScaledSpriteCache();
             return true;
         }
 
@@ -174,7 +259,12 @@ namespace DJMaxEditor.Preview
         /// </summary>
         public bool ReloadSprites()
         {
-            return _sprites.RefreshLocalRoot();
+            bool changed = _sprites.RefreshLocalRoot();
+            if (changed)
+            {
+                DisposeScaledSpriteCache();
+            }
+            return changed;
         }
 
         private double PulsesPerScan
@@ -202,6 +292,37 @@ namespace DJMaxEditor.Preview
         }
 
         /// <summary>
+        /// Computes the tight pixel rectangle inside <paramref name="viewport"/> occupied
+        /// by the letterboxed Technika cabinet (excluding static letterbox margins), so
+        /// playback frames only invalidate and blit the active playfield.
+        /// </summary>
+        public Rectangle GetActivePlayfieldRect(Rectangle viewport)
+        {
+            if (viewport.Width <= 0 || viewport.Height <= 0)
+            {
+                return Rectangle.Empty;
+            }
+            bool includeHeader = _stageTheme != null && _stageTheme.HasHeaderArt;
+            TechnikaPlayfieldFit fit = TechnikaPlayfieldMetrics.Fit(viewport.Width, viewport.Height, includeHeader);
+            if (!fit.IsUsable)
+            {
+                return Rectangle.Empty;
+            }
+            double contentTop = includeHeader ? 0.0 : TechnikaPlayfieldMetrics.PlayfieldTop;
+            int localLeft = Math.Max(0, (int)Math.Floor(fit.X(0)));
+            int localTop = Math.Max(0, (int)Math.Floor(fit.Y(contentTop)));
+            int localRight = Math.Min(viewport.Width, (int)Math.Ceiling(fit.X(TechnikaPlayfieldMetrics.NativeWidth)));
+            int localBottom = Math.Min(viewport.Height, (int)Math.Ceiling(fit.Y(TechnikaPlayfieldMetrics.NativeHeight)));
+            int w = localRight - localLeft;
+            int h = localBottom - localTop;
+            if (w <= 0 || h <= 0)
+            {
+                return Rectangle.Empty;
+            }
+            return new Rectangle(viewport.X + localLeft, viewport.Y + localTop, w, h);
+        }
+
+        /// <summary>
         /// Paints one frame: cached chrome, then the per-tick field (scanlines, run links,
         /// notes, hit bursts, count-in) in that order, so a burst reads as light in front
         /// of the field and the count sits over everything.
@@ -210,10 +331,9 @@ namespace DJMaxEditor.Preview
             Graphics graphics,
             RectangleF viewport,
             GameplayPreviewProjection projection,
-            GameplayPreviewFrame frame,
-            double noteZoom)
+            GameplayPreviewFrame frame)
         {
-            Paint(graphics, viewport, projection, frame, noteZoom, null, false);
+            Paint(graphics, viewport, projection, frame, null, false);
         }
 
         /// <param name="bgaFrame">Decoded BGA frame, drawn under notes when <paramref name="showBga"/> is set.</param>
@@ -222,9 +342,9 @@ namespace DJMaxEditor.Preview
             RectangleF viewport,
             GameplayPreviewProjection projection,
             GameplayPreviewFrame frame,
-            double noteZoom,
             Image bgaFrame,
-            bool showBga)
+            bool showBga,
+            int bgaFrameVersion = 0)
         {
             if (_disposed || _sprites == null)
             {
@@ -233,7 +353,8 @@ namespace DJMaxEditor.Preview
 
             _projection = projection;
             _frame = frame;
-            _fit = TechnikaPlayfieldMetrics.Fit(viewport.Width, viewport.Height);
+            bool includeHeader = _stageTheme != null && _stageTheme.HasHeaderArt;
+            _fit = TechnikaPlayfieldMetrics.Fit(viewport.Width, viewport.Height, includeHeader);
 
             if (!_fit.IsUsable)
             {
@@ -242,32 +363,81 @@ namespace DJMaxEditor.Preview
 
             bool paintBga = showBga && bgaFrame != null;
             EnsureChrome(viewport, paintBga);
+            EnsureSpriteCacheValid();
 
-            // _fit is relative to the viewport's top-left. Chrome is painted in local
-            // bitmap space; notes/scanlines share that space after TranslateTransform so
-            // lane rules and note centres land on the same pixels.
-            GraphicsState world = graphics.Save();
+            // Keep graphics.Transform at identity by offsetting coordinates explicitly
+            // by (_vpX, _vpY) instead of calling graphics.TranslateTransform. GDI+ routes
+            // any DrawImage under a non-identity world transform down its slow resampling
+            // path (~25 us/call) instead of its ~1-2 us identity premultiplied blit path.
+            _vpX = viewport.X;
+            _vpY = viewport.Y;
+            _vpIntX = (int)Math.Round(viewport.X);
+            _vpIntY = (int)Math.Round(viewport.Y);
+
+            CompositingQuality prevComp = graphics.CompositingQuality;
+            CompositingMode prevCompMode = graphics.CompositingMode;
+            InterpolationMode prevInterp = graphics.InterpolationMode;
+            SmoothingMode prevSmooth = graphics.SmoothingMode;
+            graphics.CompositingQuality = CompositingQuality.HighSpeed;
+            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            graphics.SmoothingMode = SmoothingMode.None;
             try
             {
-                graphics.TranslateTransform(viewport.X, viewport.Y);
+                int chromeScreenX = _vpIntX + _chromeLocalX;
+                int chromeScreenY = _vpIntY + _chromeLocalY;
+                var chromeScreenRect = new Rectangle(chromeScreenX, chromeScreenY, _chromeWidth, _chromeHeight);
 
-                // BGA under the chrome: playfield halves in the chrome bitmap stay
-                // transparent when a video is showing, so rails / rules / header sit on top.
+                // Fill static letterbox bars outside the playfield ONLY when the clip
+                // region extends outside the active cabinet rectangle (full paint / resize / tests).
+                RectangleF clipF = graphics.ClipBounds;
+                if (clipF.Left < chromeScreenRect.Left || clipF.Top < chromeScreenRect.Top ||
+                    clipF.Right > chromeScreenRect.Right || clipF.Bottom > chromeScreenRect.Bottom)
+                {
+                    FillLetterboxBackdrop(graphics, viewport, chromeScreenRect);
+                }
+
+                // BGA under the chrome: pre-composite BGA + transparent _chrome into an opaque
+                // cached 32bppPArgb surface whenever the video frame advances, then SourceCopy blit
+                // on all 240Hz frames (identical speed to BGA OFF).
                 if (paintBga)
                 {
-                    DrawBgaBackdrop(graphics, bgaFrame);
+                    BlitBgaWithChromeComposite(graphics, bgaFrame, bgaFrameVersion, chromeScreenX, chromeScreenY);
                 }
-                var prevComp = graphics.CompositingQuality;
-                var prevInterp = graphics.InterpolationMode;
-                graphics.CompositingQuality = CompositingQuality.HighSpeed;
-                graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
-                graphics.DrawImageUnscaled(_chrome, 0, 0);
-                graphics.InterpolationMode = prevInterp;
-                graphics.CompositingQuality = prevComp;
+                else
+                {
+                    // Opaque pre-baked cabinet chrome: SourceCopy bypasses per-pixel alpha blending.
+                    graphics.CompositingMode = CompositingMode.SourceCopy;
+                    graphics.DrawImageUnscaled(_chrome, chromeScreenX, chromeScreenY);
+                    graphics.CompositingMode = CompositingMode.SourceOver;
+                }
 
                 if (projection == null || frame == null || !HasPlayfield)
                 {
+                    if (_stageTheme != null && _stageTheme.HasAnimatedSidebars)
+                    {
+                        DrawAnimatedSidebars(graphics, 0.0);
+                    }
+                    if (_stageTheme != null && _stageTheme.IsTechnika3Arcade)
+                    {
+                        DrawLiveStageHeader(graphics, 0, 0, false, 0.0);
+                    }
                     return;
+                }
+
+                int comboCount;
+                double lastHitAgeSeconds;
+                ComputeLivePlaybackStats(out comboCount, out lastHitAgeSeconds);
+                int score = comboCount * 300;
+                bool feverActive = comboCount >= 25;
+
+                if (_stageTheme != null && _stageTheme.HasAnimatedSidebars)
+                {
+                    DrawAnimatedSidebars(graphics, frame.CurrentScan * ShineLoopsPerScan);
+                }
+                if (_stageTheme != null && _stageTheme.IsTechnika3Arcade)
+                {
+                    DrawLiveCenterDivider(graphics, comboCount, feverActive, frame.CurrentScan);
+                    DrawLiveStageHeader(graphics, comboCount, score, feverActive, frame.CurrentScan);
                 }
 
                 DrawScanlines(graphics);
@@ -279,16 +449,56 @@ namespace DJMaxEditor.Preview
                 DrawGroupLinks(graphics, notes);
                 for (int i = 0; i < notes.Count; i++)
                 {
-                    DrawNote(graphics, notes[i], _headAngles[i], noteZoom);
+                    DrawNote(graphics, notes[i], _headAngles[i]);
                 }
 
                 DrawHitEffects(graphics, notes);
+                DrawLiveComboAndJudgement(graphics, comboCount, lastHitAgeSeconds, feverActive);
                 DrawCountdown(graphics);
             }
             finally
             {
-                graphics.Restore(world);
+                graphics.SmoothingMode = prevSmooth;
+                graphics.InterpolationMode = prevInterp;
+                graphics.CompositingMode = prevCompMode;
+                graphics.CompositingQuality = prevComp;
             }
+        }
+
+        private void FillLetterboxBackdrop(Graphics g, RectangleF viewport, Rectangle chromeRect)
+        {
+            Color backdropColor = _stageTheme != null ? _stageTheme.BackdropColor : _theme.Backdrop;
+            if (_backdropBrush == null || _backdropBrushColor != backdropColor)
+            {
+                if (_backdropBrush != null) _backdropBrush.Dispose();
+                _backdropBrushColor = backdropColor;
+                _backdropBrush = new SolidBrush(backdropColor);
+            }
+
+            float vpLeft = viewport.Left;
+            float vpTop = viewport.Top;
+            float vpRight = viewport.Right;
+            float vpBottom = viewport.Bottom;
+
+            CompositingMode prev = g.CompositingMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            if (chromeRect.Top > vpTop)
+            {
+                g.FillRectangle(_backdropBrush, vpLeft, vpTop, viewport.Width, chromeRect.Top - vpTop);
+            }
+            if (chromeRect.Bottom < vpBottom)
+            {
+                g.FillRectangle(_backdropBrush, vpLeft, chromeRect.Bottom, viewport.Width, vpBottom - chromeRect.Bottom);
+            }
+            if (chromeRect.Left > vpLeft)
+            {
+                g.FillRectangle(_backdropBrush, vpLeft, chromeRect.Top, chromeRect.Left - vpLeft, chromeRect.Height);
+            }
+            if (chromeRect.Right < vpRight)
+            {
+                g.FillRectangle(_backdropBrush, chromeRect.Right, chromeRect.Top, vpRight - chromeRect.Right, chromeRect.Height);
+            }
+            g.CompositingMode = prev;
         }
 
         // -----------------------------------------------------------------------------------
@@ -298,31 +508,52 @@ namespace DJMaxEditor.Preview
         private void EnsureChrome(RectangleF viewport, bool showBga)
         {
             int laneCount = _projection == null ? 0 : _projection.LaneCount;
-            int width = Math.Max(1, (int)Math.Ceiling(viewport.Width));
-            int height = Math.Max(1, (int)Math.Ceiling(viewport.Height));
+            int vpW = Math.Max(1, (int)Math.Ceiling(viewport.Width));
+            int vpH = Math.Max(1, (int)Math.Ceiling(viewport.Height));
+            bool includeHeader = _stageTheme != null && _stageTheme.HasHeaderArt;
+            double contentTop = includeHeader ? 0.0 : TechnikaPlayfieldMetrics.PlayfieldTop;
+
+            int localLeft = Math.Max(0, (int)Math.Floor(_fit.X(0)));
+            int localTop = Math.Max(0, (int)Math.Floor(_fit.Y(contentTop)));
+            int localRight = Math.Min(vpW, (int)Math.Ceiling(_fit.X(TechnikaPlayfieldMetrics.NativeWidth)));
+            int localBottom = Math.Min(vpH, (int)Math.Ceiling(_fit.Y(TechnikaPlayfieldMetrics.NativeHeight)));
+            int width = Math.Max(1, localRight - localLeft);
+            int height = Math.Max(1, localBottom - localTop);
 
             if (_chrome != null &&
+                _chromeViewportW == vpW && _chromeViewportH == vpH &&
                 _chromeWidth == width && _chromeHeight == height &&
+                _chromeLocalX == localLeft && _chromeLocalY == localTop &&
                 _chromeLaneCount == laneCount &&
-                _chromeShowBga == showBga)
+                _chromeShowBga == showBga &&
+                string.Equals(_chromeStageThemeId, _stageThemeId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(_chromeSongTitle, _songTitle, StringComparison.Ordinal))
             {
                 return;
             }
 
             DisposeChrome();
             _chrome = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+            _chromeViewportW = vpW;
+            _chromeViewportH = vpH;
             _chromeWidth = width;
             _chromeHeight = height;
+            _chromeLocalX = localLeft;
+            _chromeLocalY = localTop;
             _chromeLaneCount = laneCount;
             _chromeShowBga = showBga;
+            _chromeStageThemeId = _stageThemeId;
+            _chromeSongTitle = _songTitle;
 
             using (Graphics g = Graphics.FromImage(_chrome))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                // Local bitmap space: (0,0) is the viewport's top-left after TranslateTransform.
                 g.Clear(Color.Transparent);
-                var local = new RectangleF(0, 0, width, height);
-                using (var backdrop = new SolidBrush(_theme.Backdrop))
+                g.TranslateTransform(-localLeft, -localTop);
+
+                var local = new RectangleF(localLeft, localTop, width, height);
+                Color backdropColor = _stageTheme != null ? _stageTheme.BackdropColor : _theme.Backdrop;
+                using (var backdrop = new SolidBrush(backdropColor))
                 {
                     g.FillRectangle(backdrop, local);
                 }
@@ -353,6 +584,10 @@ namespace DJMaxEditor.Preview
                 DrawHalfChrome(g, false, laneCount, showBga);
                 // Arcade dual-scan cabinet: thin centre divider between the two halves.
                 DrawDividerChrome(g);
+                if (_stageTheme != null && _stageTheme.HasHeaderArt)
+                {
+                    DrawStageHeaderChrome(g, laneCount);
+                }
             }
         }
 
@@ -373,33 +608,71 @@ namespace DJMaxEditor.Preview
             return new RectangleF(left, top, width, height);
         }
 
-        private void DrawBgaBackdrop(Graphics g, Image frame)
+        private void BlitBgaWithChromeComposite(
+            Graphics g,
+            Image frame,
+            int bgaFrameVersion,
+            int chromeScreenX,
+            int chromeScreenY)
         {
-            if (frame == null || !HasPlayfield)
+            if (frame == null || _chrome == null || _chromeWidth <= 0 || _chromeHeight <= 0)
             {
                 return;
             }
 
-            // Only the note field between the side rails — not the whole preview panel.
-            RectangleF bounds = NoteFieldBounds();
-            if (bounds.Width < 1f || bounds.Height < 1f)
+            bool canReuse = bgaFrameVersion > 0 &&
+                _bgaChromeComposite != null &&
+                ReferenceEquals(_bgaChromeFrameRef, frame) &&
+                ReferenceEquals(_bgaChromeLayerRef, _chrome) &&
+                _bgaChromeVersion == bgaFrameVersion &&
+                _bgaChromeComposite.Width == _chromeWidth &&
+                _bgaChromeComposite.Height == _chromeHeight;
+
+            if (!canReuse)
             {
-                return;
+                if (_bgaChromeComposite == null ||
+                    _bgaChromeComposite.Width != _chromeWidth ||
+                    _bgaChromeComposite.Height != _chromeHeight)
+                {
+                    _bgaChromeComposite?.Dispose();
+                    _bgaChromeComposite = new Bitmap(_chromeWidth, _chromeHeight, PixelFormat.Format32bppPArgb);
+                }
+
+                Color backdropColor = _stageTheme != null ? _stageTheme.BackdropColor : _theme.Backdrop;
+                using (Graphics cg = Graphics.FromImage(_bgaChromeComposite))
+                {
+                    cg.CompositingQuality = CompositingQuality.HighSpeed;
+                    cg.SmoothingMode = SmoothingMode.None;
+                    cg.Clear(backdropColor);
+
+                    if (HasPlayfield)
+                    {
+                        RectangleF bounds = NoteFieldBounds();
+                        bounds.Offset(-_chromeLocalX, -_chromeLocalY);
+                        RectangleF dest = Cover(bounds, frame.Width, frame.Height);
+                        if (bounds.Width >= 1f && bounds.Height >= 1f && dest.Width >= 1f && dest.Height >= 1f)
+                        {
+                            cg.SetClip(bounds);
+                            cg.CompositingMode = CompositingMode.SourceCopy;
+                            cg.InterpolationMode = InterpolationMode.Bilinear;
+                            cg.DrawImage(frame, dest);
+                            cg.ResetClip();
+                            cg.CompositingMode = CompositingMode.SourceOver;
+                        }
+                    }
+
+                    cg.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    cg.DrawImageUnscaled(_chrome, 0, 0);
+                }
+
+                _bgaChromeFrameRef = frame;
+                _bgaChromeLayerRef = _chrome;
+                _bgaChromeVersion = bgaFrameVersion;
             }
 
-            RectangleF dest = Cover(bounds, frame.Width, frame.Height);
-            if (dest.Width < 1f || dest.Height < 1f)
-            {
-                return;
-            }
-
-            var previous = g.InterpolationMode;
-            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            GraphicsState state = g.Save();
-            g.SetClip(bounds);
-            g.DrawImage(frame, dest);
-            g.Restore(state);
-            g.InterpolationMode = previous;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.DrawImageUnscaled(_bgaChromeComposite, chromeScreenX, chromeScreenY);
+            g.CompositingMode = CompositingMode.SourceOver;
         }
 
         /// <summary>Uniform scale that fills <paramref name="bounds"/>, cropping overflow.</summary>
@@ -429,7 +702,10 @@ namespace DJMaxEditor.Preview
 
             if (!showBga)
             {
-                using (var field = new SolidBrush(_theme.FieldFor(isTopHalf)))
+                Color fieldColor = _stageTheme != null
+                    ? (isTopHalf ? _stageTheme.FieldUpperColor : _stageTheme.FieldLowerColor)
+                    : _theme.FieldFor(isTopHalf);
+                using (var field = new SolidBrush(fieldColor))
                 {
                     g.FillRectangle(field,
                         (float)left, (float)top, (float)width, (float)height);
@@ -438,16 +714,34 @@ namespace DJMaxEditor.Preview
             // When BGA is on the note field stays transparent so the video shows through;
             // side rails still frame the tracks.
 
-            // Side rails: the frame the touch strip sits in.
+            // Side rails: static fill only when no animated arcade sidebar strip is loaded.
             double rail = _fit.Length(TechnikaPlayfieldMetrics.SidebarWidth);
-            if (rail >= 1)
+            if (rail >= 1 && (_stageTheme == null || !_stageTheme.HasAnimatedSidebars))
             {
-                using (var sidebar = new SolidBrush(_theme.SidebarFill))
+                Color sidebarColor = _stageTheme != null
+                    ? Color.FromArgb(255,
+                        Math.Min(255, _stageTheme.BackdropColor.R + 10),
+                        Math.Min(255, _stageTheme.BackdropColor.G + 12),
+                        Math.Min(255, _stageTheme.BackdropColor.B + 16))
+                    : _theme.SidebarFill;
+                using (var sidebar = new SolidBrush(sidebarColor))
                 {
                     g.FillRectangle(sidebar,
                         (float)left, (float)top, (float)rail, (float)height);
                     g.FillRectangle(sidebar,
                         (float)(left + width - rail), (float)top, (float)rail, (float)height);
+                }
+                if (_stageTheme != null)
+                {
+                    using (var accentPen = new Pen(Color.FromArgb(110, _stageTheme.AccentColor), 1.5f))
+                    {
+                        g.DrawLine(accentPen,
+                            (float)(left + rail), (float)top,
+                            (float)(left + rail), (float)(top + height));
+                        g.DrawLine(accentPen,
+                            (float)(left + width - rail), (float)top,
+                            (float)(left + width - rail), (float)(top + height));
+                    }
                 }
             }
 
@@ -455,6 +749,20 @@ namespace DJMaxEditor.Preview
             {
                 // With BGA on, skip lane rules so they do not score the video.
                 return;
+            }
+
+            // Subtle vertical 4-beat guide lines across the note field, matching the arcade grid.
+            double fieldLeftX = _fit.X(TechnikaPlayfieldMetrics.SidebarWidth);
+            double fieldRightX = _fit.X(TechnikaPlayfieldMetrics.NativeWidth - TechnikaPlayfieldMetrics.SidebarWidth);
+            using (var beatPen = new Pen(Color.FromArgb(34, 150, 190, 240), 1f))
+            {
+                for (int beat = 0; beat <= 4; beat++)
+                {
+                    double frac = TechnikaPlayfieldMetrics.NoteMarginLeft +
+                        ((TechnikaPlayfieldMetrics.NoteMarginRight - TechnikaPlayfieldMetrics.NoteMarginLeft) * (beat / 4.0));
+                    float bx = (float)Snap(_fit.X(frac * TechnikaPlayfieldMetrics.NativeWidth));
+                    g.DrawLine(beatPen, bx, (float)top, bx, (float)(top + height));
+                }
             }
 
             // Lane separators. The stack occupies the middle 90% of the half, which is the
@@ -466,7 +774,7 @@ namespace DJMaxEditor.Preview
                 double y = Snap(_fit.Y(TechnikaPlayfieldMetrics.HalfTop(isTopHalf) +
                     (localY * TechnikaPlayfieldMetrics.HalfHeight(isTopHalf))));
                 g.DrawLine(_theme.LaneRule,
-                    (float)left, (float)y, (float)(left + width), (float)y);
+                    (float)fieldLeftX, (float)y, (float)fieldRightX, (float)y);
             }
         }
 
@@ -481,10 +789,461 @@ namespace DJMaxEditor.Preview
                 TechnikaPlayfieldMetrics.NativeWidth -
                 (2.0 * TechnikaPlayfieldMetrics.SidebarWidth));
 
-            using (var core = new SolidBrush(Color.Black))
+            Color dividerColor = _stageTheme != null ? _stageTheme.DividerColor : Color.Black;
+            using (var core = new SolidBrush(dividerColor))
             {
                 g.FillRectangle(core,
                     (float)left, (float)coreTop, (float)width, (float)coreHeight);
+            }
+            if (_stageTheme != null)
+            {
+                float midY = (float)(coreTop + coreHeight * 0.5);
+                using (var accentLine = new Pen(Color.FromArgb(150, _stageTheme.AccentColor), 1f))
+                {
+                    g.DrawLine(accentLine, (float)left, midY, (float)(left + width), midY);
+                }
+            }
+        }
+
+        private void DrawStageHeaderChrome(Graphics g, int laneCount)
+        {
+            if (_stageTheme == null || _stageTheme.TopBg == null)
+            {
+                return;
+            }
+            var headerRect = new RectangleF(
+                (float)_fit.X(0),
+                (float)_fit.Y(0),
+                (float)_fit.Length(TechnikaPlayfieldMetrics.NativeWidth),
+                (float)_fit.Length(TechnikaPlayfieldMetrics.HeaderHeight));
+            if (headerRect.Width < 2f || headerRect.Height < 2f)
+            {
+                return;
+            }
+            var prevInterp = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.DrawImage(_stageTheme.TopBg, headerRect);
+
+            if (_stageTheme.IsTechnika3Arcade)
+            {
+                // Bake static title, mode label, and lane badge once into _chrome
+                // instead of running 3x ClearType GDI+ DrawString on every playback frame.
+                DrawStageHeaderStaticText(g, 0f, 0f, laneCount);
+            }
+            else
+            {
+                if (_stageTheme.EnergyBar != null)
+                {
+                    float barW = (float)_fit.Length(460.0);
+                    float barH = (float)_fit.Length(Math.Max(16.0, Math.Min(34.0,
+                        460.0 * (_stageTheme.EnergyBar.Height / (double)Math.Max(1, _stageTheme.EnergyBar.Width)))));
+                    float barX = (float)_fit.X(42.0);
+                    float barY = (float)_fit.Y((TechnikaPlayfieldMetrics.HeaderHeight - barH / _fit.Scale) * 0.5);
+                    g.DrawImage(_stageTheme.EnergyBar, new RectangleF(barX, barY, barW, barH));
+                }
+                if (_stageTheme.FeverBg != null)
+                {
+                    float feverW = (float)_fit.Length(480.0);
+                    float feverH = (float)_fit.Length(8.0);
+                    float feverX = (float)_fit.X((TechnikaPlayfieldMetrics.NativeWidth - 480.0) * 0.5);
+                    float feverY = (float)_fit.Y(TechnikaPlayfieldMetrics.HeaderHeight - 10.0);
+                    g.DrawImage(_stageTheme.FeverBg, new RectangleF(feverX, feverY, feverW, feverH));
+                    if (_stageTheme.FeverBar != null)
+                    {
+                        g.DrawImage(_stageTheme.FeverBar, new RectangleF(feverX, feverY + feverH * 0.25f, feverW * 0.65f, feverH * 0.5f));
+                    }
+                }
+            }
+            g.InterpolationMode = prevInterp;
+        }
+
+        private void DrawStageHeaderStaticText(Graphics g, float offsetX, float offsetY, int laneCount)
+        {
+            EnsureHudFonts();
+            GraphicsState textState = g.Save();
+            try
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                string titleText = string.IsNullOrWhiteSpace(_songTitle) ? "DJMAX TECHNIKA 3" : _songTitle;
+                string modeText = string.IsNullOrWhiteSpace(_stageTheme.ModeLabel) ? "POP MIXING" : _stageTheme.ModeLabel;
+                int lanes = laneCount > 0 ? laneCount : 4;
+                using (var titleBrush = new SolidBrush(Color.FromArgb(245, 245, 250, 255)))
+                using (var modeBrush = new SolidBrush(Color.FromArgb(220, _stageTheme.AccentColor)))
+                using (var lvlBrush = new SolidBrush(Color.FromArgb(255, 255, 255, 255)))
+                {
+                    g.DrawString(modeText, _hudModeFont, modeBrush,
+                        new RectangleF(offsetX + (float)_fit.X(88.0), offsetY + (float)_fit.Y(10.0), (float)_fit.Length(276.0), (float)_fit.Length(18.0)),
+                        _leftCenterFormat);
+                    g.DrawString(titleText, _hudTitleFont, titleBrush,
+                        new RectangleF(offsetX + (float)_fit.X(88.0), offsetY + (float)_fit.Y(28.0), (float)_fit.Length(278.0), (float)_fit.Length(30.0)),
+                        _leftCenterFormat);
+                    g.DrawString(lanes + "L", _hudLevelFont, lvlBrush,
+                        new RectangleF(offsetX + (float)_fit.X(376.0), offsetY + (float)_fit.Y(12.0), (float)_fit.Length(68.0), (float)_fit.Length(46.0)),
+                        _countdownFormat);
+                }
+            }
+            finally
+            {
+                g.Restore(textState);
+            }
+        }
+
+        private void DrawAnimatedSidebars(Graphics g, double beatPhase)
+        {
+            Bitmap[] frames = _stageTheme.SidebarFrames;
+            if (frames == null || frames.Length == 0)
+            {
+                return;
+            }
+            double wrapped = beatPhase - Math.Floor(beatPhase);
+            int idx = Math.Max(0, Math.Min(frames.Length - 1, (int)(wrapped * frames.Length)));
+            Bitmap railBmp = frames[idx];
+            if (railBmp == null)
+            {
+                return;
+            }
+
+            float railW = (float)_fit.Length(TechnikaPlayfieldMetrics.SidebarWidth);
+            if (railW < 1f) return;
+
+            float leftX = (float)ScreenX(0);
+            float rightX = (float)ScreenX(TechnikaPlayfieldMetrics.NativeWidth - TechnikaPlayfieldMetrics.SidebarWidth);
+            float topY = (float)ScreenY(TechnikaPlayfieldMetrics.UpperFieldTop);
+            float topH = (float)_fit.Length(TechnikaPlayfieldMetrics.UpperFieldHeight);
+            float botY = (float)ScreenY(TechnikaPlayfieldMetrics.LowerFieldTop);
+            float botH = (float)_fit.Length(TechnikaPlayfieldMetrics.LowerFieldHeight);
+
+            g.FillRectangle(_sidebarBgBrush, leftX, topY, railW, topH + botH);
+            g.FillRectangle(_sidebarBgBrush, rightX, topY, railW, topH + botH);
+
+            int targetW = Math.Max(1, (int)Math.Round(railW));
+            int targetTopH = Math.Max(1, (int)Math.Round(topH));
+            int targetBotH = Math.Max(1, (int)Math.Round(botH));
+            int lx = (int)Math.Round(leftX);
+            int rx = (int)Math.Round(rightX);
+            int ty = (int)Math.Round(topY);
+            int by = (int)Math.Round(botY);
+
+            Bitmap topRail = GetOrBakeScaledSprite(railBmp, targetW, targetTopH, 100, false);
+            if (topRail != null)
+            {
+                g.DrawImageUnscaled(topRail, lx, ty);
+                g.DrawImageUnscaled(topRail, rx, ty);
+            }
+            Bitmap botRail = targetBotH == targetTopH
+                ? topRail
+                : GetOrBakeScaledSprite(railBmp, targetW, targetBotH, 100, false);
+            if (botRail != null)
+            {
+                g.DrawImageUnscaled(botRail, lx, by);
+                g.DrawImageUnscaled(botRail, rx, by);
+            }
+        }
+
+        private void DrawLiveCenterDivider(Graphics g, int comboCount, bool feverActive, double currentScan)
+        {
+            double left = ScreenX(TechnikaPlayfieldMetrics.SidebarWidth);
+            double width = _fit.Length(TechnikaPlayfieldMetrics.NativeWidth - (2.0 * TechnikaPlayfieldMetrics.SidebarWidth));
+            double midY = ScreenY(TechnikaPlayfieldMetrics.HalfBoundary);
+
+            if (_stageTheme.FeverBg != null)
+            {
+                float railH = (float)Math.Max(2.0, _fit.Length(9.0));
+                BlitCached(g, _stageTheme.FeverBg, (float)left, (float)(midY - railH * 0.5), (float)width, railH, 1.0, false);
+            }
+
+            if (_stageTheme.FeverBar != null && comboCount > 0)
+            {
+                double fillFraction = feverActive
+                    ? 1.0
+                    : Math.Min(1.0, comboCount / 25.0);
+                double pulse = feverActive ? (0.78 + 0.22 * Math.Abs(Math.Sin(currentScan * Math.PI * 4.0))) : 0.9;
+                float barH = (float)Math.Max(2.0, _fit.Length(feverActive ? 10.0 : 6.5));
+                float fillW = (float)(width * fillFraction);
+                float fillX = (float)(left + (width - fillW) * 0.5);
+                BlitCached(g, _stageTheme.FeverBar, fillX, (float)(midY - barH * 0.5), fillW, barH, pulse, false);
+            }
+        }
+
+        private void DrawLiveStageHeader(Graphics g, int comboCount, int score, bool feverActive, double currentScan)
+        {
+            if (_stageTheme == null || !_stageTheme.IsTechnika3Arcade)
+            {
+                return;
+            }
+
+            // Static header text is baked into _chrome when HasPlayfield is true;
+            // only draw live fallback text if no playfield chrome was built.
+            if (!HasPlayfield)
+            {
+                int lanes = _projection != null && _projection.LaneCount > 0 ? _projection.LaneCount : 4;
+                DrawStageHeaderStaticText(g, _vpX, _vpY, lanes);
+            }
+
+            // 1. Animated 18-frame Groove Meter inside the metallic recess (x=467..904, y=18..46).
+            Bitmap[] grooveFrames = _stageTheme.GrooveBarFrames;
+            if (grooveFrames != null && grooveFrames.Length > 0)
+            {
+                double phase = (currentScan * 2.5) - Math.Floor(currentScan * 2.5);
+                int fIdx = Math.Max(0, Math.Min(grooveFrames.Length - 1, (int)(phase * grooveFrames.Length)));
+                Bitmap grooveBmp = grooveFrames[fIdx];
+                if (grooveBmp != null)
+                {
+                    double fill = comboCount <= 0
+                        ? 0.72
+                        : Math.Min(1.0, 0.72 + Math.Min(0.28, comboCount * 0.008));
+                    int gx = (int)Math.Round(ScreenX(467.0));
+                    int gy = (int)Math.Round(ScreenY(18.0));
+                    int gw = Math.Max(1, (int)Math.Round(_fit.Length(437.0)));
+                    int gh = Math.Max(1, (int)Math.Round(_fit.Length(28.0)));
+                    int clipW = Math.Max(1, Math.Min(gw, (int)Math.Round(gw * fill)));
+                    Bitmap cachedGroove = GetOrBakeScaledSprite(grooveBmp, gw, gh, 100, false);
+                    if (cachedGroove != null)
+                    {
+                        if (clipW >= gw)
+                        {
+                            g.DrawImageUnscaled(cachedGroove, gx, gy);
+                        }
+                        else
+                        {
+                            g.DrawImage(cachedGroove,
+                                new Rectangle(gx, gy, clipW, gh),
+                                0, 0, clipW, gh,
+                                GraphicsUnit.Pixel);
+                        }
+                    }
+                }
+            }
+
+            // 2. Live 7-digit orange SCORE and 4-digit blue MAX COMBO digits (zero string alloc).
+            DrawHudNumberRightAligned(
+                g,
+                _stageTheme.ScoreHudDigits,
+                score,
+                7,
+                1106.0,
+                16.0,
+                15.0,
+                10.6);
+            DrawHudNumberRightAligned(
+                g,
+                _stageTheme.ComboHudDigits,
+                comboCount,
+                4,
+                1106.0,
+                41.0,
+                13.5,
+                10.2);
+
+            // 3. Right-hand FEVER button (x=1116..1269, y=11..55).
+            float feverX = (float)ScreenX(1116.0);
+            float feverY = (float)ScreenY(11.0);
+            float feverW = (float)_fit.Length(153.0);
+            float feverH = (float)_fit.Length(44.0);
+            if (feverActive && _stageTheme.FeverButton != null)
+            {
+                double glow = 0.84 + 0.16 * Math.Abs(Math.Sin(currentScan * Math.PI * 4.0));
+                BlitCached(g, _stageTheme.FeverButton, feverX, feverY, feverW, feverH, glow, false);
+                if (_stageTheme.FeverTextOn != null)
+                {
+                    float tw = (float)_fit.Length(82.0);
+                    float th = (float)_fit.Length(23.0);
+                    BlitCached(g, _stageTheme.FeverTextOn,
+                        feverX + (feverW - tw) * 0.5f, feverY + (feverH - th) * 0.5f, tw, th, 1.0, false);
+                }
+            }
+            else if (_stageTheme.FeverTextOff != null)
+            {
+                float tw = (float)_fit.Length(116.0);
+                float th = (float)_fit.Length(20.0);
+                BlitCached(g, _stageTheme.FeverTextOff,
+                    feverX + (feverW - tw) * 0.5f, feverY + (feverH - th) * 0.5f, tw, th, 0.85, false);
+            }
+        }
+
+        private void DrawHudNumberRightAligned(
+            Graphics g,
+            Bitmap[] digits,
+            int value,
+            int minDigits,
+            double rightNativeX,
+            double topNativeY,
+            double digitNativeH,
+            double stepNativeX)
+        {
+            if (digits == null || digits.Length < 10)
+            {
+                return;
+            }
+            int remaining = value < 0 ? 0 : value;
+            int count = 0;
+            do
+            {
+                _digitScratch[count++] = remaining % 10;
+                remaining /= 10;
+            }
+            while ((remaining > 0 || count < minDigits) && count < _digitScratch.Length);
+
+            int drawY = (int)Math.Round(ScreenY(topNativeY));
+            int targetH = Math.Max(1, (int)Math.Round(_fit.Length(digitNativeH)));
+            double curRight = rightNativeX;
+            for (int i = 0; i < count; i++)
+            {
+                int d = _digitScratch[i];
+                Bitmap bmp = digits[d];
+                if (bmp != null)
+                {
+                    double w = digitNativeH * (bmp.Width / (double)Math.Max(1, bmp.Height));
+                    int targetW = Math.Max(1, (int)Math.Round(_fit.Length(w)));
+                    int drawX = (int)Math.Round(ScreenX(curRight - w));
+                    Bitmap cached = GetOrBakeScaledSprite(bmp, targetW, targetH, 100, false);
+                    if (cached != null)
+                    {
+                        g.DrawImageUnscaled(cached, drawX, drawY);
+                    }
+                }
+                curRight -= stepNativeX;
+            }
+        }
+
+        private void EnsureHudFonts()
+        {
+            if (_hudTitleFont != null && Math.Abs(_fit.Scale - _hudFontScale) < 0.005)
+            {
+                return;
+            }
+            DisposeHudFonts();
+            _hudFontScale = _fit.Scale;
+            float titleSize = Math.Max(6f, (float)_fit.Length(19.0));
+            float modeSize = Math.Max(5f, (float)_fit.Length(11.5));
+            float lvlSize = Math.Max(7f, (float)_fit.Length(22.0));
+            _hudTitleFont = new Font("Segoe UI", titleSize, FontStyle.Bold, GraphicsUnit.Pixel);
+            _hudModeFont = new Font("Segoe UI", modeSize, FontStyle.Bold, GraphicsUnit.Pixel);
+            _hudLevelFont = new Font("Segoe UI", lvlSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        }
+
+        private void DisposeHudFonts()
+        {
+            if (_hudTitleFont != null) { _hudTitleFont.Dispose(); _hudTitleFont = null; }
+            if (_hudModeFont != null) { _hudModeFont.Dispose(); _hudModeFont = null; }
+            if (_hudLevelFont != null) { _hudLevelFont.Dispose(); _hudLevelFont = null; }
+        }
+
+        private void ComputeLivePlaybackStats(out int comboCount, out double lastHitAgeSeconds)
+        {
+            comboCount = 0;
+            lastHitAgeSeconds = double.PositiveInfinity;
+            if (_projection == null || _frame == null)
+            {
+                return;
+            }
+            IReadOnlyList<ProjectedGameplayNote> all = _projection.Notes;
+            if (all == null || all.Count == 0)
+            {
+                return;
+            }
+
+            double currentPulse = _frame.CurrentScan * PulsesPerScan;
+            // Binary search for the count of notes with Pulse <= currentPulse.
+            int lo = 0;
+            int hi = all.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (all[mid].Pulse <= currentPulse)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            comboCount = lo;
+            if (lo > 0)
+            {
+                double deltaPulses = Math.Max(0.0, currentPulse - all[lo - 1].Pulse);
+                double scanSec = _projection.ScanSeconds > 0.0 ? _projection.ScanSeconds : 2.0;
+                lastHitAgeSeconds = (deltaPulses / PulsesPerScan) * scanSec;
+            }
+        }
+
+        private void DrawLiveComboAndJudgement(
+            Graphics g,
+            int comboCount,
+            double lastHitAgeSeconds,
+            bool feverActive)
+        {
+            if (_stageTheme == null || comboCount <= 0 || double.IsInfinity(lastHitAgeSeconds) || lastHitAgeSeconds > 0.75)
+            {
+                return;
+            }
+
+            // Fade smoothly between 0.35s and 0.75s after the most recent hit.
+            double opacity = lastHitAgeSeconds <= 0.35
+                ? 0.90
+                : Math.Max(0.0, 0.90 * (1.0 - ((lastHitAgeSeconds - 0.35) / 0.40)));
+            if (opacity <= 0.02)
+            {
+                return;
+            }
+
+            // Crisp arcade hit-pop bounce: 1.18 -> 1.0 over the first 75ms (quantized to 4 steps for sprite cache hits).
+            double pop = 1.0;
+            if (lastHitAgeSeconds < 0.075)
+            {
+                double rawPop = 0.18 * (1.0 - (lastHitAgeSeconds / 0.075));
+                pop = 1.0 + Math.Round(rawPop / 0.06) * 0.06;
+            }
+
+            double centerX = ScreenX(TechnikaPlayfieldMetrics.NativeWidth * 0.5);
+            double dividerY = ScreenY(TechnikaPlayfieldMetrics.HalfBoundary);
+
+            // 1. Iconic 100% Rainbow MAX (or golden Fever MAX) judgement just above the center divider.
+            Bitmap judgeBmp = feverActive
+                ? (_stageTheme.JudgeFeverMax ?? _stageTheme.JudgeMax)
+                : (_stageTheme.JudgeMax ?? _stageTheme.JudgeFeverMax);
+            if (judgeBmp != null)
+            {
+                double jH = _fit.Length(46.0) * pop;
+                double jW = jH * (judgeBmp.Width / (double)Math.Max(1, judgeBmp.Height));
+                double jY = dividerY - _fit.Length(36.0) - (jH * 0.5);
+                BlitCached(g, judgeBmp, (float)(centerX - jW * 0.5), (float)jY, (float)jW, (float)jH, opacity, false);
+            }
+
+            // 2. Iconic pink-white-cyan Technika 3 combo digits just below the divider.
+            if (_stageTheme.HasComboArt && comboCount >= 2)
+            {
+                int remaining = comboCount;
+                int count = 0;
+                while (remaining > 0 && count < _digitScratch.Length)
+                {
+                    _digitScratch[count++] = remaining % 10;
+                    remaining /= 10;
+                }
+                double dH = _fit.Length(66.0) * pop;
+                double spacing = _fit.Length(4.0);
+                double totalW = 0.0;
+                for (int i = count - 1; i >= 0; i--)
+                {
+                    Bitmap db = _stageTheme.ComboDigits[_digitScratch[i]];
+                    if (db != null)
+                    {
+                        totalW += dH * (db.Width / (double)Math.Max(1, db.Height));
+                        if (i < count - 1) totalW += spacing;
+                    }
+                }
+                double curX = centerX - (totalW * 0.5);
+                double dY = dividerY + _fit.Length(10.0);
+                double digitOpacity = opacity * 0.92;
+                for (int i = count - 1; i >= 0; i--)
+                {
+                    Bitmap db = _stageTheme.ComboDigits[_digitScratch[i]];
+                    if (db == null) continue;
+                    double dW = dH * (db.Width / (double)Math.Max(1, db.Height));
+                    BlitCached(g, db, (float)curX, (float)dY, (float)dW, (float)dH, digitOpacity, false);
+                    curX += dW + spacing;
+                }
             }
         }
 
@@ -530,44 +1289,85 @@ namespace DJMaxEditor.Preview
             double normalizedX = rightward ? left + travel : right - travel;
             double edgeX = normalizedX * TechnikaPlayfieldMetrics.NativeWidth;
 
+            bool useStageScanline = _stageTheme != null && _stageTheme.ScanlineForward != null;
+            double scanW = TechnikaPlayfieldMetrics.ScanlineWidth;
+            double leadOffset = TechnikaPlayfieldMetrics.ScanlineLeadingEdgeOffset;
+            if (useStageScanline)
+            {
+                Image refImg = _stageTheme.ScanlineForward;
+                double aspectW = TechnikaPlayfieldMetrics.ScanlineHeight *
+                    (refImg.Width / (double)Math.Max(1, refImg.Height));
+                scanW = Math.Max(92.0, Math.Min(TechnikaPlayfieldMetrics.ScanlineWidth, aspectW * 1.15));
+                leadOffset = scanW * _stageTheme.ScanlineLeadingEdgeFraction;
+            }
+
             // Place the quad so its bright edge lands on the hit point; the wash trails
             // behind, which is why the offset flips with the sweep direction.
             double quadLeft = rightward
-                ? edgeX - TechnikaPlayfieldMetrics.ScanlineLeadingEdgeOffset
-                : edgeX - (TechnikaPlayfieldMetrics.ScanlineWidth -
-                    TechnikaPlayfieldMetrics.ScanlineLeadingEdgeOffset);
+                ? edgeX - leadOffset
+                : edgeX - (scanW - leadOffset);
 
             var quad = new RectangleF(
-                (float)_fit.X(quadLeft),
-                (float)_fit.Y(isTopHalf
+                (float)ScreenX(quadLeft),
+                (float)ScreenY(isTopHalf
                     ? TechnikaPlayfieldMetrics.ScanlineUpperTop
                     : TechnikaPlayfieldMetrics.ScanlineLowerTop),
-                (float)_fit.Length(TechnikaPlayfieldMetrics.ScanlineWidth),
+                (float)_fit.Length(scanW),
                 (float)_fit.Length(TechnikaPlayfieldMetrics.ScanlineHeight));
 
-            double halfTop = _fit.Y(TechnikaPlayfieldMetrics.HalfTop(isTopHalf));
+            double halfTop = ScreenY(TechnikaPlayfieldMetrics.HalfTop(isTopHalf));
             double halfHeight = _fit.Length(TechnikaPlayfieldMetrics.HalfHeight(isTopHalf));
-            var half = new RectangleF(
-                (float)_fit.X(0), (float)halfTop,
-                (float)_fit.Length(TechnikaPlayfieldMetrics.NativeWidth), (float)halfHeight);
+            int clipLeft = (int)Math.Floor(ScreenX(0));
+            int clipTop = (int)Math.Round(halfTop);
+            int clipRight = (int)Math.Ceiling(ScreenX(TechnikaPlayfieldMetrics.NativeWidth));
+            int clipBottom = (int)Math.Round(halfTop + halfHeight);
+            var halfClip = new Rectangle(clipLeft, clipTop, Math.Max(1, clipRight - clipLeft), Math.Max(1, clipBottom - clipTop));
 
-            // The quad is taller than its half and deliberately overhangs; clip it so the
-            // upper sweep does not bleed across the divider into the lower field.
-            GraphicsState state = g.Save();
-            try
+            // Clip analytically in integer pixels against the half rectangle so the
+            // scanline blits 1:1 from pre-baked sprites without Graphics.Save/SetClip/Restore.
+            if (useStageScanline)
             {
-                g.SetClip(half);
+                Image wash = rightward ? _stageTheme.ScanlineForward : _stageTheme.ScanlineReverse;
+                if (wash != null)
+                {
+                    BlitCachedClipped(g, wash, quad.X, quad.Y, quad.Width, quad.Height, halfClip, 0.96, false);
+                }
+                Bitmap[] shineFrames = _stageTheme.ScanlineShineFrames;
+                if (shineFrames != null && shineFrames.Length > 0)
+                {
+                    double beatPhase = (_frame.CurrentScan * ShineLoopsPerScan);
+                    double frac = beatPhase - Math.Floor(beatPhase);
+                    int sfIdx = Math.Max(0, Math.Min(shineFrames.Length - 1, (int)(frac * shineFrames.Length)));
+                    Bitmap sf = shineFrames[sfIdx];
+                    if (sf != null)
+                    {
+                        double sw = _fit.Length(38.0);
+                        double edgePx = ScreenX(edgeX);
+                        BlitCachedClipped(g, sf, (float)(edgePx - sw * 0.5), quad.Y, (float)sw, quad.Height, halfClip, 0.85, false);
+                    }
+                }
+                else
+                {
+                    Image shine = rightward ? _stageTheme.ScanlineShineForward : _stageTheme.ScanlineShineReverse;
+                    if (shine != null)
+                    {
+                        double shineAlpha = 0.35 + 0.35 * Math.Abs(Math.Sin(_frame.CurrentScan * Math.PI * 2.0));
+                        BlitCachedClipped(g, shine, quad.X, quad.Y, quad.Width, quad.Height, halfClip, shineAlpha, false);
+                    }
+                }
+            }
+            else
+            {
                 Image wash = rightward ? _theme.ScanlineForward : _theme.ScanlineReverse;
-                g.DrawImage(wash, quad);
-                double edge = _fit.X(edgeX);
-                g.DrawLine(_theme.ScanlineCore,
-                    (float)edge, (float)halfTop,
-                    (float)edge, (float)(halfTop + halfHeight));
+                if (wash != null)
+                {
+                    BlitCachedClipped(g, wash, quad.X, quad.Y, quad.Width, quad.Height, halfClip, 1.0, false);
+                }
             }
-            finally
-            {
-                g.Restore(state);
-            }
+            double edge = ScreenX(edgeX);
+            g.DrawLine(_theme.ScanlineCore,
+                (float)edge, (float)halfTop,
+                (float)edge, (float)(halfTop + halfHeight));
         }
 
         // -----------------------------------------------------------------------------------
@@ -577,8 +1377,7 @@ namespace DJMaxEditor.Preview
         private void DrawNote(
             Graphics g,
             ProjectedGameplayNote note,
-            double angleDegrees,
-            double noteZoom)
+            double angleDegrees)
         {
             if (note.State == GameplayPreviewNoteState.Inactive ||
                 note.State == GameplayPreviewNoteState.Resolved)
@@ -588,9 +1387,9 @@ namespace DJMaxEditor.Preview
 
             int laneCount = Math.Max(1, _projection.LaneCount);
             double size = Math.Max(4.0,
-                _fit.Length(TechnikaPlayfieldMetrics.NoteFrameSize(laneCount)) * noteZoom);
-            double centerX = _fit.NoteX(note.X);
-            double centerY = _fit.NoteY(note.Y, note.IsTopHalf);
+                _fit.Length(TechnikaPlayfieldMetrics.NoteFrameSize(laneCount)));
+            double centerX = ScreenNoteX(note.X);
+            double centerY = ScreenNoteY(note.Y, note.IsTopHalf);
             TechnikaNoteBrushes brushes = _theme.NoteFor(note.Kind);
 
             // The lane box is what a whole note frame fills, at either mode's pitch; a glyph
@@ -641,30 +1440,53 @@ namespace DJMaxEditor.Preview
             TechnikaNoteSprite sprite = _sprites.For(note.Kind);
             if (sprite != null)
             {
-                // A chain head is an arrow, so it is the one glyph whose orientation carries
-                // meaning: it says where the chain goes next, and a chain crosses lanes.
-                // angleDegrees already carries the -180 of HeadArtDegrees - the art's own
-                // authored direction, subtracted where the run walk stored it. The arcade
-                // glyphs carry their glow inside their frame, so unlike the vector fallback
-                // nothing is layered under them: a second glow reads as a smudge around the
-                // note rather than as light coming off it.
-                GraphicsState state = g.Save();
-                try
+                Image spriteFrame = sprite.Frame(_frame.CurrentScan * ShineLoopsPerScan);
+                if (spriteFrame != null)
                 {
-                    g.TranslateTransform((float)centerX, (float)centerY);
-                    if (Math.Abs(angleDegrees) > 0.01)
+                    int targetSize = Math.Max(1, (int)Math.Round(headSize));
+                    int alphaBucket = QuantizeOpacity(opacity);
+                    Bitmap cachedHead = GetOrBakeScaledSprite(spriteFrame, targetSize, targetSize, alphaBucket, false);
+                    if (Math.Abs(angleDegrees) <= 0.01)
                     {
-                        g.RotateTransform((float)angleDegrees);
+                        // Fast unrotated identity-transform blit (95%+ of notes).
+                        if (cachedHead != null)
+                        {
+                            g.DrawImageUnscaled(
+                                cachedHead,
+                                (int)Math.Round(centerX - (targetSize * 0.5)),
+                                (int)Math.Round(centerY - (targetSize * 0.5)));
+                        }
                     }
-                    var head = new RectangleF(
-                        (float)(-headSize / 2.0), (float)(-headSize / 2.0),
-                        (float)headSize, (float)headSize);
-                    DrawImage(g, sprite.Frame(_frame.CurrentScan * ShineLoopsPerScan),
-                        head, opacity);
-                }
-                finally
-                {
-                    g.Restore(state);
+                    else
+                    {
+                        GraphicsState state = g.Save();
+                        try
+                        {
+                            g.InterpolationMode = InterpolationMode.Bilinear;
+                            g.TranslateTransform((float)centerX, (float)centerY);
+                            g.RotateTransform((float)angleDegrees);
+                            if (cachedHead != null)
+                            {
+                                g.DrawImage(
+                                    cachedHead,
+                                    (float)(-targetSize * 0.5),
+                                    (float)(-targetSize * 0.5),
+                                    targetSize,
+                                    targetSize);
+                            }
+                            else
+                            {
+                                var head = new RectangleF(
+                                    (float)(-headSize / 2.0), (float)(-headSize / 2.0),
+                                    (float)headSize, (float)headSize);
+                                DrawImage(g, spriteFrame, head, opacity);
+                            }
+                        }
+                        finally
+                        {
+                            g.Restore(state);
+                        }
+                    }
                 }
                 return;
             }
@@ -676,30 +1498,42 @@ namespace DJMaxEditor.Preview
             double fallbackAngle = Math.Abs(angleDegrees) > 0.01
                 ? angleDegrees + HeadArtDegrees
                 : 0.0;
-            if (!TechnikaNoteArt.TryDrawPlayfieldHead(
-                g,
-                ToTechnikaKind(note.Kind),
-                centerX,
-                centerY,
-                size,
-                opacity,
-                fallbackAngle))
+            SmoothingMode prevSm = g.SmoothingMode;
+            InterpolationMode prevIm = g.InterpolationMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.Bilinear;
+            try
             {
-                // Vector chrome stands in for art that is missing: a filled ellipse still
-                // says where the note is and what kind it is.
-                DrawGlow(g, brushes, centerX, centerY, size * 1.44, opacity * 0.9);
-                using (var body = new SolidBrush(WithAlpha(brushes.Fill, opacity)))
+                if (!TechnikaNoteArt.TryDrawPlayfieldHead(
+                    g,
+                    ToTechnikaKind(note.Kind),
+                    centerX,
+                    centerY,
+                    size,
+                    opacity,
+                    fallbackAngle))
                 {
-                    g.FillEllipse(body,
-                        (float)(centerX - (size / 2.0)), (float)(centerY - (size / 2.0)),
-                        (float)size, (float)size);
+                    // Vector chrome stands in for art that is missing: a filled ellipse still
+                    // says where the note is and what kind it is.
+                    DrawGlow(g, brushes, centerX, centerY, size * 1.44, opacity * 0.9);
+                    using (var body = new SolidBrush(WithAlpha(brushes.Fill, opacity)))
+                    {
+                        g.FillEllipse(body,
+                            (float)(centerX - (size / 2.0)), (float)(centerY - (size / 2.0)),
+                            (float)size, (float)size);
+                    }
+                    using (var edge = new Pen(WithAlpha(brushes.Edge.Color, opacity), 1f))
+                    {
+                        g.DrawEllipse(edge,
+                            (float)(centerX - (size / 2.0)), (float)(centerY - (size / 2.0)),
+                            (float)size, (float)size);
+                    }
                 }
-                using (var edge = new Pen(WithAlpha(brushes.Edge.Color, opacity), 1f))
-                {
-                    g.DrawEllipse(edge,
-                        (float)(centerX - (size / 2.0)), (float)(centerY - (size / 2.0)),
-                        (float)size, (float)size);
-                }
+            }
+            finally
+            {
+                g.InterpolationMode = prevIm;
+                g.SmoothingMode = prevSm;
             }
         }
 
@@ -722,12 +1556,21 @@ namespace DJMaxEditor.Preview
             {
                 double opacity = 0.30 + (0.70 * note.ApproachProgress);
                 double radius = size * (0.5 + (0.45 * (1.0 - note.ApproachProgress)));
-                using (var pen = new Pen(WithAlpha(_theme.ApproachRing.Color, opacity),
-                    _theme.ApproachRing.Width))
+                SmoothingMode prevSm = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                try
                 {
-                    g.DrawEllipse(pen,
-                        (float)(centerX - radius), (float)(centerY - radius),
-                        (float)(radius * 2.0), (float)(radius * 2.0));
+                    using (var pen = new Pen(WithAlpha(_theme.ApproachRing.Color, opacity),
+                        _theme.ApproachRing.Width))
+                    {
+                        g.DrawEllipse(pen,
+                            (float)(centerX - radius), (float)(centerY - radius),
+                            (float)(radius * 2.0), (float)(radius * 2.0));
+                    }
+                }
+                finally
+                {
+                    g.SmoothingMode = prevSm;
                 }
                 return;
             }
@@ -762,29 +1605,14 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            var destination = new RectangleF(
-                (float)(centerX - (edge / 2.0)), (float)(centerY - (edge / 2.0)),
-                (float)edge, (float)edge);
-            if (rightward)
+            int targetEdge = Math.Max(1, (int)Math.Round(edge));
+            Bitmap cachedRing = GetOrBakeScaledSprite(frame, targetEdge, targetEdge, 100, !rightward);
+            if (cachedRing != null)
             {
-                g.DrawImage(frame, destination);
-                return;
-            }
-            // Mirrored on the lower half, where the sweep runs the other way and the light
-            // has to arrive from the other side. Flipped in the transform rather than a
-            // copied bitmap: the destination is symmetric about the note's own x, so the
-            // mirror maps it onto itself.
-            GraphicsState mirrorState = g.Save();
-            try
-            {
-                g.TranslateTransform((float)centerX, 0f);
-                g.ScaleTransform(-1f, 1f);
-                g.TranslateTransform((float)-centerX, 0f);
-                g.DrawImage(frame, destination);
-            }
-            finally
-            {
-                g.Restore(mirrorState);
+                g.DrawImageUnscaled(
+                    cachedRing,
+                    (int)Math.Round(centerX - (targetEdge * 0.5)),
+                    (int)Math.Round(centerY - (targetEdge * 0.5)));
             }
         }
 
@@ -873,9 +1701,9 @@ namespace DJMaxEditor.Preview
             double localY = inset + ((1.0 - (2.0 * inset)) * (note.Lane + 0.5) / laneCount);
             double normalizedY = top ? localY / 2.0 : 0.5 + (localY / 2.0);
 
-            double fromPointX = _fit.NoteX(fromX);
-            double toPointX = _fit.NoteX(toX);
-            double pointY = _fit.NoteY(normalizedY, top);
+            double fromPointX = ScreenNoteX(fromX);
+            double toPointX = ScreenNoteX(toX);
+            double pointY = ScreenNoteY(normalizedY, top);
             double length = Math.Abs(toPointX - fromPointX);
             if (length < 1)
             {
@@ -927,60 +1755,51 @@ namespace DJMaxEditor.Preview
             // on solid tube rather than an open cut. Drag: body only to the hold end, tip
             // starting there and extending past — longnoteline's right-edge alpha is the
             // rounded nose; parking that flare on the end made the tip look hollow.
-            GraphicsState state = g.Save();
-            try
-            {
-                g.TranslateTransform((float)fromPointX, (float)pointY);
-                if (toPointX < fromPointX)
-                {
-                    g.ScaleTransform(-1f, 1f);
-                }
-                double capJoinOffset = (!tipPastEnd && withCap && cap.FrameSize > 0)
-                    ? height * (10.0 / cap.FrameSize)
-                    : 0.0;
-                double bodyLength = tipPastEnd
-                    ? length
-                    : (withCap ? Math.Max(0.0, length - capJoinOffset) : length);
+            bool flipX = toPointX < fromPointX;
+            double capJoinOffset = (!tipPastEnd && withCap && cap.FrameSize > 0)
+                ? height * (10.0 / cap.FrameSize)
+                : 0.0;
+            double bodyLength = tipPastEnd
+                ? length
+                : (withCap ? Math.Max(0.0, length - capJoinOffset) : length);
 
-                if (bodyLength > 0)
+            int stripH = Math.Max(1, (int)Math.Round(height));
+            int topIntY = (int)Math.Round(pointY - (stripH * 0.5));
+            int alphaBucket = QuantizeOpacity(opacity);
+
+            int bodyStart = (int)Math.Round(fromPointX);
+            int bodyJoin = flipX
+                ? (int)Math.Round(fromPointX - bodyLength)
+                : (int)Math.Round(fromPointX + bodyLength);
+
+            if (bodyLength > 0.5)
+            {
+                TechnikaNoteSprite sheet = _sprites.TrailBody(note.Kind, ongoing);
+                Image run = sheet == null ? cap.Stem(phase) : sheet.Frame(phase);
+                Bitmap strip = GetOrBakeScaledSprite(run, 1, stripH, alphaBucket, false);
+                if (strip != null)
                 {
-                    // Stretched, not tiled: a body frame is one column of pixels, so every tile
-                    // of it would be the same and the pitch has nothing to say. The drag curve
-                    // has no body sheet - the arcade authors it as a cap alone - so its body is
-                    // a cut through the cap's own frame.
-                    TechnikaNoteSprite sheet = _sprites.TrailBody(note.Kind, ongoing);
-                    Image run = sheet == null ? cap.Stem(phase) : sheet.Frame(phase);
-                    DrawImage(g, run,
-                        new RectangleF(0f, (float)(-height / 2.0), (float)bodyLength, (float)height),
-                        opacity);
-                }
-                if (withCap && capWidth > 0)
-                {
-                    if (tipPastEnd)
-                    {
-                        DrawImage(g, cap.Frame(phase),
-                            new RectangleF(
-                                (float)length, (float)(-height / 2.0),
-                                (float)capWidth, (float)height),
-                            opacity);
-                    }
-                    else
-                    {
-                        // Align the bright cap end-bar (column ~10) exactly at `length` so
-                        // the body meets column 0 with zero bleed into the outer right glow.
-                        float capDrawW = (float)(height * aspect);
-                        float tipX = (float)Math.Max(0.0, length - capJoinOffset);
-                        DrawImage(g, cap.Frame(phase),
-                            new RectangleF(
-                                tipX, (float)(-height / 2.0),
-                                capDrawW, (float)height),
-                            opacity);
-                    }
+                    int bx = flipX ? bodyJoin : bodyStart;
+                    int bw = Math.Max(1, Math.Abs(bodyJoin - bodyStart));
+                    g.DrawImage(
+                        strip,
+                        new Rectangle(bx, topIntY, bw, stripH),
+                        0, 0, 1, stripH,
+                        GraphicsUnit.Pixel,
+                        _tileFlipAttributes);
                 }
             }
-            finally
+            if (withCap && capWidth > 0.5)
             {
-                g.Restore(state);
+                Image capImg = cap.Frame(phase);
+                double capDrawW = tipPastEnd ? capWidth : height * aspect;
+                int cw = Math.Max(1, (int)Math.Round(capDrawW));
+                int cx = flipX ? bodyJoin - cw : bodyJoin;
+                Bitmap cachedCap = GetOrBakeScaledSprite(capImg, cw, stripH, alphaBucket, flipX);
+                if (cachedCap != null)
+                {
+                    g.DrawImageUnscaled(cachedCap, cx, topIntY);
+                }
             }
         }
 
@@ -1039,46 +1858,59 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            double centerX = _fit.NoteX(note.X);
-            double centerY = _fit.NoteY(note.Y, note.IsTopHalf);
+            double centerX = ScreenNoteX(note.X);
+            double centerY = ScreenNoteY(note.Y, note.IsTopHalf);
             TechnikaNoteBrushes brushes = _theme.NoteFor(note.Kind);
 
             // Kept to its own half: at the arcade's authored size the burst is taller than
             // the half it fires in, and a lane at the edge of a half still can be.
-            double halfTop = _fit.Y(TechnikaPlayfieldMetrics.HalfTop(note.IsTopHalf));
+            double halfTop = ScreenY(TechnikaPlayfieldMetrics.HalfTop(note.IsTopHalf));
             double halfHeight = _fit.Length(
                 TechnikaPlayfieldMetrics.HalfHeight(note.IsTopHalf));
-            var half = new RectangleF(
-                (float)_fit.X(0), (float)halfTop,
-                (float)_fit.Length(TechnikaPlayfieldMetrics.NativeWidth),
-                (float)halfHeight);
+            int clipLeft = (int)Math.Floor(ScreenX(0));
+            int clipTop = (int)Math.Round(halfTop);
+            int clipRight = (int)Math.Ceiling(ScreenX(TechnikaPlayfieldMetrics.NativeWidth));
+            int clipBottom = (int)Math.Round(halfTop + halfHeight);
+            var halfClip = new Rectangle(clipLeft, clipTop, Math.Max(1, clipRight - clipLeft), Math.Max(1, clipBottom - clipTop));
 
-            GraphicsState state = g.Save();
-            try
+            Image frame = bomb == null ? null : bomb.Shot(flash.FrameProgress);
+            if (frame == null)
             {
-                g.SetClip(half);
-                Image frame = bomb == null ? null : bomb.Shot(flash.FrameProgress);
-                if (frame == null)
+                var half = new RectangleF(
+                    (float)ScreenX(0), (float)halfTop,
+                    (float)_fit.Length(TechnikaPlayfieldMetrics.NativeWidth),
+                    (float)halfHeight);
+                GraphicsState state = g.Save();
+                try
                 {
-                    // No arcade art: a soft disc in the note's own colour, sized and faded by
-                    // the same envelope. It says "struck here, just now" without pretending
-                    // to be the art.
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.SetClip(half);
                     DrawGlow(g, brushes, centerX, centerY, Math.Max(width, height),
                         flash.Opacity);
                 }
-                else
+                finally
                 {
-                    // The burst the arcade fires where the note was struck, run once across
-                    // its frames by the same envelope that sizes and fades it.
-                    var quad = new RectangleF(
-                        (float)(centerX - (width / 2.0)), (float)(centerY - (height / 2.0)),
-                        (float)width, (float)height);
-                    DrawImage(g, frame, quad, flash.Opacity);
+                    g.Restore(state);
                 }
             }
-            finally
+            else
             {
-                g.Restore(state);
+                // Quantize burst size to 4px steps and alpha to 10% buckets in a dedicated
+                // cache so transient burst animation never evicts core note/HUD sprites.
+                int qW = Math.Max(4, ((int)Math.Round(width) + 2) & ~3);
+                int qH = Math.Max(4, ((int)Math.Round(height) + 2) & ~3);
+                int alphaBucket = QuantizeOpacity10(flash.Opacity);
+                if (alphaBucket <= 0)
+                {
+                    return;
+                }
+                Bitmap cachedBurst = GetOrBakeHitBurstSprite(frame, qW, qH, alphaBucket);
+                if (cachedBurst != null)
+                {
+                    int dx = (int)Math.Round(centerX - (qW * 0.5));
+                    int dy = (int)Math.Round(centerY - (qH * 0.5));
+                    BlitBitmapClipped(g, cachedBurst, dx, dy, halfClip);
+                }
             }
         }
 
@@ -1239,10 +2071,10 @@ namespace DJMaxEditor.Preview
             {
                 // A repeat series lives in one lane, so its members are collinear and one
                 // bar from the first to the last is the whole line.
-                double ax = _fit.NoteX(from.X);
-                double ay = _fit.NoteY(from.Y, from.IsTopHalf);
-                double bx = _fit.NoteX(notes[last].X);
-                double by = _fit.NoteY(notes[last].Y, notes[last].IsTopHalf);
+                double ax = ScreenNoteX(from.X);
+                double ay = ScreenNoteY(from.Y, from.IsTopHalf);
+                double bx = ScreenNoteX(notes[last].X);
+                double by = ScreenNoteY(notes[last].Y, notes[last].IsTopHalf);
                 DrawRunBar(g, from.Kind, Math.Min(ax, bx), ay,
                     Math.Abs(bx - ax), 0.0, size, opacity);
             }
@@ -1324,10 +2156,10 @@ namespace DJMaxEditor.Preview
                 int next = _chainMembers[m];
                 ProjectedGameplayNote from = notes[previous];
                 ProjectedGameplayNote to = notes[next];
-                double ax = _fit.NoteX(from.X);
-                double ay = _fit.NoteY(from.Y, from.IsTopHalf);
-                double bx = _fit.NoteX(to.X);
-                double by = _fit.NoteY(to.Y, to.IsTopHalf);
+                double ax = ScreenNoteX(from.X);
+                double ay = ScreenNoteY(from.Y, from.IsTopHalf);
+                double bx = ScreenNoteX(to.X);
+                double by = ScreenNoteY(to.Y, to.IsTopHalf);
                 double length = Distance(ax, ay, bx, by);
                 double degrees = Bearing(ax, ay, bx, by);
                 DrawRunBar(g, from.Kind, ax, ay, length, degrees, size, opacity);
@@ -1378,19 +2210,49 @@ namespace DJMaxEditor.Preview
             // Against the head it joins instead, which is what this did, a chain's line came out
             // 22% short: its head is a 116 px frame, so 76/116 rather than 76/90.
             double height = line == null ? size * 0.18 : size * _sprites.ScaleOf(line);
+            if (Math.Abs(degrees) <= 0.01)
+            {
+                if (line == null)
+                {
+                    Color color = LinkFamily(kind) == ChainFamily
+                        ? _theme.ChainRunLine
+                        : _theme.NoteFor(kind).Trail.Color;
+                    using (var bar = new SolidBrush(WithAlpha(color, opacity)))
+                    {
+                        g.FillRectangle(bar, (float)originX, (float)(originY - (height / 2.0)), (float)length, (float)height);
+                    }
+                }
+                else
+                {
+                    int stripH = Math.Max(1, (int)Math.Round(height));
+                    int alphaBucket = QuantizeOpacity(opacity);
+                    Image stem = line.Stem(_frame.CurrentScan * ShineLoopsPerScan);
+                    Bitmap cachedStrip = GetOrBakeScaledSprite(stem, 1, stripH, alphaBucket, false);
+                    if (cachedStrip != null)
+                    {
+                        int bx = (int)Math.Round(originX);
+                        int by = (int)Math.Round(originY - (stripH * 0.5));
+                        int bw = Math.Max(1, (int)Math.Round(length));
+                        g.DrawImage(
+                            cachedStrip,
+                            new Rectangle(bx, by, bw, stripH),
+                            0, 0, 1, stripH,
+                            GraphicsUnit.Pixel,
+                            _tileFlipAttributes);
+                    }
+                }
+                return;
+            }
+
             GraphicsState state = g.Save();
             try
             {
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TranslateTransform((float)originX, (float)originY);
-                if (Math.Abs(degrees) > 0.01)
-                {
-                    g.RotateTransform((float)degrees);
-                }
+                g.RotateTransform((float)degrees);
                 if (line == null)
                 {
-                    // Chain connectors are yellow even though chain heads are green: the
-                    // arcade's line matches the yellow node rings. Repeat connectors reuse the
-                    // purple trail at its own 55% alpha.
                     Color color = LinkFamily(kind) == ChainFamily
                         ? _theme.ChainRunLine
                         : _theme.NoteFor(kind).Trail.Color;
@@ -1401,12 +2263,22 @@ namespace DJMaxEditor.Preview
                 }
                 else
                 {
-                    // Stem's cut is 2 of noterepeatline's 30 columns and lands inside the flat
-                    // core; on the chain's 1x76 columns it is the whole frame and this is a
-                    // plain stretch.
-                    DrawImage(g, line.Stem(_frame.CurrentScan * ShineLoopsPerScan),
-                        new RectangleF(0f, (float)(-height / 2.0), (float)length, (float)height),
-                        opacity);
+                    int stripH = Math.Max(1, (int)Math.Round(height));
+                    int alphaBucket = QuantizeOpacity(opacity);
+                    Image stem = line.Stem(_frame.CurrentScan * ShineLoopsPerScan);
+                    Bitmap cachedStrip = GetOrBakeScaledSprite(stem, 1, stripH, alphaBucket, false);
+                    if (cachedStrip != null)
+                    {
+                        DrawImage(g, cachedStrip,
+                            new RectangleF(0f, (float)(-height / 2.0), (float)length, (float)height),
+                            1.0);
+                    }
+                    else
+                    {
+                        DrawImage(g, stem,
+                            new RectangleF(0f, (float)(-height / 2.0), (float)length, (float)height),
+                            opacity);
+                    }
                 }
             }
             finally
@@ -1479,10 +2351,25 @@ namespace DJMaxEditor.Preview
 
             double em = _fit.Length(
                 TechnikaPlayfieldMetrics.MeanHalfHeight * CountdownHeightShare);
-            EnsureCountdownFont(em);
+            double centerX = ScreenX(TechnikaPlayfieldMetrics.NativeWidth / 2.0);
+            double centerY = ScreenY(TechnikaPlayfieldMetrics.HalfBoundary);
 
-            double centerX = _fit.X(TechnikaPlayfieldMetrics.NativeWidth / 2.0);
-            double centerY = _fit.Y(TechnikaPlayfieldMetrics.HalfBoundary);
+            Bitmap countBmp = _stageTheme != null ? _stageTheme.CountdownFor(count.Number) : null;
+            if (countBmp != null && countBmp.Width > 0 && countBmp.Height > 0)
+            {
+                double dh = Math.Max(16.0, em);
+                double dw = dh * (countBmp.Width / (double)countBmp.Height);
+                BlitCached(g, countBmp,
+                    (float)(centerX - dw * 0.5),
+                    (float)(centerY - dh * 0.5),
+                    (float)dw,
+                    (float)dh,
+                    count.Opacity,
+                    false);
+                return;
+            }
+
+            EnsureCountdownFont(em);
 
             GraphicsState state = g.Save();
             try
@@ -1606,8 +2493,305 @@ namespace DJMaxEditor.Preview
         }
 
         // -----------------------------------------------------------------------------------
-        // Helpers
+        // Helpers & Pre-baked Scaled Sprite Cache
         // -----------------------------------------------------------------------------------
+
+        private double ScreenX(double nativeX)
+        {
+            return _vpX + _fit.X(nativeX);
+        }
+
+        private double ScreenY(double nativeY)
+        {
+            return _vpY + _fit.Y(nativeY);
+        }
+
+        private double ScreenNoteX(double normalizedX)
+        {
+            return _vpX + _fit.NoteX(normalizedX);
+        }
+
+        private double ScreenNoteY(double normalizedY, bool isTopHalf)
+        {
+            return _vpY + _fit.NoteY(normalizedY, isTopHalf);
+        }
+
+        private static int QuantizeOpacity(double opacity)
+        {
+            if (opacity >= 0.995) return 100;
+            if (opacity <= 0.01) return 0;
+            int bucket = (int)Math.Round(opacity * 20.0) * 5;
+            return Math.Max(5, Math.Min(100, bucket));
+        }
+
+        private static int QuantizeOpacity10(double opacity)
+        {
+            if (opacity >= 0.98) return 100;
+            if (opacity <= 0.02) return 0;
+            int bucket = (int)Math.Round(opacity * 10.0) * 10;
+            return Math.Max(10, Math.Min(100, bucket));
+        }
+
+        private readonly Dictionary<ScaledSpriteKey, Bitmap> _hitBurstCache =
+            new Dictionary<ScaledSpriteKey, Bitmap>(64);
+        private const int MaxHitBurstCacheEntries = 256;
+
+        private struct ScaledSpriteKey : IEquatable<ScaledSpriteKey>
+        {
+            private readonly Image _source;
+            private readonly int _width;
+            private readonly int _height;
+            private readonly int _alphaBucket;
+            private readonly bool _flipX;
+
+            public ScaledSpriteKey(Image source, int width, int height, int alphaBucket, bool flipX)
+            {
+                _source = source;
+                _width = width;
+                _height = height;
+                _alphaBucket = alphaBucket;
+                _flipX = flipX;
+            }
+
+            public bool Equals(ScaledSpriteKey other)
+            {
+                return ReferenceEquals(_source, other._source) &&
+                    _width == other._width &&
+                    _height == other._height &&
+                    _alphaBucket == other._alphaBucket &&
+                    _flipX == other._flipX;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is ScaledSpriteKey && Equals((ScaledSpriteKey)obj);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = RuntimeHelpers.GetHashCode(_source);
+                    h = (h * 397) ^ _width;
+                    h = (h * 397) ^ _height;
+                    h = (h * 397) ^ (_alphaBucket << 1 | (_flipX ? 1 : 0));
+                    return h;
+                }
+            }
+        }
+
+        private void EnsureSpriteCacheValid()
+        {
+            if (Math.Abs(_fit.Scale - _spriteCacheScale) > 0.0005 ||
+                !string.Equals(_spriteCacheStageThemeId, _stageThemeId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(_spriteCacheSpriteStyleId, _spriteStyleId, StringComparison.OrdinalIgnoreCase))
+            {
+                DisposeScaledSpriteCache();
+                _spriteCacheScale = _fit.Scale;
+                _spriteCacheStageThemeId = _stageThemeId;
+                _spriteCacheSpriteStyleId = _spriteStyleId;
+            }
+        }
+
+        private Bitmap GetOrBakeScaledSprite(Image source, int width, int height, int alphaBucket, bool flipX)
+        {
+            if (source == null || width <= 0 || height <= 0 || alphaBucket <= 0)
+            {
+                return null;
+            }
+            var key = new ScaledSpriteKey(source, width, height, alphaBucket, flipX);
+            Bitmap cached;
+            if (_scaledSpriteCache.TryGetValue(key, out cached))
+            {
+                return cached;
+            }
+
+            if (_scaledSpriteCache.Count >= MaxScaledSpriteCacheEntries)
+            {
+                foreach (Bitmap entry in _scaledSpriteCache.Values)
+                {
+                    entry.Dispose();
+                }
+                _scaledSpriteCache.Clear();
+            }
+
+            cached = BakeScaledSprite(source, width, height, alphaBucket, flipX);
+            _scaledSpriteCache[key] = cached;
+            return cached;
+        }
+
+        private Bitmap GetOrBakeHitBurstSprite(Image source, int width, int height, int alphaBucket)
+        {
+            if (source == null || width <= 0 || height <= 0 || alphaBucket <= 0)
+            {
+                return null;
+            }
+            var key = new ScaledSpriteKey(source, width, height, alphaBucket, false);
+            Bitmap cached;
+            if (_hitBurstCache.TryGetValue(key, out cached))
+            {
+                return cached;
+            }
+
+            if (_hitBurstCache.Count >= MaxHitBurstCacheEntries)
+            {
+                foreach (Bitmap entry in _hitBurstCache.Values)
+                {
+                    entry.Dispose();
+                }
+                _hitBurstCache.Clear();
+            }
+
+            cached = BakeScaledSprite(source, width, height, alphaBucket, false);
+            _hitBurstCache[key] = cached;
+            return cached;
+        }
+
+        private Bitmap BakeScaledSprite(Image source, int width, int height, int alphaBucket, bool flipX)
+        {
+            var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
+            using (Graphics bg = Graphics.FromImage(bmp))
+            {
+                bg.CompositingQuality = CompositingQuality.HighQuality;
+                bg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                bg.PixelOffsetMode = PixelOffsetMode.Half;
+                bg.Clear(Color.Transparent);
+
+                _destPoints[0] = new PointF(flipX ? width : 0f, 0f);
+                _destPoints[1] = new PointF(flipX ? 0f : width, 0f);
+                _destPoints[2] = new PointF(flipX ? width : 0f, height);
+                var srcRect = new RectangleF(0f, 0f, source.Width, source.Height);
+
+                if (alphaBucket >= 100)
+                {
+                    bg.DrawImage(source, _destPoints, srcRect, GraphicsUnit.Pixel, _tileFlipAttributes);
+                }
+                else
+                {
+                    _opacityMatrix.Matrix33 = alphaBucket / 100f;
+                    _opacityAttributes.SetColorMatrix(
+                        _opacityMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                    bg.DrawImage(source, _destPoints, srcRect, GraphicsUnit.Pixel, _opacityAttributes);
+                }
+            }
+            return bmp;
+        }
+
+        private void BlitCached(
+            Graphics g,
+            Image source,
+            float x,
+            float y,
+            float w,
+            float h,
+            double opacity,
+            bool flipX)
+        {
+            if (source == null || w <= 0.5f || h <= 0.5f)
+            {
+                return;
+            }
+            int alphaBucket = QuantizeOpacity(opacity);
+            if (alphaBucket <= 0)
+            {
+                return;
+            }
+            int targetW = Math.Max(1, (int)Math.Round(w));
+            int targetH = Math.Max(1, (int)Math.Round(h));
+            Bitmap cached = GetOrBakeScaledSprite(source, targetW, targetH, alphaBucket, flipX);
+            if (cached != null)
+            {
+                g.DrawImageUnscaled(cached, (int)Math.Round(x), (int)Math.Round(y));
+            }
+        }
+
+        private void BlitCachedClipped(
+            Graphics g,
+            Image source,
+            float x,
+            float y,
+            float w,
+            float h,
+            Rectangle clipRect,
+            double opacity,
+            bool flipX)
+        {
+            if (source == null || w <= 0.5f || h <= 0.5f)
+            {
+                return;
+            }
+            int alphaBucket = QuantizeOpacity(opacity);
+            if (alphaBucket <= 0)
+            {
+                return;
+            }
+            int targetW = Math.Max(1, (int)Math.Round(w));
+            int targetH = Math.Max(1, (int)Math.Round(h));
+            int dx = (int)Math.Round(x);
+            int dy = (int)Math.Round(y);
+            if (dx + targetW <= clipRect.Left || dx >= clipRect.Right ||
+                dy + targetH <= clipRect.Top || dy >= clipRect.Bottom)
+            {
+                return;
+            }
+            Bitmap cached = GetOrBakeScaledSprite(source, targetW, targetH, alphaBucket, flipX);
+            if (cached != null)
+            {
+                BlitBitmapClipped(g, cached, dx, dy, clipRect);
+            }
+        }
+
+        private static void BlitBitmapClipped(Graphics g, Bitmap cached, int dx, int dy, Rectangle clipRect)
+        {
+            int cw = cached.Width;
+            int ch = cached.Height;
+            if (dx >= clipRect.Left && dy >= clipRect.Top &&
+                dx + cw <= clipRect.Right && dy + ch <= clipRect.Bottom)
+            {
+                g.DrawImageUnscaled(cached, dx, dy);
+                return;
+            }
+
+            int ix0 = Math.Max(dx, clipRect.Left);
+            int iy0 = Math.Max(dy, clipRect.Top);
+            int ix1 = Math.Min(dx + cw, clipRect.Right);
+            int iy1 = Math.Min(dy + ch, clipRect.Bottom);
+            int iw = ix1 - ix0;
+            int ih = iy1 - iy0;
+            if (iw <= 0 || ih <= 0)
+            {
+                return;
+            }
+            g.DrawImage(
+                cached,
+                new Rectangle(ix0, iy0, iw, ih),
+                ix0 - dx,
+                iy0 - dy,
+                iw,
+                ih,
+                GraphicsUnit.Pixel);
+        }
+
+        private void DisposeScaledSpriteCache()
+        {
+            if (_scaledSpriteCache.Count > 0)
+            {
+                foreach (Bitmap entry in _scaledSpriteCache.Values)
+                {
+                    entry.Dispose();
+                }
+                _scaledSpriteCache.Clear();
+            }
+            if (_hitBurstCache.Count > 0)
+            {
+                foreach (Bitmap entry in _hitBurstCache.Values)
+                {
+                    entry.Dispose();
+                }
+                _hitBurstCache.Clear();
+            }
+            _spriteCacheScale = -1.0;
+        }
 
         /// <summary>
         /// A sprite frame drawn into a destination rectangle, at full opacity or faded through a
@@ -1712,6 +2896,14 @@ namespace DJMaxEditor.Preview
                 _chrome.Dispose();
                 _chrome = null;
             }
+            if (_bgaChromeComposite != null)
+            {
+                _bgaChromeComposite.Dispose();
+                _bgaChromeComposite = null;
+            }
+            _bgaChromeFrameRef = null;
+            _bgaChromeLayerRef = null;
+            _bgaChromeVersion = 0;
         }
 
         public void Dispose()
@@ -1722,18 +2914,32 @@ namespace DJMaxEditor.Preview
             }
             _disposed = true;
             DisposeChrome();
+            DisposeScaledSpriteCache();
+            _sidebarBgBrush.Dispose();
+            if (_backdropBrush != null)
+            {
+                _backdropBrush.Dispose();
+                _backdropBrush = null;
+            }
             if (_countdownFont != null)
             {
                 _countdownFont.Dispose();
                 _countdownFont = null;
             }
+            DisposeHudFonts();
             _countdownFormat.Dispose();
+            _leftCenterFormat.Dispose();
             _opacityAttributes.Dispose();
             _tileFlipAttributes.Dispose();
             if (_sprites != null)
             {
                 _sprites.Dispose();
                 _sprites = null;
+            }
+            if (_stageTheme != null)
+            {
+                _stageTheme.Dispose();
+                _stageTheme = null;
             }
         }
     }

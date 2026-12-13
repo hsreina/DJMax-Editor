@@ -1359,6 +1359,15 @@ namespace WeifenLuo.WinFormsUI.Docking
                 g.FillPath(new LinearGradientBrush(rectBack, startColor, endColor, gradientMode), path);
                 g.DrawPath(PenDocumentTabActiveBorder, path);
 
+                // Crisp 2px PulseCyan top highlight bar on active document tab
+                int accentLeft = rectTab.X + (DockPane.DockPanel.DocumentTabStripLocation == DocumentTabStripLocation.Bottom ? 2 : Math.Max(4, rectTab.Height / 2 - 2));
+                int accentWidth = Math.Max(8, rectTab.Width - (accentLeft - rectTab.X) - 3);
+                int accentY = DockPane.DockPanel.DocumentTabStripLocation == DocumentTabStripLocation.Bottom ? rectTab.Bottom - 2 : rectTab.Top;
+                using (var accentBrush = new SolidBrush(Color.FromArgb(50, 197, 244)))
+                {
+                    g.FillRectangle(accentBrush, accentLeft, accentY, accentWidth, 2);
+                }
+
                 Color textColor = DockPane.DockPanel.Skin.DockPaneStripSkin.DocumentGradient.ActiveTabGradient.TextColor;
                 if (DockPane.IsActiveDocumentPane)
                     TextRenderer.DrawText(g, tab.Content.DockHandler.TabText, BoldFont, rectText, textColor, DocumentTextFormat);

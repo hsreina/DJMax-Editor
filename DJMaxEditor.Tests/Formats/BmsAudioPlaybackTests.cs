@@ -197,6 +197,94 @@ namespace DJMaxEditor.Tests
                     if (File.Exists(wavePath)) File.Delete(wavePath);
                 }
             });
+
+            Test("Bms_LongNoteEndAndLoadedAudioTailExtendMaxTickAndPlayback", () =>
+            {
+                // Mirrors Airwave_8K_SHD.bms: long notes on channels 56/59 end at measure 63 (tick 12096),
+                // past the last tap note at measure 62+14/16 (tick 12072), while MR backing audio (#00001:0001,
+                // tick 96) runs 119.130s to tick 12486.
+                const string source =
+                    "#BPM 130\r\n" +
+                    "#LNTYPE 1\r\n" +
+                    "#WAV01 00-MR.flac\r\n" +
+                    "#WAV02 lead_ln.flac\r\n" +
+                    "#WAV03 pluck_tail.flac\r\n" +
+                    "#00001:0001\r\n" +
+                    "#06056:00000002\r\n" +
+                    "#06215:00000000000000000000000000000300\r\n" +
+                    "#06356:02\r\n";
+
+                PlayerData chart = BmsChartSerializer.Parse(source);
+                AssertTrue(chart.MaxTick == 12096,
+                    $"expected long note end tick 12096 (not tap start 12072), got {chart.MaxTick}");
+                AssertTrue(chart.HeaderEndTick == 12096,
+                    $"expected authored HeaderEndTick 12096, got {chart.HeaderEndTick}");
+
+                // In-place Duration edit on the long note must immediately update TrackData/PlayerData.MaxTick.
+                EventData lnEvent = chart.Tracks.Events.Single(e => e.EventType == EventType.Note && e.Duration > 6);
+                ushort origDur = lnEvent.Duration;
+                lnEvent.Duration = (ushort)(origDur + 48);
+                AssertTrue(chart.MaxTick == 12144,
+                    $"expected MaxTick 12144 after in-place LN resize, got {chart.MaxTick}");
+                lnEvent.Duration = origDur;
+                AssertTrue(chart.MaxTick == 12096,
+                    $"expected MaxTick restored to 12096, got {chart.MaxTick}");
+
+                var lengths = new Dictionary<uint, uint>
+                {
+                    { 1, 119130 }, // MR at tick 96 -> ends at 120053.08 ms -> tick 12486
+                    { 2, 4385 },   // LN synth at tick 11664 -> ends at tick 12120
+                    { 3, 2077 }    // Pluck tail at tick 12072 -> ends at tick 12288
+                };
+
+                int audioEndTick = MainForm.ComputeAudioEndTick(chart, id => lengths.TryGetValue(id, out uint ms) ? ms : 0U);
+                AssertTrue(audioEndTick == 12486,
+                    $"expected ComputeAudioEndTick == 12486, got {audioEndTick}");
+
+                chart.AudioEndTick = audioEndTick;
+                AssertTrue(chart.MaxTick == 12486,
+                    $"expected MaxTick == 12486 with AudioEndTick, got {chart.MaxTick}");
+                AssertTrue(chart.HeaderEndTick == 12096,
+                    $"expected authored HeaderEndTick to remain 12096, got {chart.HeaderEndTick}");
+
+                // Playback starting near tick 12065 must continue past tap 12072 and LN end 12096.
+                var player = new Player();
+                player.LoadPlayerData(chart);
+                player.Play(12065);
+                Thread.Sleep(420); // ~43 ticks at 130 BPM -> reaches ~12108 (> 12096, < 12486)
+                player.Update();
+                AssertTrue(player.IsPlaying && player.GetCurrentTick() > 12096,
+                    $"expected playback to continue past LN end 12096 into audio tail, playing={player.IsPlaying}, tick={player.GetCurrentTick()}");
+
+                // Seeking right before AudioEndTick and advancing past it must stop cleanly.
+                player.Play(12480);
+                Thread.Sleep(180);
+                player.Update();
+                AssertTrue(player.IsStopped,
+                    "expected playback to stop cleanly after passing AudioEndTick 12486");
+            });
+
+            Test("Bms_ComputeAudioEndTick_RespectsTempoChangesAndStops", () =>
+            {
+                // Measure 0 (192 ticks) at 120 BPM = 2000ms.
+                // At measure 1 (tick 192): #STOP01 = 48 (1 beat at 240 BPM = 250ms freeze) + #BPM01 = 240 (4 beats/s = 192 ticks/s).
+                // Backing sound #01 starts at tick 0 with duration 3250ms:
+                //   2000ms (m0) + 250ms (stop) = 2250ms upon departing tick 192;
+                //   remaining 1000ms at 240 BPM = 192 ticks -> ends at tick 384!
+                const string source =
+                    "#BPM 120\r\n" +
+                    "#BPM01 240\r\n" +
+                    "#STOP01 48\r\n" +
+                    "#WAV01 mr.flac\r\n" +
+                    "#00001:01\r\n" +
+                    "#00108:01\r\n" +
+                    "#00109:01\r\n";
+
+                PlayerData chart = BmsChartSerializer.Parse(source);
+                int audioEnd = MainForm.ComputeAudioEndTick(chart, id => id == 1 ? 3250U : 0U);
+                AssertTrue(audioEnd == 384,
+                    $"expected tempo+stop integrated AudioEndTick == 384, got {audioEnd}");
+            });
         }
 
         // Checks the test output's own libs\fmod copy first so Debug and Release runs

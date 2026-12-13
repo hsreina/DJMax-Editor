@@ -606,7 +606,8 @@ namespace DJMaxEditor
             this.ThemeDropDownButton.ImageTransparentColor = System.Drawing.Color.Magenta;
             this.ThemeDropDownButton.Name = "ThemeDropDownButton";
             this.ThemeDropDownButton.Size = new System.Drawing.Size(135, 28);
-            this.ThemeDropDownButton.Text = "Events theme";
+            this.ThemeDropDownButton.Text = "Skin";
+            this.ThemeDropDownButton.ToolTipText = "Skin (切换整套皮肤并应用到 Gameplay Preview)";
             this.ThemeDropDownButton.DropDownItemClicked += new System.Windows.Forms.ToolStripItemClickedEventHandler(this.ThemeDropDownButton_DropDownItemClicked);
             // 
             // toolStripSeparator4
@@ -642,8 +643,8 @@ namespace DJMaxEditor
             this.zoneRendererToolStripDropDownButton.ImageTransparentColor = System.Drawing.Color.Magenta;
             this.zoneRendererToolStripDropDownButton.Name = "zoneRendererToolStripDropDownButton";
             this.zoneRendererToolStripDropDownButton.Size = new System.Drawing.Size(135, 28);
-            this.zoneRendererToolStripDropDownButton.Text = "Zones theme";
-            this.zoneRendererToolStripDropDownButton.ToolTipText = "Zones theme";
+            this.zoneRendererToolStripDropDownButton.Text = "Lane Guide";
+            this.zoneRendererToolStripDropDownButton.ToolTipText = "Lane Guide (轨道分区引导)";
             this.zoneRendererToolStripDropDownButton.DropDownItemClicked += new System.Windows.Forms.ToolStripItemClickedEventHandler(this.zoneRendererToolStripDropDownButton_DropDownItemClicked);
             // 
             // eventDisplayModeToolStripDropDownButton

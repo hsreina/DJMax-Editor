@@ -1,14 +1,17 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using DJMaxEditor.Controls.Editor;
 using DJMaxEditor.DJMax;
 using DJMaxEditor.Editor;
 using DJMaxEditor.Files.Tech;
+using DJMaxEditor.Modes;
 using DJMaxEditor.UI;
 using DJMaxEditor.Video;
 
@@ -21,9 +24,21 @@ namespace DJMaxEditor.Preview
         private GameplayPreviewFrame _frame;
         private GameplayPreviewProfile _profile = GameplayPreviewProfile.Generic;
         private TechnikaScrollDirection _scrollDirection = TechnikaScrollDirection.Clockwise;
-        private float _noteZoom = 1.0f;
         private readonly TechnikaPlayfieldRenderer _technikaRenderer =
             new TechnikaPlayfieldRenderer();
+        private readonly VsrgPlayfieldRenderer _vsrgRenderer =
+            new VsrgPlayfieldRenderer();
+        private readonly CyclonPlayfieldRenderer _cyclonRenderer =
+            new CyclonPlayfieldRenderer();
+        private RespectVSkinCatalog _respectVSkinCatalog;
+        private string _vsrgGearSkinId = RespectVSkinDescriptor.AutoId;
+        private string _vsrgNoteSkinId = RespectVSkinDescriptor.AutoId;
+        private string _vsrgCoolbombSkinId = RespectVSkinDescriptor.AutoId;
+        private string _vsrgJudgementSkinId = RespectVSkinDescriptor.AutoId;
+        private string _vsrgComboSkinId = RespectVSkinDescriptor.AutoId;
+        private VsrgGameStyle? _vsrgGameStyleOverride;
+        private int? _vsrgKeyCountOverride;
+        private double _exactNativeTick;
         private readonly BgaPlayer _bga = new BgaPlayer();
         private readonly BgaClockMap _bgaClock = new BgaClockMap();
         private readonly SolidBrush _bgaDimBrush = new SolidBrush(Color.FromArgb(180, 0, 0, 0));
@@ -34,6 +49,15 @@ namespace DJMaxEditor.Preview
         private readonly Pen _genericLinePen = new Pen(StudioDesignSystem.BeatViolet, 2f);
         private readonly SolidBrush _genericActiveBrush = new SolidBrush(StudioDesignSystem.PulseCyan);
         private readonly SolidBrush _genericMutedBrush = new SolidBrush(StudioDesignSystem.Muted);
+        private readonly SolidBrush _voidBrush = new SolidBrush(StudioDesignSystem.Void);
+        private readonly DibBackBuffer _backBuffer = new DibBackBuffer();
+        private bool _backBufferInitialized;
+        private Rectangle _lastTechnikaDirtyRect;
+        private Bitmap _genericBgaComposite;
+        private Image _genericBgaSourceRef;
+        private int _genericBgaVersion;
+        private int _genericBgaVpW;
+        private int _genericBgaVpH;
         private bool _bgaEnabled = true;
         private int _bgaAttachGeneration;
         private CancellationTokenSource _bgaAttachCts;
@@ -43,7 +67,6 @@ namespace DJMaxEditor.Preview
         {
             SetStyle(
                 ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
                 ControlStyles.UserPaint,
                 true);
@@ -56,6 +79,12 @@ namespace DJMaxEditor.Preview
             // owner's chosen set before any document is bound; the form's dropdown re-sends
             // the same id harmlessly when it initialises.
             SpriteStyleId = FeatureFlags.PreviewSpriteStyleId;
+            TechnikaStageThemeId = FeatureFlags.PreviewTechnikaThemeId;
+            _vsrgGearSkinId = FeatureFlags.PreviewVsrgGearSkinId;
+            _vsrgNoteSkinId = FeatureFlags.PreviewVsrgNoteSkinId;
+            _vsrgCoolbombSkinId = FeatureFlags.PreviewVsrgCoolbombSkinId;
+            _vsrgJudgementSkinId = FeatureFlags.PreviewVsrgJudgementSkinId;
+            _vsrgComboSkinId = FeatureFlags.PreviewVsrgComboSkinId;
         }
 
         public EditorDocumentContext Document
@@ -118,6 +147,36 @@ namespace DJMaxEditor.Preview
             get { return _technikaRenderer.SpriteSourceLabel; }
         }
 
+        internal string TechnikaStageThemeLabel
+        {
+            get { return _technikaRenderer.StageThemeLabel; }
+        }
+
+        internal string TechnikaStageThemeId
+        {
+            get { return _technikaRenderer.StageThemeId; }
+            set
+            {
+                TechnikaStageThemeDescriptor desc = TechnikaStageThemeCatalog.Resolve(value);
+                if (_technikaRenderer.SetStageTheme(desc))
+                {
+                    _backBufferInitialized = false;
+                    _lastTechnikaDirtyRect = Rectangle.Empty;
+                    Invalidate();
+                }
+            }
+        }
+
+        internal void ApplyTechnikaStageTheme(TechnikaStageThemeDescriptor descriptor)
+        {
+            if (_technikaRenderer.SetStageTheme(descriptor))
+            {
+                _backBufferInitialized = false;
+                _lastTechnikaDirtyRect = Rectangle.Empty;
+                Invalidate();
+            }
+        }
+
         /// <summary>
         /// The SPRITE SET choice, as a catalog style id. Resolving goes through the catalog
         /// rather than straight to the renderer so a persisted id that no longer matches
@@ -168,16 +227,6 @@ namespace DJMaxEditor.Preview
             get { return _frame == null ? 0 : _frame.CurrentTick; }
         }
 
-        public float NoteZoom
-        {
-            get { return _noteZoom; }
-            set
-            {
-                _noteZoom = Math.Max(0.75f, Math.Min(2.5f, value));
-                Invalidate();
-            }
-        }
-
         /// <summary>
         /// The chart's scroll speed as a SWEEP-rate multiplier: notes never move
         /// from their authored scan positions; the scanline crosses the field at
@@ -202,6 +251,14 @@ namespace DJMaxEditor.Preview
         {
             get
             {
+                if (_profile == GameplayPreviewProfile.Vsrg && _document != null)
+                {
+                    return _vsrgRenderer.StatusSummary;
+                }
+                if (_profile == GameplayPreviewProfile.Cyclon && _document != null)
+                {
+                    return _cyclonRenderer.StatusSummary;
+                }
                 return _projection == null
                     ? "NO DOCUMENT"
                     : _projection.StatusLabel;
@@ -224,6 +281,10 @@ namespace DJMaxEditor.Preview
                     return;
                 }
                 _bgaEnabled = value;
+                if (_bgaEnabled)
+                {
+                    SyncBga(synchronous: true);
+                }
                 Invalidate();
             }
         }
@@ -244,6 +305,199 @@ namespace DJMaxEditor.Preview
         }
 
         public event EventHandler BgaChanged;
+        public event EventHandler VsrgSettingsChanged;
+        public event EventHandler CyclonSettingsChanged;
+
+        public int CyclonSpeedIndex
+        {
+            get { return _cyclonRenderer.SpeedIndex; }
+            set
+            {
+                int clamped = Math.Max(0, Math.Min(CyclonPlayfieldProjection.SpeedPresets.Length - 1, value));
+                if (_cyclonRenderer.SpeedIndex == clamped) return;
+                _cyclonRenderer.SpeedIndex = clamped;
+                Invalidate();
+                CyclonSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public CyclonStageTheme CyclonStageTheme
+        {
+            get { return _cyclonRenderer.StageTheme; }
+            set
+            {
+                if (_cyclonRenderer.StageTheme == value) return;
+                _cyclonRenderer.StageTheme = value;
+                _backBufferInitialized = false;
+                Invalidate();
+                CyclonSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public CyclonNoteEffector CyclonNoteEffector
+        {
+            get { return _cyclonRenderer.NoteEffector; }
+            set
+            {
+                if (_cyclonRenderer.NoteEffector == value) return;
+                _cyclonRenderer.NoteEffector = value;
+                Invalidate();
+                CyclonSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public bool CyclonMirror
+        {
+            get { return _cyclonRenderer.Mirror; }
+            set
+            {
+                if (_cyclonRenderer.Mirror == value) return;
+                _cyclonRenderer.Mirror = value;
+                Invalidate();
+                CyclonSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public VsrgGameStyle? VsrgGameStyleOverride
+        {
+            get { return _vsrgGameStyleOverride; }
+            set
+            {
+                if (_vsrgGameStyleOverride == value) return;
+                _vsrgGameStyleOverride = value;
+                RebuildVsrgProjection();
+            }
+        }
+
+        public int? VsrgKeyCountOverride
+        {
+            get { return _vsrgKeyCountOverride; }
+            set
+            {
+                if (_vsrgKeyCountOverride == value) return;
+                _vsrgKeyCountOverride = value;
+                RebuildVsrgProjection();
+            }
+        }
+
+        public double VsrgHiSpeed
+        {
+            get { return _vsrgRenderer.HiSpeed; }
+            set
+            {
+                double clamped = Math.Max(1.0, Math.Min(9.0, value));
+                if (Math.Abs(_vsrgRenderer.HiSpeed - clamped) < 1e-6) return;
+                _vsrgRenderer.HiSpeed = clamped;
+                Invalidate();
+                VsrgSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public VsrgScrollMode VsrgScrollMode
+        {
+            get { return _vsrgRenderer.ScrollMode; }
+            set
+            {
+                if (_vsrgRenderer.ScrollMode == value) return;
+                _vsrgRenderer.ScrollMode = value;
+                Invalidate();
+                VsrgSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public VsrgLaneCoverMode VsrgLaneCover
+        {
+            get { return _vsrgRenderer.LaneCover; }
+            set
+            {
+                if (_vsrgRenderer.LaneCover == value) return;
+                _vsrgRenderer.LaneCover = value;
+                Invalidate();
+                VsrgSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        public bool VsrgMirror
+        {
+            get { return _vsrgRenderer.Mirror; }
+            set
+            {
+                if (_vsrgRenderer.Mirror == value) return;
+                _vsrgRenderer.Mirror = value;
+                Invalidate();
+                VsrgSettingsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        internal VsrgModeProfile ActiveVsrgProfile
+        {
+            get { return _vsrgRenderer.Projection == null ? null : _vsrgRenderer.Projection.Profile; }
+        }
+
+        internal RespectVSkinCatalog RespectVSkinCatalog
+        {
+            get
+            {
+                if (_respectVSkinCatalog == null)
+                {
+                    _respectVSkinCatalog = RespectVSkinCatalog.Build();
+                }
+                return _respectVSkinCatalog;
+            }
+        }
+
+        internal void ApplyVsrgSkinSelection(RespectVSkinKind kind, string skinId)
+        {
+            string normalized = string.IsNullOrWhiteSpace(skinId)
+                ? RespectVSkinDescriptor.AutoId
+                : skinId;
+            switch (kind)
+            {
+                case RespectVSkinKind.Gear: _vsrgGearSkinId = normalized; break;
+                case RespectVSkinKind.Note: _vsrgNoteSkinId = normalized; break;
+                case RespectVSkinKind.Coolbomb: _vsrgCoolbombSkinId = normalized; break;
+                case RespectVSkinKind.Judgement: _vsrgJudgementSkinId = normalized; break;
+                case RespectVSkinKind.Combo: _vsrgComboSkinId = normalized; break;
+            }
+            if (_profile == GameplayPreviewProfile.Vsrg)
+            {
+                SyncVsrgSkinsForActiveStyle();
+                Invalidate();
+            }
+        }
+
+        internal void ApplyVsrgSkinSet(
+            string gearId,
+            string noteId,
+            string coolbombId,
+            string judgementId,
+            string comboId)
+        {
+            _vsrgGearSkinId = string.IsNullOrWhiteSpace(gearId) ? RespectVSkinDescriptor.AutoId : gearId;
+            _vsrgNoteSkinId = string.IsNullOrWhiteSpace(noteId) ? RespectVSkinDescriptor.AutoId : noteId;
+            _vsrgCoolbombSkinId = string.IsNullOrWhiteSpace(coolbombId) ? RespectVSkinDescriptor.AutoId : coolbombId;
+            _vsrgJudgementSkinId = string.IsNullOrWhiteSpace(judgementId) ? RespectVSkinDescriptor.AutoId : judgementId;
+            _vsrgComboSkinId = string.IsNullOrWhiteSpace(comboId) ? RespectVSkinDescriptor.AutoId : comboId;
+            if (_profile == GameplayPreviewProfile.Vsrg)
+            {
+                SyncVsrgSkinsForActiveStyle();
+                Invalidate();
+            }
+        }
+
+        private void SyncVsrgSkinsForActiveStyle()
+        {
+            VsrgGameStyle style = _vsrgRenderer.Projection != null
+                ? _vsrgRenderer.Projection.Profile.GameStyle
+                : (_vsrgGameStyleOverride ?? VsrgGameStyle.DjmaxRespectV);
+
+            RespectVSkinCatalog cat = RespectVSkinCatalog;
+            _vsrgRenderer.Skins.SetGear(cat.ResolveConcrete(RespectVSkinKind.Gear, _vsrgGearSkinId, style));
+            _vsrgRenderer.Skins.SetNote(cat.ResolveConcrete(RespectVSkinKind.Note, _vsrgNoteSkinId, style));
+            _vsrgRenderer.Skins.SetCoolbomb(cat.ResolveConcrete(RespectVSkinKind.Coolbomb, _vsrgCoolbombSkinId, style));
+            _vsrgRenderer.Skins.SetJudgement(cat.ResolveConcrete(RespectVSkinKind.Judgement, _vsrgJudgementSkinId, style));
+            _vsrgRenderer.Skins.SetCombo(cat.ResolveConcrete(RespectVSkinKind.Combo, _vsrgComboSkinId, style));
+        }
 
         public void Bind(EditorDocumentContext document)
         {
@@ -278,7 +532,22 @@ namespace DJMaxEditor.Preview
                 _document.Model.Tracks.EventAdded += ChartTopologyChanged;
                 _document.Model.Tracks.EventRemoved += ChartTopologyChanged;
                 _document.UndoManager.OnUndoRedo += DocumentUndoRedo;
+                string title = _document.Model?.TechMetadata != null &&
+                    !string.IsNullOrWhiteSpace(_document.Model.TechMetadata.Title)
+                    ? _document.Model.TechMetadata.Title
+                    : (!string.IsNullOrWhiteSpace(_document.SourcePath)
+                        ? Path.GetFileNameWithoutExtension(_document.SourcePath)
+                        : string.Empty);
+                _technikaRenderer.SongTitle = title;
+                _cyclonRenderer.SongTitle = title;
             }
+            else
+            {
+                _technikaRenderer.SongTitle = string.Empty;
+                _cyclonRenderer.SongTitle = string.Empty;
+            }
+            _backBufferInitialized = false;
+            _lastTechnikaDirtyRect = Rectangle.Empty;
             RebuildProjection();
             AttachBgaForDocument(document);
         }
@@ -287,6 +556,8 @@ namespace DJMaxEditor.Preview
         {
             if (_profile == profile) return;
             _profile = profile;
+            _backBufferInitialized = false;
+            _lastTechnikaDirtyRect = Rectangle.Empty;
             RebuildProjection();
         }
 
@@ -297,9 +568,15 @@ namespace DJMaxEditor.Preview
 
         public void RefreshPlayback()
         {
+            RefreshPlayback(synchronousBga: false);
+        }
+
+        public void RefreshPlayback(bool synchronousBga)
+        {
             if (_projection == null || _document == null)
             {
                 _frame = null;
+                _exactNativeTick = 0.0;
             }
             else
             {
@@ -308,10 +585,31 @@ namespace DJMaxEditor.Preview
                 double exactTick = (smoothNativeTick >= integerTick && smoothNativeTick < integerTick + 1.0)
                     ? smoothNativeTick
                     : integerTick;
+                _exactNativeTick = exactTick;
                 _frame = _projection.CreateRenderableFrameExact(
                     exactTick, integerTick, _scrollSpeed);
             }
-            SyncBga();
+            SyncBga(synchronousBga);
+            if (_backBufferInitialized && _projection != null && _frame != null)
+            {
+                Rectangle viewport = ClientRectangle;
+                viewport.Inflate(-12, -12);
+                if (_projection.Profile == GameplayPreviewProfile.Technika)
+                {
+                    Rectangle activeRect = _technikaRenderer.GetActivePlayfieldRect(viewport);
+                    if (!activeRect.IsEmpty && activeRect == _lastTechnikaDirtyRect)
+                    {
+                        Invalidate(activeRect);
+                        return;
+                    }
+                    _lastTechnikaDirtyRect = activeRect;
+                }
+                else if (viewport.Width > 0 && viewport.Height > 0)
+                {
+                    Invalidate(viewport);
+                    return;
+                }
+            }
             Invalidate();
         }
 
@@ -369,7 +667,7 @@ namespace DJMaxEditor.Preview
             {
                 Logs.Write("BGA: open failed: {0} for {1}", error, playable);
             }
-            SyncBga();
+            SyncBga(synchronous: true);
             Invalidate();
             RaiseBgaChanged();
             return ok;
@@ -416,6 +714,8 @@ namespace DJMaxEditor.Preview
                     _document = null;
                 }
                 _technikaRenderer.Dispose();
+                _vsrgRenderer.Dispose();
+                _cyclonRenderer.Dispose();
                 _bga.Dispose();
                 _bgaDimBrush.Dispose();
                 _genericDeckBrush.Dispose();
@@ -425,51 +725,171 @@ namespace DJMaxEditor.Preview
                 _genericLinePen.Dispose();
                 _genericActiveBrush.Dispose();
                 _genericMutedBrush.Dispose();
+                _voidBrush.Dispose();
+                _genericBgaComposite?.Dispose();
+                _genericBgaComposite = null;
+                _backBuffer.Dispose();
             }
             base.Dispose(disposing);
         }
 
+        protected override void OnResize(EventArgs e)
+        {
+            _backBufferInitialized = false;
+            _lastTechnikaDirtyRect = Rectangle.Empty;
+            base.OnResize(e);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs pevent)
+        {
+            // All pixels are painted via DibBackBuffer in OnPaint.
+        }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            NoteZoom += e.Delta > 0 ? 0.1f : -0.1f;
+            if (_profile == GameplayPreviewProfile.Vsrg && (ModifierKeys & Keys.Control) == 0)
+            {
+                VsrgHiSpeed = Math.Round((VsrgHiSpeed + (e.Delta > 0 ? 0.25 : -0.25)) * 4.0) / 4.0;
+            }
+            else if (_profile == GameplayPreviewProfile.Cyclon && (ModifierKeys & Keys.Control) == 0)
+            {
+                CyclonSpeedIndex = CyclonSpeedIndex + (e.Delta > 0 ? 1 : -1);
+            }
             base.OnMouseWheel(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            Graphics graphics = e.Graphics;
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+            if (width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            Rectangle fullRect = new Rectangle(0, 0, width, height);
+            Rectangle clip = e.ClipRectangle.IsEmpty
+                ? fullRect
+                : Rectangle.Intersect(fullRect, e.ClipRectangle);
+            if (clip.IsEmpty)
+            {
+                return;
+            }
+
+            bool resized = _backBuffer.Width != width || _backBuffer.Height != height;
+            if (_backBuffer.EnsureSize(width, height))
+            {
+                bool needsFullInit = resized || !_backBufferInitialized;
+                Rectangle renderClip = needsFullInit ? fullRect : clip;
+                RenderIntoSurface(_backBuffer.Graphics, fullRect, renderClip);
+                _backBufferInitialized = true;
+                _backBuffer.Present(e.Graphics, clip);
+            }
+            else
+            {
+                RenderIntoSurface(e.Graphics, fullRect, clip);
+            }
+        }
+
+        private void RenderIntoSurface(Graphics graphics, Rectangle fullRect, Rectangle clip)
+        {
             graphics.CompositingQuality = CompositingQuality.HighSpeed;
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.Clear(StudioDesignSystem.Void);
+            graphics.ResetClip();
+            if (clip != fullRect)
+            {
+                graphics.SetClip(clip, CombineMode.Replace);
+            }
 
+            _bga.ConsumePendingFrame();
             bool showBga = _bgaEnabled && _bga.IsOpen && _bga.CurrentBitmap != null;
+            int bgaVersion = showBga ? _bga.CurrentFrameVersion : 0;
 
-            Rectangle viewport = ClientRectangle;
+            Rectangle viewport = fullRect;
             viewport.Inflate(-12, -12);
-            if (viewport.Width <= 0 || viewport.Height <= 0) return;
+            if (viewport.Width <= 0 || viewport.Height <= 0)
+            {
+                FillSolidVoid(graphics, clip);
+                return;
+            }
 
             if (_projection == null || _frame == null)
             {
+                FillSolidVoid(graphics, clip);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 DrawEmptyState(graphics, viewport);
                 return;
             }
 
             if (_projection.Profile == GameplayPreviewProfile.Technika)
             {
+                Rectangle activeRect = _technikaRenderer.GetActivePlayfieldRect(viewport);
+                _lastTechnikaDirtyRect = activeRect;
+                // On live playback frames, clip is strictly inside activeRect which
+                // _chrome (or _bgaChromeComposite) overwrites via SourceCopy — skip clearing the full surface.
+                if (activeRect.IsEmpty || !activeRect.Contains(clip))
+                {
+                    FillSolidVoid(graphics, clip);
+                }
+                graphics.SmoothingMode = SmoothingMode.None;
                 _technikaRenderer.Paint(
-                    graphics, viewport, _projection, _frame, _noteZoom,
+                    graphics, viewport, _projection, _frame,
                     showBga ? _bga.CurrentBitmap : null,
-                    showBga);
+                    showBga,
+                    bgaVersion);
+            }
+            else if (_projection.Profile == GameplayPreviewProfile.Vsrg)
+            {
+                if (!showBga || !viewport.Contains(clip))
+                {
+                    FillSolidVoid(graphics, clip);
+                }
+                graphics.SmoothingMode = SmoothingMode.None;
+                _vsrgRenderer.Paint(new GameplayPreviewRenderContext(
+                    graphics,
+                    viewport,
+                    _exactNativeTick,
+                    showBga ? _bga.CurrentBitmap : null,
+                    showBga,
+                    bgaVersion));
+            }
+            else if (_projection.Profile == GameplayPreviewProfile.Cyclon)
+            {
+                Rectangle stageRect = CyclonPlayfieldRenderer.ComputeStageRect(viewport);
+                if (stageRect.IsEmpty || !stageRect.Contains(clip))
+                {
+                    FillSolidVoid(graphics, clip);
+                }
+                graphics.SmoothingMode = SmoothingMode.None;
+                _cyclonRenderer.Paint(new GameplayPreviewRenderContext(
+                    graphics,
+                    viewport,
+                    _exactNativeTick,
+                    showBga ? _bga.CurrentBitmap : null,
+                    showBga,
+                    bgaVersion));
             }
             else
             {
+                if (!showBga || !viewport.Contains(clip))
+                {
+                    FillSolidVoid(graphics, clip);
+                }
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 if (showBga)
                 {
-                    DrawGenericBga(graphics, viewport, _bga.CurrentBitmap);
+                    DrawGenericBga(graphics, viewport, _bga.CurrentBitmap, bgaVersion);
                 }
                 DrawGenericFrame(graphics, viewport);
             }
+        }
+
+        private void FillSolidVoid(Graphics graphics, Rectangle rect)
+        {
+            CompositingMode prev = graphics.CompositingMode;
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+            graphics.FillRectangle(_voidBrush, rect);
+            graphics.CompositingMode = prev;
         }
 
         private void AttachBgaForDocument(EditorDocumentContext document)
@@ -498,7 +918,7 @@ namespace DJMaxEditor.Preview
             }
         }
 
-        private void SyncBga()
+        private void SyncBga(bool synchronous = true)
         {
             if (!_bgaEnabled || !_bga.IsOpen || _document == null || _document.Model == null)
             {
@@ -509,7 +929,19 @@ namespace DJMaxEditor.Preview
             // timeline and VideoStart marker share. Frame.CurrentTick is a rounded native
             // copy of that value and must not drift the BGA relative to the cue.
             int virtualTick = _document.Model.VirtualCurrentTick;
-            _bga.Seek(_bgaClock.TimeForVirtualTick(virtualTick));
+            TimeSpan position = _bgaClock.TimeForVirtualTick(virtualTick);
+            Rectangle vp = ClientRectangle;
+            vp.Inflate(-12, -12);
+            int capW = Math.Max(240, vp.Width);
+            int capH = Math.Max(180, vp.Height);
+            if (synchronous)
+            {
+                _bga.Seek(position, capW, capH);
+            }
+            else
+            {
+                _bga.RequestSeekAsync(position, capW, capH);
+            }
         }
 
         private void ReloadBgaClock(PlayerData model)
@@ -533,27 +965,63 @@ namespace DJMaxEditor.Preview
             }
         }
 
-        private void DrawGenericBga(Graphics graphics, Rectangle viewport, Image frame)
+        private void DrawGenericBga(Graphics graphics, Rectangle viewport, Image frame, int bgaVersion)
         {
-            if (frame == null)
+            if (frame == null || viewport.Width <= 0 || viewport.Height <= 0)
             {
                 return;
             }
 
-            RectangleF dest = Cover(viewport, frame.Width, frame.Height);
-            if (dest.Width < 1f || dest.Height < 1f)
+            bool canReuse = bgaVersion > 0 &&
+                _genericBgaComposite != null &&
+                ReferenceEquals(_genericBgaSourceRef, frame) &&
+                _genericBgaVersion == bgaVersion &&
+                _genericBgaVpW == viewport.Width &&
+                _genericBgaVpH == viewport.Height;
+
+            if (!canReuse)
             {
-                return;
+                if (_genericBgaComposite == null ||
+                    _genericBgaComposite.Width != viewport.Width ||
+                    _genericBgaComposite.Height != viewport.Height)
+                {
+                    _genericBgaComposite?.Dispose();
+                    _genericBgaComposite = new Bitmap(viewport.Width, viewport.Height, PixelFormat.Format32bppPArgb);
+                }
+
+                Rectangle localRect = new Rectangle(0, 0, viewport.Width, viewport.Height);
+                RectangleF dest = Cover(localRect, frame.Width, frame.Height);
+                using (Graphics cg = Graphics.FromImage(_genericBgaComposite))
+                {
+                    cg.CompositingQuality = CompositingQuality.HighSpeed;
+                    cg.SmoothingMode = SmoothingMode.None;
+                    if (dest.Width >= 1f && dest.Height >= 1f)
+                    {
+                        cg.CompositingMode = CompositingMode.SourceCopy;
+                        cg.InterpolationMode = InterpolationMode.Bilinear;
+                        cg.DrawImage(frame, dest);
+                        cg.CompositingMode = CompositingMode.SourceOver;
+                        cg.FillRectangle(_bgaDimBrush, localRect);
+                    }
+                    else
+                    {
+                        cg.Clear(StudioDesignSystem.Void);
+                    }
+                }
+
+                _genericBgaSourceRef = frame;
+                _genericBgaVersion = bgaVersion;
+                _genericBgaVpW = viewport.Width;
+                _genericBgaVpH = viewport.Height;
             }
 
-            var previous = graphics.InterpolationMode;
-            graphics.InterpolationMode = InterpolationMode.Bilinear;
-            GraphicsState clip = graphics.Save();
-            graphics.SetClip(viewport);
-            graphics.DrawImage(frame, dest);
-            graphics.Restore(clip);
-            graphics.FillRectangle(_bgaDimBrush, viewport);
-            graphics.InterpolationMode = previous;
+            CompositingMode prevComp = graphics.CompositingMode;
+            InterpolationMode prevInterp = graphics.InterpolationMode;
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            graphics.DrawImageUnscaled(_genericBgaComposite, viewport.X, viewport.Y);
+            graphics.InterpolationMode = prevInterp;
+            graphics.CompositingMode = prevComp;
         }
 
         private static RectangleF Cover(Rectangle bounds, int pixelWidth, int pixelHeight)
@@ -586,7 +1054,40 @@ namespace DJMaxEditor.Preview
             _projection = _document == null
                 ? null
                 : GameplayPreviewProjector.Project(_document.Model, _profile, _scrollDirection);
-            RefreshPlayback();
+            RebuildVsrgProjectionCore();
+            RebuildCyclonProjectionCore();
+            RefreshPlayback(synchronousBga: true);
+        }
+
+        private void RebuildCyclonProjectionCore()
+        {
+            if (_document == null || _document.Model == null || _profile != GameplayPreviewProfile.Cyclon)
+            {
+                _cyclonRenderer.SetProjection(null);
+                return;
+            }
+            _cyclonRenderer.SetProjection(CyclonPlayfieldProjection.Build(_document.Model));
+        }
+
+        private void RebuildVsrgProjection()
+        {
+            RebuildVsrgProjectionCore();
+            Invalidate();
+            VsrgSettingsChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void RebuildVsrgProjectionCore()
+        {
+            if (_document == null || _document.Model == null || _profile != GameplayPreviewProfile.Vsrg)
+            {
+                _vsrgRenderer.SetProjection(null);
+                return;
+            }
+            _vsrgRenderer.SetProjection(VsrgPlayfieldProjection.Build(
+                _document.Model,
+                _vsrgGameStyleOverride,
+                _vsrgKeyCountOverride));
+            SyncVsrgSkinsForActiveStyle();
         }
 
         private void ChartTopologyChanged(object sender, EventArgs e)
@@ -616,10 +1117,12 @@ namespace DJMaxEditor.Preview
             using (var primary = new SolidBrush(StudioDesignSystem.Frost))
             using (var muted = new SolidBrush(StudioDesignSystem.Muted))
             {
-                graphics.DrawString("GAMEPLAY PREVIEW", title, primary,
+                graphics.DrawString(StudioLocale.T("GAMEPLAY PREVIEW", "实时游玩预览"), title, primary,
                     viewport.Left + 18, viewport.Top + 18);
                 graphics.DrawString(
-                    "Open a chart to visualize the shared playback position.",
+                    StudioLocale.T(
+                        "Open a chart to visualize the shared playback position.",
+                        "打开谱面即可实时同步预览演奏画面。"),
                     body,
                     muted,
                     viewport.Left + 18,
@@ -637,8 +1140,8 @@ namespace DJMaxEditor.Preview
             graphics.DrawLine(_genericGlowPen, playhead, viewport.Top, playhead, viewport.Bottom);
             graphics.DrawLine(_genericLinePen, playhead, viewport.Top, playhead, viewport.Bottom);
 
-            int size = Math.Max(6, (int)Math.Round(12 * _noteZoom));
-            int half = size / 2;
+            const int size = 12;
+            const int half = size / 2;
             var frameNotes = _frame.Notes;
             for (int i = 0; i < frameNotes.Count; i++)
             {

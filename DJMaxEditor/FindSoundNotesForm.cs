@@ -21,6 +21,7 @@ namespace DJMaxEditor
         private readonly Func<int> _getCurrentVirtualTick;
         private readonly Action<EventData> _locateNote;
 
+        private readonly Label _searchLabel;
         private readonly StudioDropdown _search;
         private readonly DataGridView _results;
         private readonly Label _status;
@@ -55,11 +56,11 @@ namespace DJMaxEditor
             StartPosition = FormStartPosition.CenterParent;
             Text = "Find Notes by Sound";
 
-            var searchLabel = new Label
+            _searchLabel = new Label
             {
                 AutoSize = true,
                 Location = new Point(0, 3),
-                Text = "Sound file name:"
+                Text = StudioLocale.T("Sound file name:", "音频文件名：")
             };
             _search = new StudioDropdown
             {
@@ -69,7 +70,7 @@ namespace DJMaxEditor
                 Width = 536
             };
             var searchHost = new Panel { Dock = DockStyle.Fill };
-            searchHost.Controls.Add(searchLabel);
+            searchHost.Controls.Add(_searchLabel);
             searchHost.Controls.Add(_search);
 
             _results = new DataGridView
@@ -196,8 +197,50 @@ namespace DJMaxEditor
             };
 
             StudioTheme.ApplyToForm(this);
+            StudioLocale.LanguageChanged += OnLanguageChanged;
+            ApplyLocalization();
             RefreshInstruments();
             RefreshMatches(resetCursor: true);
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => OnLanguageChanged(sender, e))); }
+                catch (ObjectDisposedException) { }
+                return;
+            }
+            ApplyLocalization();
+            RefreshMatches(resetCursor: false);
+        }
+
+        private void ApplyLocalization()
+        {
+            Text = StudioLocale.T("Find Notes by Sound", "按音频查找音符");
+            _searchLabel.Text = StudioLocale.T("Sound file name:", "音频文件名：");
+            if (_results.Columns.Count >= 3)
+            {
+                _results.Columns[0].HeaderText = StudioLocale.T("Tick", "时刻 (Tick)");
+                _results.Columns[1].HeaderText = StudioLocale.T("Track", "轨道");
+                _results.Columns[2].HeaderText = StudioLocale.T("Sound", "音频");
+            }
+            _closeButton.Text = StudioLocale.T("Close", "关闭");
+            _findNext.Text = StudioLocale.T("Find Next", "查找下一个");
+            _findPrevious.Text = StudioLocale.T("Find Previous", "查找上一个");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StudioLocale.LanguageChanged -= OnLanguageChanged;
+            }
+            base.Dispose(disposing);
         }
 
         private void RefreshInstruments()
@@ -251,12 +294,14 @@ namespace DJMaxEditor
             if (_matches.Count == 0)
             {
                 _status.Text = string.IsNullOrWhiteSpace(_search.Text)
-                    ? "Type a sound file name to search."
-                    : "No notes reference this sound.";
+                    ? StudioLocale.T("Type a sound file name to search.", "请输入音频文件名进行搜索。")
+                    : StudioLocale.T("No notes reference this sound.", "没有音符引用此音频。");
             }
             else
             {
-                _status.Text = _matches.Count + " matching note(s)";
+                _status.Text = StudioLocale.T(
+                    _matches.Count + " matching note(s)",
+                    "找到 " + _matches.Count + " 个匹配音符");
             }
         }
 
@@ -264,7 +309,7 @@ namespace DJMaxEditor
         {
             if (_matches.Count == 0)
             {
-                _status.Text = "No matches.";
+                _status.Text = StudioLocale.T("No matches.", "无匹配项。");
                 return;
             }
 
@@ -278,7 +323,7 @@ namespace DJMaxEditor
         {
             if (_matches.Count == 0)
             {
-                _status.Text = "No matches.";
+                _status.Text = StudioLocale.T("No matches.", "无匹配项。");
                 return;
             }
 
@@ -320,7 +365,7 @@ namespace DJMaxEditor
             }
 
             _status.Text = string.Format(
-                "Match {0} of {1} — tick {2}",
+                StudioLocale.T("Match {0} of {1} — tick {2}", "第 {0} / {1} 项 — Tick {2}"),
                 index + 1,
                 _matches.Count,
                 ev.Tick);

@@ -761,4 +761,40 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
             public readonly int CenterY;
         }
     }
+
+    /// <summary>
+    /// Named Technika note skin renderer for the top toolbar Skin picker, backed by a concrete
+    /// <see cref="Preview.TechnikaSpriteStyle"/> directory (such as the 13 official Technika 3
+    /// skins under <c>LocalAssets\Technika3\note\pop\0..12</c>). Inherits all Technika repeat
+    /// rails, press/chain beams, and note templates from <see cref="TechnikaThemeRenderer"/>.
+    /// </summary>
+    internal sealed class TechnikaSpriteEventRenderer : TechnikaThemeRenderer
+    {
+        private readonly Preview.TechnikaSpriteStyle _style;
+        private readonly string _displayName;
+
+        public TechnikaSpriteEventRenderer(Preview.TechnikaSpriteStyle style)
+        {
+            _style = style ?? throw new ArgumentNullException(nameof(style));
+            string label = !string.IsNullOrWhiteSpace(style.SkinName)
+                ? style.SkinName
+                : style.DisplayName;
+            _displayName = label.StartsWith("Technika:", StringComparison.OrdinalIgnoreCase)
+                ? label
+                : "Technika: " + label;
+        }
+
+        public Preview.TechnikaSpriteStyle Style => _style;
+
+        public string StyleId => _style.Id;
+
+        public string NoteRoot => _style.NoteRoot;
+
+        public int SetNumber => _style.SetNumber;
+
+        public override string GetName()
+        {
+            return _displayName;
+        }
+    }
 }

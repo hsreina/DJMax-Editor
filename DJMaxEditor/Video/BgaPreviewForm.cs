@@ -19,9 +19,11 @@ namespace DJMaxEditor.Video
     public sealed class BgaPreviewForm : ToolWindow
     {
         private readonly BgaPreviewControl _preview;
+        private readonly Label _title;
         private readonly Label _status;
         private readonly Button _loadButton;
         private readonly Button _clearButton;
+        private bool _hasLoadedVideo;
         private readonly System.Windows.Forms.Timer _syncTimer;
         private readonly BgaClockMap _clock = new BgaClockMap();
         private readonly Font _titleFont;
@@ -43,11 +45,11 @@ namespace DJMaxEditor.Video
             ClientSize = new Size(420, 320);
             MinimumSize = new Size(240, 180);
             ShowHint = DockState.DockRight;
-            TabText = "BGA Preview";
-            Text = "BGA Preview";
+            TabText = StudioLocale.T("BGA Preview", "BGA 预览");
+            Text = TabText;
 
             _titleFont = StudioDesignSystem.DisplayFont(10f);
-            _utilityFont = StudioDesignSystem.UtilityFont(8f);
+            _utilityFont = StudioDesignSystem.BodyFont(8.5f);
 
             var header = new Panel
             {
@@ -57,13 +59,13 @@ namespace DJMaxEditor.Video
                 Padding = new Padding(10, 8, 10, 8)
             };
 
-            var title = new Label
+            _title = new Label
             {
                 AutoSize = true,
                 Font = _titleFont,
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(10, 6),
-                Text = "BGA"
+                Text = StudioLocale.T("BGA", "BGA 视频")
             };
 
             _status = new Label
@@ -73,7 +75,7 @@ namespace DJMaxEditor.Video
                 ForeColor = StudioDesignSystem.Muted,
                 Location = new Point(10, 28),
                 Size = new Size(280, 20),
-                Text = "NO VIDEO LOADED"
+                Text = StudioLocale.T("NO VIDEO LOADED", "未加载视频")
             };
 
             _loadButton = new Button
@@ -83,7 +85,7 @@ namespace DJMaxEditor.Video
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(300, 10),
                 Size = new Size(52, 24),
-                Text = "Load",
+                Text = StudioLocale.T("Load", "加载"),
                 Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
             _loadButton.FlatAppearance.BorderColor = StudioDesignSystem.Border;
@@ -96,16 +98,17 @@ namespace DJMaxEditor.Video
                 ForeColor = StudioDesignSystem.Frost,
                 Location = new Point(356, 10),
                 Size = new Size(52, 24),
-                Text = "Clear",
+                Text = StudioLocale.T("Clear", "清除"),
                 Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
             _clearButton.FlatAppearance.BorderColor = StudioDesignSystem.Border;
             _clearButton.Click += delegate { ResetAttachment(); };
 
-            header.Controls.Add(title);
+            header.Controls.Add(_title);
             header.Controls.Add(_status);
             header.Controls.Add(_loadButton);
             header.Controls.Add(_clearButton);
+            StudioLocale.LanguageChanged += OnLanguageChanged;
             header.Resize += delegate
             {
                 _status.Width = Math.Max(80, header.ClientSize.Width - 140);
@@ -259,7 +262,7 @@ namespace DJMaxEditor.Video
             _lastSyncedVirtualTick = virtualTick;
             if (_preview.Source != null && _preview.Source.IsOpen)
             {
-                _preview.Seek(_clock.TimeForVirtualTick(virtualTick));
+                _preview.SeekAsync(_clock.TimeForVirtualTick(virtualTick));
             }
         }
 
@@ -285,7 +288,7 @@ namespace DJMaxEditor.Video
 
             if (_preview.Source != null && _preview.Source.IsOpen)
             {
-                _preview.Seek(_clock.TimeForVirtualTick(virtualTick));
+                _preview.SeekAsync(_clock.TimeForVirtualTick(virtualTick));
             }
         }
 
@@ -314,11 +317,14 @@ namespace DJMaxEditor.Video
         {
             using (var dialog = new OpenFileDialog())
             {
-                dialog.Filter =
+                dialog.Filter = StudioLocale.T(
                     "Video|*.mp4;*.wmv;*.avi;*.mkv;*.mov;*.bik|" +
                     "Technika preview (Bink)|*.bik;*.bik2;*.bk2|" +
-                    "All files|*.*";
-                dialog.Title = "Load BGA video";
+                    "All files|*.*",
+                    "视频文件|*.mp4;*.wmv;*.avi;*.mkv;*.mov;*.bik|" +
+                    "Technika 预览视频 (Bink)|*.bik;*.bik2;*.bk2|" +
+                    "所有文件|*.*");
+                dialog.Title = StudioLocale.T("Load BGA video", "加载 BGA 视频");
                 if (!string.IsNullOrEmpty(_bgaPath))
                 {
                     try
@@ -365,10 +371,11 @@ namespace DJMaxEditor.Video
         {
             CancelPendingAttach();
             _bgaPath = null;
+            _hasLoadedVideo = false;
             _preview.Clear();
             if (!IsDisposed)
             {
-                _status.Text = "NO VIDEO LOADED";
+                _status.Text = StudioLocale.T("NO VIDEO LOADED", "未加载视频");
                 _status.ForeColor = StudioDesignSystem.Muted;
             }
         }
@@ -391,7 +398,9 @@ namespace DJMaxEditor.Video
 
             if (BgaSourceResolver.RequiresTranscode(path))
             {
-                _status.Text = "Converting " + Path.GetFileName(path) + "...";
+                _status.Text = StudioLocale.T(
+                    "Converting " + Path.GetFileName(path) + "...",
+                    "正在转码 " + Path.GetFileName(path) + "...");
                 _status.ForeColor = StudioDesignSystem.Muted;
 
                 string resolved = null;
@@ -412,7 +421,7 @@ namespace DJMaxEditor.Video
 
                 if (resolved == null)
                 {
-                    _status.Text = failure ?? "conversion failed";
+                    _status.Text = failure ?? StudioLocale.T("conversion failed", "转码失败");
                     _status.ForeColor = Color.Salmon;
                     Logs.Write("BGA: transcode failed: {0} for {1}", failure, path);
                     return;
@@ -439,17 +448,42 @@ namespace DJMaxEditor.Video
                 return;
             }
 
+            _hasLoadedVideo = true;
             _status.Text = converted
-                ? _preview.StatusText + " - converted"
+                ? _preview.StatusText + StudioLocale.T(" - converted", " - 已转码")
                 : _preview.StatusText;
             _status.ForeColor = StudioDesignSystem.Frost;
             SyncNow();
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => OnLanguageChanged(sender, e))); }
+                catch (ObjectDisposedException) { }
+                return;
+            }
+            TabText = StudioLocale.T("BGA Preview", "BGA 预览");
+            Text = TabText;
+            _title.Text = StudioLocale.T("BGA", "BGA 视频");
+            _loadButton.Text = StudioLocale.T("Load", "加载");
+            _clearButton.Text = StudioLocale.T("Clear", "清除");
+            if (!_hasLoadedVideo && string.IsNullOrEmpty(_bgaPath))
+            {
+                _status.Text = StudioLocale.T("NO VIDEO LOADED", "未加载视频");
+            }
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                StudioLocale.LanguageChanged -= OnLanguageChanged;
                 CancelPendingAttach();
                 UnbindDocumentEvents();
                 _syncTimer.Stop();

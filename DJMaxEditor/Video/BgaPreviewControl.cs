@@ -12,6 +12,7 @@ namespace DJMaxEditor.Video
     public sealed class BgaPreviewControl : Control
     {
         private readonly BgaPlayer _player = new BgaPlayer();
+        private int _pendingAsyncInvalidate;
 
         public BgaPreviewControl()
         {
@@ -23,6 +24,7 @@ namespace DJMaxEditor.Video
                 true);
             BackColor = Color.Black;
             Dock = DockStyle.Fill;
+            _player.AsyncFrameReady += OnAsyncFrameReady;
         }
 
         public IBgaSource Source
@@ -64,9 +66,57 @@ namespace DJMaxEditor.Video
                 return;
             }
 
-            if (_player.SeekChanged(position))
+            int capW = Math.Max(320, ClientSize.Width);
+            int capH = Math.Max(240, ClientSize.Height);
+            if (_player.SeekChanged(position, capW, capH))
             {
                 Invalidate();
+            }
+        }
+
+        public void SeekAsync(TimeSpan position)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            int capW = Math.Max(320, ClientSize.Width);
+            int capH = Math.Max(240, ClientSize.Height);
+            if (_player.RequestSeekAsync(position, capW, capH))
+            {
+                Invalidate();
+            }
+        }
+
+        private void OnAsyncFrameReady()
+        {
+            if (IsDisposed || Disposing || !IsHandleCreated)
+            {
+                return;
+            }
+            if (System.Threading.Interlocked.Exchange(ref _pendingAsyncInvalidate, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    System.Threading.Interlocked.Exchange(ref _pendingAsyncInvalidate, 0);
+                    if (!IsDisposed && _player.ConsumePendingFrame())
+                    {
+                        Invalidate();
+                    }
+                }));
+            }
+            catch (ObjectDisposedException)
+            {
+                System.Threading.Interlocked.Exchange(ref _pendingAsyncInvalidate, 0);
+            }
+            catch (InvalidOperationException)
+            {
+                System.Threading.Interlocked.Exchange(ref _pendingAsyncInvalidate, 0);
             }
         }
 
@@ -81,10 +131,10 @@ namespace DJMaxEditor.Video
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            _player.ConsumePendingFrame();
             Graphics g = e.Graphics;
             g.Clear(Color.Black);
-            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighSpeed;
 
             Bitmap bitmap = _player.CurrentBitmap;
             if (bitmap == null)
@@ -100,13 +150,28 @@ namespace DJMaxEditor.Video
                 return;
             }
 
-            g.DrawImage(bitmap, target);
+            CompositingMode prevComp = g.CompositingMode;
+            g.CompositingMode = CompositingMode.SourceCopy;
+            int dstW = (int)Math.Round(target.Width);
+            int dstH = (int)Math.Round(target.Height);
+            if (Math.Abs(dstW - bitmap.Width) <= 1 && Math.Abs(dstH - bitmap.Height) <= 1)
+            {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.DrawImageUnscaled(bitmap, (int)Math.Round(target.X), (int)Math.Round(target.Y));
+            }
+            else
+            {
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.DrawImage(bitmap, target);
+            }
+            g.CompositingMode = prevComp;
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                _player.AsyncFrameReady -= OnAsyncFrameReady;
                 _player.Dispose();
             }
             base.Dispose(disposing);

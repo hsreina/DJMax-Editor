@@ -26,6 +26,17 @@ namespace DJMaxEditor
         /// <summary>Loaded sample length in milliseconds, or 0 when the slot is empty.</summary>
         uint GetSoundLengthMilliseconds(uint soundIndex);
 
+        /// <summary>
+        /// Extracts a normalized peak-amplitude envelope (<c>[0..1]</c>) directly from an already
+        /// loaded FMOD PCM sound buffer in the specified sound context (or active context when null).
+        /// </summary>
+        bool TryExtractSoundWaveformPeaks(
+            string soundContextKey,
+            uint soundIndex,
+            int bucketsPerSecond,
+            out float[] peaks,
+            out double durationMs);
+
         object GetDebugInfo();
 
         void SetSoundContext(string key);

@@ -4,8 +4,8 @@
     <Profile Name="(Default)" />
   </Profiles>
   <Settings>
-    <Setting Name="UseTimelineV2" Type="System.Boolean" Scope="User">
-      <Value Profile="(Default)">False</Value>
+    <Setting Name="UiLanguage" Type="System.String" Scope="User">
+      <Value Profile="(Default)">en</Value>
     </Setting>
     <Setting Name="SplitEditorPanes" Type="System.Boolean" Scope="User">
       <Value Profile="(Default)">False</Value>
@@ -14,6 +14,27 @@
       <Value Profile="(Default)">auto</Value>
     </Setting>
     <Setting Name="Technika3AssetPath" Type="System.String" Scope="User">
+      <Value Profile="(Default)" />
+    </Setting>
+    <Setting Name="PreviewTechnikaTheme" Type="System.String" Scope="User">
+      <Value Profile="(Default)">Technika3</Value>
+    </Setting>
+    <Setting Name="PreviewVsrgGearSkin" Type="System.String" Scope="User">
+      <Value Profile="(Default)">auto</Value>
+    </Setting>
+    <Setting Name="PreviewVsrgNoteSkin" Type="System.String" Scope="User">
+      <Value Profile="(Default)">auto</Value>
+    </Setting>
+    <Setting Name="PreviewVsrgCoolbombSkin" Type="System.String" Scope="User">
+      <Value Profile="(Default)">auto</Value>
+    </Setting>
+    <Setting Name="PreviewVsrgJudgementSkin" Type="System.String" Scope="User">
+      <Value Profile="(Default)">auto</Value>
+    </Setting>
+    <Setting Name="PreviewVsrgComboSkin" Type="System.String" Scope="User">
+      <Value Profile="(Default)">auto</Value>
+    </Setting>
+    <Setting Name="EditorNoteSkin" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
     </Setting>
   </Settings>

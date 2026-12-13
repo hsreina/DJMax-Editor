@@ -63,6 +63,8 @@ namespace DJMaxEditor.DJMax
             m_lastDrainedTick = -1;
             m_curMsTime = 0.0;
             m_leftMsTime = 0.0;
+            m_stopRemainingMs = 0.0;
+            m_lastTriggeredStopTick = -1;
             m_cachedEvents = null;
             SetTempoLocked(SanitizeTempo(m_playerData?.Tempo ?? DefaultTempo));
             m_isStopped = true;
@@ -88,8 +90,10 @@ namespace DJMaxEditor.DJMax
                 m_cachedEvents = null;
                 m_curTick = Math.Max(0, tick);
                 m_lastDrainedTick = m_curTick - 1;
+                m_stopRemainingMs = 0.0;
+                m_lastTriggeredStopTick = m_curTick - 1;
                 SetTempoLocked(SanitizeTempo(m_playerData?.Tempo ?? DefaultTempo));
-                // Integrates wall-clock ms across tempo changes while skipping notes.
+                // Integrates wall-clock ms across tempo changes and stops while skipping notes.
                 m_curMsTime = CatchUpToCurrentTick();
 
                 m_isPaused = false;
@@ -159,11 +163,46 @@ namespace DJMaxEditor.DJMax
                 m_leftMsTime += msInterval;
                 m_curMsTime += msInterval;
 
-                // Advance across mid-frame tempo changes so a single frame spanning a BPM
-                // event integrates the remainder at the new tempo rather than the old one.
+                // Advance across mid-frame tempo changes and chart stops (BMS #STOP / EZFF StopTime)
+                // so a single frame spanning a gimmick integrates both before and after accurately.
                 int guardIterations = 0;
-                while (m_leftMsTime >= m_period && m_period > 0.0 && guardIterations++ < 64)
+                while (guardIterations++ < 64)
                 {
+                    // 1. Drain any stop sitting right on m_curTick before advancing further.
+                    if (m_stopRemainingMs <= 0.0 && m_lastTriggeredStopTick < m_curTick)
+                    {
+                        double stopAtCurrentMs = ResolveStopMsAtTickLocked(m_curTick);
+                        if (stopAtCurrentMs > 0.0)
+                        {
+                            DrainEvents(playNotes: true, upToTick: Math.Min(m_curTick, maxTick));
+                            if (m_isStopped || m_isPaused)
+                            {
+                                return;
+                            }
+                            // Re-resolve using the tempo active after events at m_curTick drained.
+                            m_stopRemainingMs = ResolveStopMsAtTickLocked(m_curTick);
+                            m_lastTriggeredStopTick = m_curTick;
+                        }
+                    }
+
+                    // 2. If currently frozen inside a stop, consume elapsed ms without advancing ticks.
+                    if (m_stopRemainingMs > 0.0)
+                    {
+                        double consumed = Math.Min(m_leftMsTime, m_stopRemainingMs);
+                        m_stopRemainingMs -= consumed;
+                        m_leftMsTime -= consumed;
+                        if (m_stopRemainingMs > 1e-6)
+                        {
+                            break;
+                        }
+                        m_stopRemainingMs = 0.0;
+                    }
+
+                    if (m_leftMsTime < m_period || m_period <= 0.0)
+                    {
+                        break;
+                    }
+
                     long ticksAvailable = (long)(m_leftMsTime / m_period);
                     if (ticksAvailable <= 0)
                     {
@@ -171,11 +210,25 @@ namespace DJMaxEditor.DJMax
                     }
 
                     long targetTickLong = Math.Min((long)int.MaxValue, (long)m_curTick + ticksAvailable);
-                    int nextTempoTick = FindNextTempoTick(m_curTick, (int)Math.Min(targetTickLong, maxTick));
+                    int cappedTarget = (int)Math.Min(targetTickLong, maxTick);
+                    int nextTempoTick = FindNextTempoTick(m_curTick, cappedTarget);
+                    int nextStopTick = FindNextStopTickLocked(m_curTick, cappedTarget);
+
+                    int nextBoundaryTick = -1;
                     if (nextTempoTick > m_curTick && nextTempoTick <= targetTickLong)
                     {
-                        long delta = nextTempoTick - m_curTick;
-                        m_curTick = nextTempoTick;
+                        nextBoundaryTick = nextTempoTick;
+                    }
+                    if (nextStopTick > m_curTick && nextStopTick <= targetTickLong &&
+                        (nextBoundaryTick < 0 || nextStopTick < nextBoundaryTick))
+                    {
+                        nextBoundaryTick = nextStopTick;
+                    }
+
+                    if (nextBoundaryTick > m_curTick)
+                    {
+                        long delta = nextBoundaryTick - m_curTick;
+                        m_curTick = nextBoundaryTick;
                         m_leftMsTime -= delta * m_period;
                         if (m_leftMsTime < 0.0)
                         {
@@ -185,6 +238,15 @@ namespace DJMaxEditor.DJMax
                         if (m_isStopped || m_isPaused)
                         {
                             return;
+                        }
+                        if (nextStopTick == nextBoundaryTick && m_lastTriggeredStopTick < nextBoundaryTick)
+                        {
+                            double stopMs = ResolveStopMsAtTickLocked(nextBoundaryTick);
+                            if (stopMs > 0.0)
+                            {
+                                m_stopRemainingMs = stopMs;
+                                m_lastTriggeredStopTick = nextBoundaryTick;
+                            }
                         }
                         continue;
                     }
@@ -260,6 +322,10 @@ namespace DJMaxEditor.DJMax
         {
             lock (_sync)
             {
+                if (m_stopRemainingMs > 1e-6)
+                {
+                    return m_curTick;
+                }
                 double leftMs = m_leftMsTime;
                 if (!m_isPaused && !m_isStopped && m_period > 0.0)
                 {
@@ -317,6 +383,10 @@ namespace DJMaxEditor.DJMax
 
         private double m_leftMsTime;
 
+        private double m_stopRemainingMs;
+
+        private int m_lastTriggeredStopTick = -1;
+
         private double m_period;
 
         private double m_curMsTime;
@@ -346,6 +416,58 @@ namespace DJMaxEditor.DJMax
         {
             m_beforeMsTime = m_timer.GetMsTimePrecise();
             m_leftMsTime = 0.0;
+        }
+
+        private int FindNextStopTickLocked(int afterTick, int maxTickInclusive)
+        {
+            var stops = m_playerData?.Stops;
+            if (stops == null || stops.Count == 0 || afterTick >= maxTickInclusive)
+            {
+                return -1;
+            }
+
+            int best = -1;
+            for (int i = 0; i < stops.Count; i++)
+            {
+                ChartStopEvent stop = stops[i];
+                if (stop == null || !stop.HasPositiveDuration)
+                {
+                    continue;
+                }
+                int t = stop.Tick;
+                if (t > afterTick && t <= maxTickInclusive && t > m_lastTriggeredStopTick)
+                {
+                    if (best < 0 || t < best)
+                    {
+                        best = t;
+                    }
+                }
+            }
+            return best;
+        }
+
+        private double ResolveStopMsAtTickLocked(int tick)
+        {
+            var stops = m_playerData?.Stops;
+            if (stops == null || stops.Count == 0)
+            {
+                return 0.0;
+            }
+
+            double totalMs = 0.0;
+            for (int i = 0; i < stops.Count; i++)
+            {
+                ChartStopEvent stop = stops[i];
+                if (stop != null && stop.HasPositiveDuration && stop.Tick == tick)
+                {
+                    double ms = stop.ResolveDurationMs(m_curTempo);
+                    if (ms > 0.0 && !double.IsNaN(ms) && !double.IsInfinity(ms))
+                    {
+                        totalMs += ms;
+                    }
+                }
+            }
+            return totalMs;
         }
 
         private int FindNextTempoTick(int afterTick, int maxTickInclusive)
@@ -470,6 +592,14 @@ namespace DJMaxEditor.DJMax
             }
 
             elapsedMs += (m_curTick - lastTick) * m_period;
+
+            // Include durations of any stops strictly before m_curTick using the exact
+            // tempo active at each stop tick so audio seek offsets & BGA stay aligned.
+            if (m_playerData.Stops != null && m_playerData.Stops.Count > 0 && m_curTick > 0)
+            {
+                var timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(m_playerData);
+                elapsedMs = timeMap.TickToMs(m_curTick);
+            }
 
             // Pre-apply any tempo event sitting exactly at m_curTick without advancing
             // m_curEventIdx, so the very first Update() step uses the right period

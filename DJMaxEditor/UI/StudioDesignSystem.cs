@@ -21,9 +21,15 @@ namespace DJMaxEditor.UI
         public static readonly Color SignalAmber = Color.FromArgb(0xFF, 0xCB, 0x5C);
         public static readonly Color FaultRed = Color.FromArgb(0xFF, 0x5F, 0x73);
         public static readonly Color Frost = Color.FromArgb(0xEA, 0xF2, 0xFF);
+        public static readonly Color Silver = Color.FromArgb(0xC6, 0xD4, 0xE6);
         public static readonly Color Muted = Color.FromArgb(0x91, 0xA2, 0xBA);
         public static readonly Color Selected = Color.FromArgb(0x25, 0x50, 0x73);
         public static readonly Color Disabled = Color.FromArgb(0x5E, 0x6B, 0x7D);
+
+        public static Color WithAlpha(Color color, int alpha)
+        {
+            return Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), color);
+        }
 
         public const int BaseDpi = 96;
 
@@ -50,7 +56,7 @@ namespace DJMaxEditor.UI
         public static Font DisplayFont(float size, FontStyle style = FontStyle.Bold)
         {
             return CreateFallbackFont(
-                new[] { "Bahnschrift SemiCondensed", "Bahnschrift", "Segoe UI Semibold" },
+                new[] { "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Semibold", "Segoe UI" },
                 size,
                 style);
         }
@@ -58,7 +64,7 @@ namespace DJMaxEditor.UI
         public static Font BodyFont(float size = 9f, FontStyle style = FontStyle.Regular)
         {
             return CreateFallbackFont(
-                new[] { "Segoe UI Variable Text", "Segoe UI" },
+                new[] { "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI" },
                 size,
                 style);
         }
@@ -75,7 +81,7 @@ namespace DJMaxEditor.UI
                 AutoSize = false,
                 BackColor = Lift,
                 FlatStyle = FlatStyle.Flat,
-                Font = BodyFont(8.5f, FontStyle.Bold),
+                Font = BodyFont(8.75f, FontStyle.Regular),
                 ForeColor = Frost,
                 Height = 28,
                 Margin = new Padding(3, 4, 3, 4),
@@ -87,6 +93,16 @@ namespace DJMaxEditor.UI
             button.FlatAppearance.MouseOverBackColor = Hover;
             button.FlatAppearance.MouseDownBackColor = Selected;
             return button;
+        }
+
+        public static void RefreshDeckButton(Button button)
+        {
+            if (button == null) return;
+            button.BackColor = Lift;
+            button.ForeColor = Frost;
+            button.FlatAppearance.BorderColor = Border;
+            button.FlatAppearance.MouseOverBackColor = Hover;
+            button.FlatAppearance.MouseDownBackColor = Selected;
         }
 
         private static Font CreateFallbackFont(

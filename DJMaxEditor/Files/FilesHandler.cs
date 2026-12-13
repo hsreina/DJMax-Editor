@@ -24,6 +24,22 @@ namespace DJMaxEditor.Files
                 $"{x.GetDescription()}|{String.Join(";", ExtensionsOf(x).Select(ext => "*." + ext))}"));
         }
 
+        public string GetOpenFilter(string allSupportedLabel = "All Supported Charts")
+        {
+            string[] allPatterns = _handlers
+                .SelectMany(ExtensionsOf)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(ext => "*." + ext)
+                .ToArray();
+            string perFormat = GetFilter();
+            if (allPatterns.Length == 0)
+            {
+                return perFormat;
+            }
+            string allEntry = $"{allSupportedLabel}|{String.Join(";", allPatterns)}";
+            return string.IsNullOrEmpty(perFormat) ? allEntry : allEntry + "|" + perFormat;
+        }
+
         public string GetDefaultExtension()
         {
             var firstEntry = _handlers.FirstOrDefault();

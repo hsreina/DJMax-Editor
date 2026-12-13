@@ -31,6 +31,48 @@ namespace DJMaxEditor.Editor
             get { return _items.Count; }
         }
 
+        public bool Contains(EventData item)
+        {
+            if (item == null) return false;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (object.ReferenceEquals(_items[i], item)) return true;
+            }
+            return false;
+        }
+
+        public void Add(EventData item)
+        {
+            if (item == null || Contains(item)) return;
+            _items.Add(item);
+            OnSelectionChanged();
+        }
+
+        public bool Remove(EventData item)
+        {
+            if (item == null) return false;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (object.ReferenceEquals(_items[i], item))
+                {
+                    _items.RemoveAt(i);
+                    OnSelectionChanged();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void Toggle(EventData item)
+        {
+            if (item == null) return;
+            if (!Remove(item))
+            {
+                _items.Add(item);
+                OnSelectionChanged();
+            }
+        }
+
         public void Replace(IEnumerable<EventData> events)
         {
             var replacement = new List<EventData>();

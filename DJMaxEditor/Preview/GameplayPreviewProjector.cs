@@ -3,13 +3,16 @@ using System.Collections.Generic;
 using System.Linq;
 using DJMaxEditor.DJMax;
 using DJMaxEditor.Files.FormatDetection;
+using DJMaxEditor.Modes;
 
 namespace DJMaxEditor.Preview
 {
     public enum GameplayPreviewProfile
     {
         Generic,
-        Technika
+        Technika,
+        Vsrg,
+        Cyclon
     }
 
     public enum GameplayPreviewNoteKind
@@ -83,6 +86,14 @@ namespace DJMaxEditor.Preview
             if (format == ChartFormat.PtffDecrypted ||
                 format == ChartFormat.PtffEncryptedTechnika)
             {
+                if (VsrgModeResolver.IsTrilogyPtffChart(model))
+                {
+                    return new GameplayPreviewProfileSuggestion(
+                        GameplayPreviewProfile.Vsrg,
+                        false,
+                        "DJMax Trilogy PTFF chart uses the vertical VSRG playfield.");
+                }
+
                 return new GameplayPreviewProfileSuggestion(
                     GameplayPreviewProfile.Technika,
                     true,
@@ -91,12 +102,36 @@ namespace DJMaxEditor.Preview
 
             if (format == ChartFormat.TrailerRespectV)
             {
+                if (VsrgModeResolver.IsRespectVVsrgChart(model))
+                {
+                    return new GameplayPreviewProfileSuggestion(
+                        GameplayPreviewProfile.Vsrg,
+                        false,
+                        "DJMax Respect V chart uses the vertical VSRG playfield.");
+                }
+
                 // .bytes Technika Q trailer data speaks the same note vocabulary as PTFF,
                 // so it renders directly on the TECHNIKA playfield - no confirmation.
                 return new GameplayPreviewProfileSuggestion(
                     GameplayPreviewProfile.Technika,
                     false,
                     "Technika Q trailer data uses the TECHNIKA projection.");
+            }
+
+            if (format == ChartFormat.BmsClassic && VsrgModeResolver.IsBmsVsrgChart(model))
+            {
+                return new GameplayPreviewProfileSuggestion(
+                    GameplayPreviewProfile.Vsrg,
+                    false,
+                    "BMS chart uses the vertical VSRG playfield (EZ2ON / BMS layout).");
+            }
+
+            if (format == ChartFormat.Ez2OnEzff)
+            {
+                return new GameplayPreviewProfileSuggestion(
+                    GameplayPreviewProfile.Vsrg,
+                    false,
+                    "EZ2ON native EZFF chart uses the vertical VSRG playfield.");
             }
 
             if (format == ChartFormat.TechmaniaTrack)
@@ -108,6 +143,14 @@ namespace DJMaxEditor.Preview
                     GameplayPreviewProfile.Technika,
                     false,
                     "TECHMANIA track.tech uses the TECHNIKA projection.");
+            }
+
+            if (format == ChartFormat.CyclonXml)
+            {
+                return new GameplayPreviewProfileSuggestion(
+                    GameplayPreviewProfile.Cyclon,
+                    false,
+                    "BEATCRAFT CYCLON XML chart uses the circular 12-spoke cabinet playfield.");
             }
 
             return new GameplayPreviewProfileSuggestion(
@@ -621,9 +664,46 @@ namespace DJMaxEditor.Preview
             TechnikaScrollDirection scrollDirection)
         {
             if (model == null) throw new ArgumentNullException("model");
-            return profile == GameplayPreviewProfile.Technika
-                ? ProjectTechnika(model, scrollDirection)
-                : ProjectGeneric(model);
+            if (profile == GameplayPreviewProfile.Technika)
+            {
+                return ProjectTechnika(model, scrollDirection);
+            }
+            if (profile == GameplayPreviewProfile.Vsrg)
+            {
+                return ProjectVsrg(model);
+            }
+            if (profile == GameplayPreviewProfile.Cyclon)
+            {
+                return ProjectCyclon(model);
+            }
+            return ProjectGeneric(model);
+        }
+
+        private static GameplayPreviewProjection ProjectCyclon(PlayerData model)
+        {
+            return new GameplayPreviewProjection(
+                GameplayPreviewProfile.Cyclon,
+                "BEATCRAFT CYCLON  |  12-SPOKE WHEEL",
+                12,
+                model.TickPerMinute,
+                DefaultBeatsPerScan,
+                model.Tempo,
+                new List<ProjectedGameplayNote>(),
+                new List<string>());
+        }
+
+        private static GameplayPreviewProjection ProjectVsrg(PlayerData model)
+        {
+            VsrgModeProfile mode = VsrgModeResolver.Resolve(model);
+            return new GameplayPreviewProjection(
+                GameplayPreviewProfile.Vsrg,
+                mode.DisplayName,
+                mode.VisualColumnCount,
+                model.TickPerMinute,
+                DefaultBeatsPerScan,
+                model.Tempo,
+                new List<ProjectedGameplayNote>(),
+                new List<string>());
         }
 
         private static GameplayPreviewProjection ProjectTechnika(

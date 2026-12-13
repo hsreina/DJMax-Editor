@@ -11,8 +11,9 @@ namespace DJMaxEditor.Files.FormatDetection
     /// </summary>
     public static class ChartFormatDetector
     {
-        // "PTFF" and "EZTR" as their on-disk little-endian byte sequences.
+        // "PTFF", "EZFF", and "EZTR" as their on-disk little-endian byte sequences.
         private static readonly byte[] PtffMagic = { 0x50, 0x54, 0x46, 0x46 }; // 'P','T','F','F'
+        private static readonly byte[] EzffMagic = { 0x45, 0x5A, 0x46, 0x46 }; // 'E','Z','F','F'
         private static readonly byte[] EztrMagic = { 0x45, 0x5A, 0x54, 0x52 }; // 'E','Z','T','R' == 0x52545A45 LE
 
         // Trailer layout: sign(4) num(4) pos(4) = 12-byte header; trailer at EOF is 26 bytes.
@@ -44,6 +45,11 @@ namespace DJMaxEditor.Files.FormatDetection
                 return ClassifyPtff(data);
             }
 
+            if (StartsWith(data, EzffMagic))
+            {
+                return ClassifyEzff(data);
+            }
+
             if (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0)
             {
                 return ClassifyTrailer(data);
@@ -72,11 +78,67 @@ namespace DJMaxEditor.Files.FormatDetection
                     false, false, techEvidence);
             }
 
-            // (5) Nothing matched.
+            // (5) EZ2ON / EZ2DJ companion .ezi keysound index ("<id> <flags> <audioFile>").
+            string eziEvidence;
+            if (LooksLikeEzffEzi(data, extensionHint, out eziEvidence))
+            {
+                return new FormatDetectionResult(ChartFormat.Ez2OnEzff, DetectionConfidence.High,
+                    false, false, eziEvidence);
+            }
+
+            // (6) Nothing matched.
             var hint = string.IsNullOrEmpty(extensionHint) ? "" : $"; extension '{extensionHint}'";
             return new FormatDetectionResult(ChartFormat.Unknown, DetectionConfidence.None,
                 false, false, $"first bytes {Hex(data, 0, 8)}{hint}",
-                "File does not match PTFF, encrypted Technika, Technika Q trailer, classic BMS, TECHMANIA JSON, or XML.");
+                "File does not match PTFF, encrypted Technika, Technika Q trailer, EZ2ON EZFF (.ez/.ezi), classic BMS, TECHMANIA JSON, or XML.");
+        }
+
+        private static FormatDetectionResult ClassifyEzff(byte[] data)
+        {
+            const int headerSize = 150; // 0x96: EZFF(4) + ver(2) + title(128) + res/bpm/tcnt(8) + reserved(8)
+            if (data.Length < headerSize)
+            {
+                return new FormatDetectionResult(ChartFormat.Malformed, DetectionConfidence.Low,
+                    false, false, $"EZFF magic, length {data.Length}",
+                    "EZFF header is truncated (expected at least 150 bytes).", 0);
+            }
+
+            byte major = data[4];
+            byte minor = data[5];
+            if (major != 0 || (minor != 7 && minor != 8))
+            {
+                return new FormatDetectionResult(ChartFormat.Malformed, DetectionConfidence.Low,
+                    false, false, $"EZFF v{major}.{minor}",
+                    $"Unsupported EZFF version {major}.{minor} (expected 0.7 or 0.8).", 4);
+            }
+
+            ushort trackCount = BitConverter.ToUInt16(data, 0x8C);
+            if (trackCount == 0 || trackCount > 64)
+            {
+                return new FormatDetectionResult(ChartFormat.Malformed, DetectionConfidence.Low,
+                    false, false, $"EZFF v{major}.{minor}, trackCount={trackCount}",
+                    $"EZFF trackCount {trackCount} is outside 1..64.", 0x8C);
+            }
+
+            if (data.Length < headerSize + 4 || !MatchesAt(data, headerSize, EztrMagic))
+            {
+                return new FormatDetectionResult(ChartFormat.Malformed, DetectionConfidence.Low,
+                    false, false, $"EZFF v{major}.{minor}, missing EZTR at 0x{headerSize:X}",
+                    "EZFF file is missing the first EZTR track block after its header.", headerSize);
+            }
+
+            return new FormatDetectionResult(ChartFormat.Ez2OnEzff, DetectionConfidence.High,
+                false, false, $"EZFF v{major}.{minor} + EZTR @0x{headerSize:X}, tracks={trackCount}");
+        }
+
+        private static bool MatchesAt(byte[] data, int offset, byte[] magic)
+        {
+            if (offset < 0 || offset + magic.Length > data.Length) return false;
+            for (int i = 0; i < magic.Length; i++)
+            {
+                if (data[offset + i] != magic[i]) return false;
+            }
+            return true;
         }
 
         private static bool LooksLikeClassicBms(byte[] data, out string evidence)
@@ -147,6 +209,107 @@ namespace DJMaxEditor.Files.FormatDetection
         private static bool IsBase36(char c)
         {
             return IsAsciiDigit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        }
+
+        private static bool LooksLikeEzffEzi(byte[] d, string extensionHint, out string evidence)
+        {
+            evidence = null;
+            int limit = Math.Min(d.Length, 1024 * 1024);
+            int start = (limit >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) ? 3 : 0;
+            for (int i = start; i < limit; i++)
+            {
+                byte b = d[i];
+                if (b == 0 || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D))
+                {
+                    return false;
+                }
+            }
+
+            string text = System.Text.Encoding.ASCII.GetString(d, start, limit - start)
+                .Replace("\r\n", "\n").Replace('\r', '\n');
+            bool isEziExt = string.Equals(extensionHint, ".ezi", StringComparison.OrdinalIgnoreCase);
+
+            int validLines = 0;
+            int audioExtLines = 0;
+            int checkedDataLines = 0;
+            foreach (string raw in text.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == ';' || line[0] == '#') continue;
+
+                checkedDataLines++;
+                if (!IsValidEziEntryLine(line, out bool hasAudioExt))
+                {
+                    return false;
+                }
+                validLines++;
+                if (hasAudioExt)
+                {
+                    audioExtLines++;
+                }
+                if (checkedDataLines >= 64 && audioExtLines > 0)
+                {
+                    break;
+                }
+            }
+
+            if (validLines == 0)
+            {
+                return false;
+            }
+            if (audioExtLines == 0 && !isEziExt)
+            {
+                return false;
+            }
+
+            evidence = $"EZ2ON .ezi keysound index ({validLines}+ entries)";
+            return true;
+        }
+
+        private static bool IsValidEziEntryLine(string line, out bool hasAudioExt)
+        {
+            hasAudioExt = false;
+            int sp1 = 0;
+            while (sp1 < line.Length && !char.IsWhiteSpace(line[sp1])) sp1++;
+            if (sp1 <= 0) return false;
+
+            int start2 = sp1;
+            while (start2 < line.Length && char.IsWhiteSpace(line[start2])) start2++;
+            if (start2 >= line.Length) return false;
+
+            int sp2 = start2;
+            while (sp2 < line.Length && !char.IsWhiteSpace(line[sp2])) sp2++;
+            if (sp2 <= start2) return false;
+
+            int start3 = sp2;
+            while (start3 < line.Length && char.IsWhiteSpace(line[start3])) start3++;
+            if (start3 >= line.Length) return false;
+
+            if (!int.TryParse(line.Substring(0, sp1), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int id) ||
+                id < 0 || id > ushort.MaxValue)
+            {
+                return false;
+            }
+
+            if (!int.TryParse(line.Substring(start2, sp2 - start2), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+
+            string name = line.Substring(start3).Trim();
+            if (name.Length == 0) return false;
+
+            hasAudioExt =
+                name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".flac", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".wma", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".aiff", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
+            return true;
         }
 
         private static FormatDetectionResult ClassifyPtff(byte[] data)
