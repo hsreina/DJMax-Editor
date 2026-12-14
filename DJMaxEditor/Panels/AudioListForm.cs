@@ -213,32 +213,42 @@ namespace DJMaxEditor
             SoundList.DataSource = instruments;
         }
 
+        public bool IsFiltering { get; private set; }
+
         private void ApplySearchFilter()
         {
             if (_allInstruments == null)
             {
                 return;
             }
-            string query = (_searchBox?.Text ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(query))
+            IsFiltering = true;
+            try
             {
-                SoundList.DataSource = _allInstruments;
-                return;
-            }
-
-            var filtered = new List<InstrumentData>();
-            for (int i = 0; i < _allInstruments.Count; i++)
-            {
-                InstrumentData item = _allInstruments[i];
-                if (item == null) continue;
-                bool matchNum = item.InsNum.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchName = item.Name != null && item.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
-                if (matchNum || matchName)
+                string query = (_searchBox?.Text ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(query))
                 {
-                    filtered.Add(item);
+                    SoundList.DataSource = _allInstruments;
+                    return;
                 }
+
+                var filtered = new List<InstrumentData>();
+                for (int i = 0; i < _allInstruments.Count; i++)
+                {
+                    InstrumentData item = _allInstruments[i];
+                    if (item == null) continue;
+                    bool matchNum = item.InsNum.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool matchName = item.Name != null && item.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (matchNum || matchName)
+                    {
+                        filtered.Add(item);
+                    }
+                }
+                SoundList.DataSource = new BindingList<InstrumentData>(filtered);
             }
-            SoundList.DataSource = new BindingList<InstrumentData>(filtered);
+            finally
+            {
+                IsFiltering = false;
+            }
         }
 
         private void OnLanguageChanged(object sender, EventArgs e)

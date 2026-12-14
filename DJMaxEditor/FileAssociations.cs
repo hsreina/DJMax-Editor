@@ -21,9 +21,10 @@ namespace DJMaxEditor
             { ".pt", ".bytes", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech", ".ez", ".ezi" };
 
         // Chart extensions that receive a default ProgID redirect under HKCU\Software\Classes.
-        // Generic binary extension (.bytes) stays OpenWith-only via SupportedTypes/OpenWithProgids.
+        // Generic extensions (.bytes, .xml) stay OpenWith-only via SupportedTypes/OpenWithProgids
+        // so we never hijack Windows' default handler for unrelated binary or XML files.
         internal static readonly string[] DedicatedDefaultExtensions =
-            { ".pt", ".xml", ".bms", ".bme", ".bml", ".pms", ".tech", ".ez", ".ezi" };
+            { ".pt", ".bms", ".bme", ".bml", ".pms", ".tech", ".ez", ".ezi" };
 
         public static void EnsureRegistered()
         {
@@ -136,7 +137,7 @@ namespace DJMaxEditor
 
                 if (changed)
                 {
-                    Diagnostics.DiagnosticLog.Write("fileassoc", "associations refreshed for " + exe);
+                    Diagnostics.DiagnosticLog.Write("fileassoc", "associations refreshed for " + exeName);
                     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero);
                 }
             }

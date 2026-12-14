@@ -28,9 +28,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="..\DJMaxEditor\libs\fmod\fmod.dll"
-          Link="libs\fmod\fmod.dll"
-          CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\DJMaxEditor\libs\fmod\fmodex.dll"
           Link="libs\fmod\fmodex.dll"
           CopyToOutputDirectory="PreserveNewest" />

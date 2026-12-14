@@ -240,8 +240,8 @@ namespace DJMaxEditor.Tests
             {
                 AssertTrue(Array.IndexOf(FileAssociations.SupportedExtensions, ".xml") >= 0,
                     "FileAssociations.SupportedExtensions must include .xml");
-                AssertTrue(Array.IndexOf(FileAssociations.DedicatedDefaultExtensions, ".xml") >= 0,
-                    "FileAssociations.DedicatedDefaultExtensions must include .xml");
+                AssertTrue(Array.IndexOf(FileAssociations.DedicatedDefaultExtensions, ".xml") < 0,
+                    "FileAssociations.DedicatedDefaultExtensions must not hijack generic .xml files");
 
                 var loader = new LoadHandler();
                 loader.Register(new PTOpenFile());

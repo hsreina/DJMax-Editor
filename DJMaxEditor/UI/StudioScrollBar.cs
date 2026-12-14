@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -21,12 +22,28 @@ namespace DJMaxEditor.UI
         private bool _dragging;
         private int _dragStartMouse;
         private int _dragStartValue;
+        private long _lastPaintTicks;
         private readonly Pen _borderPen = new Pen(StudioDesignSystem.Border);
         private readonly SolidBrush _thumbNormalBrush = new SolidBrush(Color.FromArgb(44, 61, 88));
         private readonly SolidBrush _thumbHoverBrush = new SolidBrush(Color.FromArgb(66, 92, 130));
         private readonly SolidBrush _thumbDragBrush = new SolidBrush(StudioDesignSystem.PulseCyan);
 
         public event EventHandler ValueChanged;
+
+        internal bool IsDragging => _dragging;
+
+        internal double MillisecondsSinceLastPaint =>
+            _lastPaintTicks == 0
+                ? double.MaxValue
+                : (Stopwatch.GetTimestamp() - _lastPaintTicks) * 1000.0 / Stopwatch.Frequency;
+
+        internal void FlushIfStarved(double thresholdMs = 6.0)
+        {
+            if (!IsDisposed && IsHandleCreated && MillisecondsSinceLastPaint >= thresholdMs)
+            {
+                Update();
+            }
+        }
 
         protected override void Dispose(bool disposing)
         {
@@ -172,6 +189,7 @@ namespace DJMaxEditor.UI
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            _lastPaintTicks = Stopwatch.GetTimestamp();
             Graphics g = e.Graphics;
             g.Clear(StudioDesignSystem.Void);
 
@@ -278,6 +296,7 @@ namespace DJMaxEditor.UI
                 int nextValue = _dragStartValue + (int)Math.Round((double)deltaPx * maxScroll / travel);
                 nextValue = Math.Max(_minimum, Math.Min(MaxScrollableValue, nextValue));
                 SetValueCore(nextValue, true);
+                FlushIfStarved(6.0);
                 return;
             }
 
@@ -307,6 +326,16 @@ namespace DJMaxEditor.UI
             if (!_dragging && _hoverThumb)
             {
                 _hoverThumb = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (_dragging && !Capture)
+            {
+                _dragging = false;
                 Invalidate();
             }
         }

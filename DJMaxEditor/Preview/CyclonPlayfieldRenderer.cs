@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -59,9 +60,66 @@ namespace DJMaxEditor.Preview
         private readonly Pen _moveArcCenterPen = new Pen(Color.FromArgb(245, 255, 230, 232), 2.2f);
         private readonly ImageAttributes _alphaAttr = new ImageAttributes();
         private readonly ColorMatrix _alphaMatrix = new ColorMatrix();
+        private readonly PointF[] _alphaDestPts = new PointF[3];
+        private readonly StringFormat _hudRightFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Far,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        private readonly StringFormat _digitCenterFormat = new StringFormat { Alignment = StringAlignment.Center };
+        private readonly StringFormat _digitNearFormat = new StringFormat { Alignment = StringAlignment.Near };
+        private readonly Dictionary<int, SolidBrush> _fallbackBrushCache = new Dictionary<int, SolidBrush>(32);
+        private readonly Dictionary<long, Pen> _fallbackPenCache = new Dictionary<long, Pen>(32);
+        private readonly Dictionary<ScaledSpriteKey, Bitmap> _scaledSpriteCache = new Dictionary<ScaledSpriteKey, Bitmap>(96);
+        private const int MaxFallbackGdiEntries = 64;
+        private const int MaxScaledSpriteEntries = 96;
+        private long _cachedScore = -1;
+        private string _cachedScoreStr = "0000000";
+        private long _cachedMetaBpm = long.MinValue;
+        private int _cachedMetaSpeedIdx = -1;
+        private bool _cachedMetaMirror;
+        private string _cachedMetaStr = string.Empty;
         private Font _titleFont;
         private Font _metaFont;
         private float _cachedFontScale = -1f;
+
+        private struct ScaledSpriteKey : IEquatable<ScaledSpriteKey>
+        {
+            public readonly Bitmap Source;
+            public readonly int Width;
+            public readonly int Height;
+
+            public ScaledSpriteKey(Bitmap source, int width, int height)
+            {
+                Source = source;
+                Width = width;
+                Height = height;
+            }
+
+            public bool Equals(ScaledSpriteKey other)
+            {
+                return ReferenceEquals(Source, other.Source) &&
+                    Width == other.Width &&
+                    Height == other.Height;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is ScaledSpriteKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int hash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Source);
+                    hash = (hash * 397) ^ Width;
+                    hash = (hash * 397) ^ Height;
+                    return hash;
+                }
+            }
+        }
 
         public CyclonPlayfieldProjection Projection => _projection;
 
@@ -600,24 +658,32 @@ namespace DJMaxEditor.Preview
         private void DrawCornerHud(Graphics g, Rectangle stage, float scale, long score, double bpm)
         {
             // Top-left score digits using authentic NumScore sprite strip (700x64 = 10 digits x 70x64).
-            string scoreStr = score.ToString("D7");
+            if (score != _cachedScore)
+            {
+                _cachedScore = score;
+                _cachedScoreStr = score.ToString("D7");
+            }
             float digitH = 30f * scale;
-            DrawDigitStrip(g, CyclonHdAssets.NumScore, scoreStr, stage.X + 20f * scale, stage.Y + 46f * scale, digitH, 0.72f, alignCenter: false);
+            DrawDigitStrip(g, CyclonHdAssets.NumScore, _cachedScoreStr, stage.X + 20f * scale, stage.Y + 46f * scale, digitH, 0.72f, alignCenter: false);
 
             // Top-right compact chart title + BPM / Speed badge.
             if (stage.Width >= 260)
             {
                 string title = string.IsNullOrWhiteSpace(_songTitle) ? "BEATCRAFT CYCLON" : _songTitle;
-                string meta = Math.Round(bpm) + " BPM  •  " + ActiveSpeed.Label + (_mirror ? "  •  MIRROR" : string.Empty);
-                using (var fmt = new StringFormat { Alignment = StringAlignment.Far, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                long roundedBpm = (long)Math.Round(bpm);
+                if (roundedBpm != _cachedMetaBpm || _speedIndex != _cachedMetaSpeedIdx || _mirror != _cachedMetaMirror)
                 {
-                    float rx = stage.Right - 20f * scale;
-                    float maxW = Math.Max(80f, stage.Width * 0.34f);
-                    var titleRect = new RectangleF(rx - maxW, stage.Y + 14f * scale, maxW, 24f * scale);
-                    var metaRect = new RectangleF(rx - maxW, stage.Y + 38f * scale, maxW, 20f * scale);
-                    g.DrawString(title, _titleFont, _titleBrush, titleRect, fmt);
-                    g.DrawString(meta, _metaFont, _metaBrush, metaRect, fmt);
+                    _cachedMetaBpm = roundedBpm;
+                    _cachedMetaSpeedIdx = _speedIndex;
+                    _cachedMetaMirror = _mirror;
+                    _cachedMetaStr = roundedBpm + " BPM  •  " + ActiveSpeed.Label + (_mirror ? "  •  MIRROR" : string.Empty);
                 }
+                float rx = stage.Right - 20f * scale;
+                float maxW = Math.Max(80f, stage.Width * 0.34f);
+                var titleRect = new RectangleF(rx - maxW, stage.Y + 14f * scale, maxW, 24f * scale);
+                var metaRect = new RectangleF(rx - maxW, stage.Y + 38f * scale, maxW, 20f * scale);
+                g.DrawString(title, _titleFont, _titleBrush, titleRect, _hudRightFormat);
+                g.DrawString(_cachedMetaStr, _metaFont, _metaBrush, metaRect, _hudRightFormat);
             }
         }
 
@@ -897,10 +963,9 @@ namespace DJMaxEditor.Preview
                 }
                 else
                 {
-                    using (var pen = new Pen(Color.FromArgb((int)(200 * headAlpha), 48, 180, 255), beamW * 0.55f))
-                    {
-                        g.DrawLine(pen, -beamLen * 0.5f, 0f, beamLen * 0.5f, 0f);
-                    }
+                    g.DrawLine(
+                        GetFallbackPen(Color.FromArgb(QuantizeAlpha((int)(200 * headAlpha)), 48, 180, 255), beamW * 0.55f),
+                        -beamLen * 0.5f, 0f, beamLen * 0.5f, 0f);
                 }
                 g.Restore(st);
 
@@ -1170,10 +1235,8 @@ namespace DJMaxEditor.Preview
             }
             else
             {
-                using (var pen = new Pen(Color.FromArgb((int)(220 * alpha), 255, 92, 108), Math.Max(2f, 4f * scale)))
-                {
-                    g.DrawEllipse(pen, cx + ex * ringR - endSize * 0.4f, cy + ey * ringR - endSize * 0.4f, endSize * 0.8f, endSize * 0.8f);
-                }
+                Pen pen = GetFallbackPen(Color.FromArgb(QuantizeAlpha((int)(220 * alpha)), 255, 92, 108), Math.Max(2f, 4f * scale));
+                g.DrawEllipse(pen, cx + ex * ringR - endSize * 0.4f, cy + ey * ringR - endSize * 0.4f, endSize * 0.8f, endSize * 0.8f);
             }
         }
 
@@ -1220,11 +1283,9 @@ namespace DJMaxEditor.Preview
                 else
                 {
                     Color burstColor = cyanBurst ? Color.FromArgb(80, 220, 255) : Color.FromArgb(120, 255, 160);
-                    using (var pen = new Pen(Color.FromArgb((int)(220 * alpha), burstColor), Math.Max(2f, 6f * scale)))
-                    {
-                        float r = burstSize * 0.38f;
-                        g.DrawEllipse(pen, x - r, y - r, r * 2f, r * 2f);
-                    }
+                    Pen pen = GetFallbackPen(Color.FromArgb(QuantizeAlpha((int)(220 * alpha)), burstColor), Math.Max(2f, 6f * scale));
+                    float r = burstSize * 0.38f;
+                    g.DrawEllipse(pen, x - r, y - r, r * 2f, r * 2f);
                 }
             }
         }
@@ -1261,7 +1322,7 @@ namespace DJMaxEditor.Preview
                 }
                 else if (alpha >= 0.99f)
                 {
-                    g.DrawImage(noteSprite, x - size * 0.5f, y - size * 0.5f, size, size);
+                    DrawScaledBitmapOpaque(g, noteSprite, x - size * 0.5f, y - size * 0.5f, size, size);
                 }
                 else
                 {
@@ -1271,12 +1332,10 @@ namespace DJMaxEditor.Preview
             else
             {
                 float r = size * 0.44f;
-                using (var fill = new SolidBrush(Color.FromArgb((int)(230 * alpha), fallbackColor)))
-                using (var ring = new Pen(Color.FromArgb((int)(245 * alpha), Color.White), Math.Max(1.5f, size * 0.08f)))
-                {
-                    g.FillEllipse(fill, x - r, y - r, r * 2f, r * 2f);
-                    g.DrawEllipse(ring, x - r * 0.72f, y - r * 0.72f, r * 1.44f, r * 1.44f);
-                }
+                SolidBrush fill = GetFallbackBrush(Color.FromArgb(QuantizeAlpha((int)(230 * alpha)), fallbackColor));
+                Pen ring = GetFallbackPen(Color.FromArgb(QuantizeAlpha((int)(245 * alpha)), Color.White), Math.Max(1.5f, size * 0.08f));
+                g.FillEllipse(fill, x - r, y - r, r * 2f, r * 2f);
+                g.DrawEllipse(ring, x - r * 0.72f, y - r * 0.72f, r * 1.44f, r * 1.44f);
             }
         }
 
@@ -1324,10 +1383,7 @@ namespace DJMaxEditor.Preview
 
             if (strip == null)
             {
-                using (var fmt = new StringFormat { Alignment = alignCenter ? StringAlignment.Center : StringAlignment.Near })
-                {
-                    g.DrawString(digits, _titleFont, _titleBrush, x, y, fmt);
-                }
+                g.DrawString(digits, _titleFont, _titleBrush, x, y, alignCenter ? _digitCenterFormat : _digitNearFormat);
                 return;
             }
 
@@ -1353,6 +1409,96 @@ namespace DJMaxEditor.Preview
             }
         }
 
+        private static int QuantizeAlpha(int alpha)
+        {
+            int clamped = Math.Max(0, Math.Min(255, alpha));
+            return Math.Min(255, (clamped + 4) & ~7);
+        }
+
+        private SolidBrush GetFallbackBrush(Color color)
+        {
+            int key = color.ToArgb();
+            SolidBrush brush;
+            if (_fallbackBrushCache.TryGetValue(key, out brush))
+            {
+                return brush;
+            }
+            if (_fallbackBrushCache.Count >= MaxFallbackGdiEntries)
+            {
+                foreach (SolidBrush b in _fallbackBrushCache.Values) b.Dispose();
+                _fallbackBrushCache.Clear();
+            }
+            brush = new SolidBrush(color);
+            _fallbackBrushCache[key] = brush;
+            return brush;
+        }
+
+        private Pen GetFallbackPen(Color color, float width)
+        {
+            int widthQuarter = Math.Max(1, (int)Math.Round(width * 4f));
+            long key = ((long)(uint)color.ToArgb() << 16) | (uint)(widthQuarter & 0xFFFF);
+            Pen pen;
+            if (_fallbackPenCache.TryGetValue(key, out pen))
+            {
+                return pen;
+            }
+            if (_fallbackPenCache.Count >= MaxFallbackGdiEntries)
+            {
+                foreach (Pen p in _fallbackPenCache.Values) p.Dispose();
+                _fallbackPenCache.Clear();
+            }
+            pen = new Pen(color, widthQuarter / 4f);
+            _fallbackPenCache[key] = pen;
+            return pen;
+        }
+
+        private Bitmap GetOrCreateScaledSprite(Bitmap img, int targetW, int targetH)
+        {
+            if (img == null || targetW <= 0 || targetH <= 0 || targetW > 512 || targetH > 512)
+            {
+                return null;
+            }
+            // Bucket dimensions to 2px increments so approaching notes hit the cache frequently.
+            int bw = Math.Max(2, (targetW + 1) & ~1);
+            int bh = Math.Max(2, (targetH + 1) & ~1);
+            var key = new ScaledSpriteKey(img, bw, bh);
+            Bitmap cached;
+            if (_scaledSpriteCache.TryGetValue(key, out cached))
+            {
+                return cached;
+            }
+            if (_scaledSpriteCache.Count >= MaxScaledSpriteEntries)
+            {
+                foreach (Bitmap b in _scaledSpriteCache.Values) b.Dispose();
+                _scaledSpriteCache.Clear();
+            }
+            var scaled = new Bitmap(bw, bh, PixelFormat.Format32bppPArgb);
+            using (Graphics sg = Graphics.FromImage(scaled))
+            {
+                sg.CompositingMode = CompositingMode.SourceCopy;
+                sg.InterpolationMode = InterpolationMode.Bilinear;
+                sg.PixelOffsetMode = PixelOffsetMode.Half;
+                sg.DrawImage(img, 0, 0, bw, bh);
+            }
+            _scaledSpriteCache[key] = scaled;
+            return scaled;
+        }
+
+        private void DrawScaledBitmapOpaque(Graphics g, Bitmap img, float x, float y, float w, float h)
+        {
+            int tw = (int)Math.Round(w);
+            int th = (int)Math.Round(h);
+            Bitmap scaled = GetOrCreateScaledSprite(img, tw, th);
+            if (scaled != null)
+            {
+                g.DrawImageUnscaled(scaled, (int)Math.Round(x), (int)Math.Round(y));
+            }
+            else
+            {
+                g.DrawImage(img, x, y, w, h);
+            }
+        }
+
         private void DrawImageWithAlpha(
             Graphics g,
             Bitmap img,
@@ -1365,19 +1511,16 @@ namespace DJMaxEditor.Preview
             if (img == null || w < 1f || h < 1f || alpha <= 0.01f) return;
             if (alpha >= 0.995f)
             {
-                g.DrawImage(img, x, y, w, h);
+                DrawScaledBitmapOpaque(g, img, x, y, w, h);
                 return;
             }
 
             _alphaMatrix.Matrix33 = alpha;
             _alphaAttr.SetColorMatrix(_alphaMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-            var dest = new[]
-            {
-                new PointF(x, y),
-                new PointF(x + w, y),
-                new PointF(x, y + h)
-            };
-            g.DrawImage(img, dest, new RectangleF(0, 0, img.Width, img.Height), GraphicsUnit.Pixel, _alphaAttr);
+            _alphaDestPts[0] = new PointF(x, y);
+            _alphaDestPts[1] = new PointF(x + w, y);
+            _alphaDestPts[2] = new PointF(x, y + h);
+            g.DrawImage(img, _alphaDestPts, new RectangleF(0, 0, img.Width, img.Height), GraphicsUnit.Pixel, _alphaAttr);
         }
 
         private void DrawRotatedImageWithAlpha(
@@ -1451,6 +1594,15 @@ namespace DJMaxEditor.Preview
             _moveArcCorePen.Dispose();
             _moveArcCenterPen.Dispose();
             _alphaAttr.Dispose();
+            _hudRightFormat.Dispose();
+            _digitCenterFormat.Dispose();
+            _digitNearFormat.Dispose();
+            foreach (SolidBrush b in _fallbackBrushCache.Values) b.Dispose();
+            _fallbackBrushCache.Clear();
+            foreach (Pen p in _fallbackPenCache.Values) p.Dispose();
+            _fallbackPenCache.Clear();
+            foreach (Bitmap bmp in _scaledSpriteCache.Values) bmp.Dispose();
+            _scaledSpriteCache.Clear();
             _titleFont?.Dispose();
             _metaFont?.Dispose();
         }

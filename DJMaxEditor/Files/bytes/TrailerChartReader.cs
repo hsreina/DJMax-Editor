@@ -53,7 +53,8 @@ namespace DJMaxEditor.Files.bytes
 
             r.Seek(num);
             ushort insCnt = r.U16();
-            int trackCnt = r.U16() & 0xFF;
+            ushort trackCntRaw = r.U16();
+            int trackCnt = trackCntRaw & 0xFF;
             ushort tickPerMinute = r.U16();
             float tempo = r.F32();
             uint tick1 = r.U32();
@@ -63,14 +64,14 @@ namespace DJMaxEditor.Files.bytes
 
             if (insCnt > MaxInstruments)
                 throw new ChartLoadException(ChartLoadError.InvalidCount, $"Instrument count {insCnt} is implausible.", num);
-            if (trackCnt > MaxTracks)
-                throw new ChartLoadException(ChartLoadError.InvalidCount, $"Track count {trackCnt} is implausible.", num + 2);
+            if (trackCntRaw > MaxTracks)
+                throw new ChartLoadException(ChartLoadError.InvalidCount, $"Track count {trackCntRaw} is implausible.", num + 2);
 
             playerData.Encrypted = false; // trailer charts are plaintext
             playerData.Version = 1;
-            playerData.TrackDuration = playTime;
-            playerData.TickPerMinute = tickPerMinute;
-            playerData.Tempo = tempo;
+            playerData.TrackDuration = (float.IsNaN(playTime) || float.IsInfinity(playTime) || playTime < 0f) ? 0f : playTime;
+            playerData.TickPerMinute = tickPerMinute > 0 ? tickPerMinute : (ushort)192;
+            playerData.Tempo = (float.IsNaN(tempo) || float.IsInfinity(tempo) || tempo <= 0f) ? 120f : tempo;
             playerData.HeaderEndTick = endTick;
 
             // Instrument table begins at offset 8.
@@ -114,15 +115,17 @@ namespace DJMaxEditor.Files.bytes
                 stats.TracksRead++;
 
                 uint eventsCount = r.U32();
-                // Guard against runaway counts from malformed data before the per-read checks.
-                if ((long)eventsCount * EventStride > r.Available)
+                // Guard against runaway counts from malformed data and prevent reading past the trailer.
+                long maxBytesBeforeTrailer = Math.Max(0L, (long)num - r.Position);
+                if ((long)eventsCount * EventStride > Math.Min(r.Available, maxBytesBeforeTrailer))
                     throw new ChartLoadException(ChartLoadError.TruncatedTrack,
-                        $"Track '{trackName}' declares {eventsCount} events but the file is too short.", r.Position);
+                        $"Track '{trackName}' declares {eventsCount} events exceeding track data region before trailer.", r.Position);
 
                 var trackEvents = new System.Collections.Generic.List<EventData>((int)eventsCount);
                 for (uint index = 0; index < eventsCount; index++)
                 {
-                    uint tick = r.U32();
+                    uint rawTick = r.U32();
+                    int safeTick = rawTick > (uint)PlayerData.MaxSafeTick ? PlayerData.MaxSafeTick : (int)rawTick;
                     byte eventCode = r.U8();
 
                     switch (eventCode)
@@ -140,7 +143,7 @@ namespace DJMaxEditor.Files.bytes
                             trackEvents.Add(new EventData
                             {
                                 TrackId = trackIdx,
-                                Tick = (int)tick,
+                                Tick = safeTick,
                                 Attribute = attribute,
                                 Duration = duration,
                                 EventType = EventType.Note,
@@ -157,7 +160,7 @@ namespace DJMaxEditor.Files.bytes
                             trackEvents.Add(new EventData
                             {
                                 TrackId = trackIdx,
-                                Tick = (int)tick,
+                                Tick = safeTick,
                                 EventType = EventType.Volume,
                                 Volume = volume
                             });
@@ -167,13 +170,16 @@ namespace DJMaxEditor.Files.bytes
                         {
                             float tempo2 = r.F32();
                             r.Skip(4);
-                            trackEvents.Add(new EventData
+                            if (!float.IsNaN(tempo2) && !float.IsInfinity(tempo2) && tempo2 > 0f)
                             {
-                                TrackId = trackIdx,
-                                Tick = (int)tick,
-                                EventType = EventType.Tempo,
-                                Tempo = tempo2
-                            });
+                                trackEvents.Add(new EventData
+                                {
+                                    TrackId = trackIdx,
+                                    Tick = safeTick,
+                                    EventType = EventType.Tempo,
+                                    Tempo = tempo2
+                                });
+                            }
                             break;
                         }
                         case 4: // skip

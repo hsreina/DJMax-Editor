@@ -206,9 +206,32 @@ namespace DJMaxEditor
             Write(data, 0, data.Length);
         }
 
+        private void ZeroGapBeforeWrite()
+        {
+            if (_pos > _length)
+            {
+                EnsureCapacity(_pos);
+                Array.Clear(_array, _length, _pos - _length);
+            }
+        }
+
+        private void EnsureWriteRange(int byteCount)
+        {
+            long required = (long)_pos + byteCount;
+            if (required > int.MaxValue)
+            {
+                throw new IOException("Stream length exceeded maximum capacity.");
+            }
+            EnsureCapacity((int)required);
+            if (_pos > _length)
+            {
+                Array.Clear(_array, _length, _pos - _length);
+            }
+        }
+
         public override void WriteByte(byte b)
         {
-            EnsureCapacity(_pos + 1);
+            EnsureWriteRange(1);
             _array[_pos++] = b;
             if (_pos > _length)
             {
@@ -224,7 +247,7 @@ namespace DJMaxEditor
 
         public void WriteUShort(ushort u)
         {
-            EnsureCapacity(_pos + 2);
+            EnsureWriteRange(2);
             _array[_pos++] = (byte)u;
             _array[_pos++] = (byte)(u >> 8);
             if (_pos > _length)
@@ -235,7 +258,7 @@ namespace DJMaxEditor
 
         public void writeUInt(uint u)
         {
-            EnsureCapacity(_pos + 4);
+            EnsureWriteRange(4);
             _array[_pos++] = (byte)u;
             _array[_pos++] = (byte)(u >> 8);
             _array[_pos++] = (byte)(u >> 16);
@@ -253,7 +276,7 @@ namespace DJMaxEditor
 
         public void writeLong(long u)
         {
-            EnsureCapacity(_pos + 8);
+            EnsureWriteRange(8);
             _array[_pos++] = (byte)u;
             _array[_pos++] = (byte)(u >> 8);
             _array[_pos++] = (byte)(u >> 16);
@@ -303,7 +326,7 @@ namespace DJMaxEditor
             {
                 throw new ArgumentNullException(nameof(buffer));
             }
-            if (offset < 0 || count < 0 || offset + count > buffer.Length)
+            if (offset < 0 || count < 0 || offset > buffer.Length || count > buffer.Length - offset)
             {
                 throw new ArgumentOutOfRangeException(nameof(count));
             }
@@ -326,7 +349,7 @@ namespace DJMaxEditor
             {
                 throw new ArgumentNullException(nameof(buffer));
             }
-            if (offset < 0 || count < 0 || offset + count > buffer.Length)
+            if (offset < 0 || count < 0 || offset > buffer.Length || count > buffer.Length - offset)
             {
                 throw new ArgumentOutOfRangeException(nameof(count));
             }
@@ -335,13 +358,7 @@ namespace DJMaxEditor
                 return;
             }
 
-            long required = (long)_pos + count;
-            if (required > int.MaxValue)
-            {
-                throw new IOException("Stream length exceeded maximum capacity.");
-            }
-
-            EnsureCapacity((int)required);
+            EnsureWriteRange(count);
             Buffer.BlockCopy(buffer, offset, _array, _pos, count);
             _pos += count;
             if (_pos > _length)
@@ -361,6 +378,10 @@ namespace DJMaxEditor
             if (newLength > _length)
             {
                 Array.Clear(_array, _length, newLength - _length);
+            }
+            else if (newLength < _length)
+            {
+                Array.Clear(_array, newLength, _length - newLength);
             }
             _length = newLength;
             if (_pos > _length)

@@ -26,6 +26,17 @@ namespace DJMaxEditor.Panels
 
         private int _lastPreviewSize = -1;
 
+        internal void SetEventsRenderer(EventsRenderer eventsRenderer)
+        {
+            if (eventsRenderer == null || object.ReferenceEquals(m_eventsRenderer, eventsRenderer))
+            {
+                return;
+            }
+            m_eventsRenderer = eventsRenderer;
+            _lastPreviewSize = -1;
+            RebuildNotes();
+        }
+
         private NoteListContent CreateNoteFromEventData(string name, EventData eventData, int size)
         {
             NoteListContent basicNote = new NoteListContent();
@@ -34,15 +45,18 @@ namespace DJMaxEditor.Panels
 
             basicNote.NotePreview = new Bitmap(size, size);
 
-            using (var g = Graphics.FromImage(basicNote.NotePreview))
+            if (m_eventsRenderer != null)
             {
-                var gw = m_gw;
-                gw.UpdateGraphics(g);
+                using (var g = Graphics.FromImage(basicNote.NotePreview))
+                {
+                    var gw = m_gw;
+                    gw.UpdateGraphics(g);
 
-                float scale = 0.5f * size / _SupportSize.Y;
-                g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
-                m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
-                gw.UpdateGraphics(null);
+                    float scale = 0.5f * size / _SupportSize.Y;
+                    g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
+                    m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
+                    gw.UpdateGraphics(null);
+                }
             }
             basicNote.EventData = eventData;
 
@@ -148,7 +162,16 @@ namespace DJMaxEditor.Panels
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(ApplyLocale));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocale();
@@ -223,7 +246,9 @@ namespace DJMaxEditor.Panels
             if ((e.Button & MouseButtons.Left) == MouseButtons.Left) {
                 // If the mouse moves outside the rectangle, start the drag.
                 if (dragBoxFromMouseDown != Rectangle.Empty &&
-                !dragBoxFromMouseDown.Contains(e.X, e.Y)) {
+                !dragBoxFromMouseDown.Contains(e.X, e.Y) &&
+                rowIndexFromMouseDown >= 0 &&
+                rowIndexFromMouseDown < AvailableNotesList.Rows.Count) {
                     // Proceed with the drag and drop, passing in the list item.                    
                     DragDropEffects dropEffect = AvailableNotesList.DoDragDrop(
                           AvailableNotesList.Rows[rowIndexFromMouseDown],
@@ -257,7 +282,9 @@ namespace DJMaxEditor.Panels
 
         private void AvailableNotesList_DragOver(object sender, DragEventArgs e) 
         {
-            e.Effect = DragDropEffects.Move;
+            e.Effect = e.Data != null && e.Data.GetDataPresent(typeof(DataGridViewRow))
+                ? DragDropEffects.Move
+                : DragDropEffects.None;
         }
 
         private void AvailableNotesList_DragDrop(object sender, DragEventArgs e) 

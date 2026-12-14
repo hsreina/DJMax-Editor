@@ -11,6 +11,7 @@ namespace DJMaxEditor.Undo.Action
             Vel,
             Pan,
             Duration,
+            VirtualDuration,
             Tempo,
             Beat
         }
@@ -69,6 +70,9 @@ namespace DJMaxEditor.Undo.Action
                         break;
                     case EventPropertyKind.Duration:
                         change.Item.Duration = (ushort)value;
+                        break;
+                    case EventPropertyKind.VirtualDuration:
+                        change.Item.VirtualDuration = (ushort)value;
                         break;
                     case EventPropertyKind.Tempo:
                         change.Item.Tempo = value;

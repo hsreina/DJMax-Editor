@@ -1,5 +1,6 @@
 ﻿using DJMaxEditor.Controls.Editor.Renderers.Zones;
 using DJMaxEditor.Controls.Editor.Renderers.Zones.Cyclon;
+using DJMaxEditor.Controls.Editor.Renderers.Zones.Ez2On;
 using DJMaxEditor.Controls.Editor.Renderers.Zones.Null;
 using DJMaxEditor.Controls.Editor.Renderers.Zones.Respect;
 using DJMaxEditor.Controls.Editor.Renderers.Zones.Technika;
@@ -66,6 +67,10 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             m_zones.Add(new Respect5bZoneRenderer());
             m_zones.Add(new Respect6bZoneRenderer());
             m_zones.Add(new Respect8bZoneRenderer());
+            m_zones.Add(new Ez2On4kZoneRenderer());
+            m_zones.Add(new Ez2On5kZoneRenderer());
+            m_zones.Add(new Ez2On6kZoneRenderer());
+            m_zones.Add(new Ez2On8kZoneRenderer());
             m_zones.Add(new Trilogy4kZoneRenderer());
             m_zones.Add(new Trilogy5kZoneRenderer());
             m_zones.Add(new Trilogy6kZoneRenderer());
@@ -75,8 +80,8 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
         /// <summary>
         /// Resolves the best-fitting Lane Guide (zone overlay) theme name for an opened chart
-        /// based on format, track layout, and key count (Respect V 4B/5B/6B/8B, Technika,
-        /// Trilogy 4-8K, Cyclon, or Default for BMS/generic charts).
+        /// based on format, track layout, and key count (Respect V 4B/5B/6B/8B, EZ2ON 4K/5K/6K/8K,
+        /// Technika, Trilogy 4-8K, Cyclon, or Default for BMS/generic charts).
         /// </summary>
         public static string ResolveAutoZoneName(PlayerData model)
         {
@@ -98,6 +103,18 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             if (model.SourceFormat == ChartFormat.BmsClassic)
             {
                 return "Default";
+            }
+
+            if (model.SourceFormat == ChartFormat.Ez2OnEzff)
+            {
+                VsrgModeProfile profile = VsrgModeResolver.Resolve(model, VsrgGameStyle.Ez2OnReboot);
+                switch (profile.KeyCount)
+                {
+                    case 4: return "EZ2ON 4K";
+                    case 5: return "EZ2ON 5K";
+                    case 6: return "EZ2ON 6K";
+                    default: return "EZ2ON 8K";
+                }
             }
 
             if (VsrgModeResolver.IsRespectVVsrgChart(model))

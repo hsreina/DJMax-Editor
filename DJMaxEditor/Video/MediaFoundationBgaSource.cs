@@ -99,7 +99,7 @@ namespace DJMaxEditor.Video
         private const int SeekBackOffAttempts = 12;
 
         private SourceReader _reader;
-        private bool _platformHeld;
+        private int _platformHeld;
         private bool _disposed;
 
         private int _width;
@@ -114,6 +114,7 @@ namespace DJMaxEditor.Video
         private long _heldCoverStartTicks = NoTimestamp;
         private long _heldSpanTicks;
         private bool _endOfStream;
+        private bool _gopDecodeInProgress;
 
         public bool IsOpen
         {
@@ -153,26 +154,30 @@ namespace DJMaxEditor.Video
                 return false;
             }
 
-            Close();
+            CloseReaderOnly();
 
             if (string.IsNullOrWhiteSpace(path))
             {
                 error = "No video file specified.";
+                Close();
                 return false;
             }
 
             if (!System.IO.File.Exists(path))
             {
                 error = "File not found: " + path;
+                Close();
                 return false;
             }
 
-            if (!MediaFoundationRuntime.TryAcquire(out error))
+            if (System.Threading.Interlocked.CompareExchange(ref _platformHeld, 0, 0) == 0)
             {
-                return false;
+                if (!MediaFoundationRuntime.TryAcquire(out error))
+                {
+                    return false;
+                }
+                System.Threading.Interlocked.Exchange(ref _platformHeld, 1);
             }
-
-            _platformHeld = true;
 
             try
             {
@@ -219,6 +224,11 @@ namespace DJMaxEditor.Video
 
         public void Close()
         {
+            CloseCore(disposing: true);
+        }
+
+        private void CloseReaderOnly()
+        {
             if (_reader != null)
             {
                 try
@@ -243,10 +253,23 @@ namespace DJMaxEditor.Video
             _heldCoverStartTicks = NoTimestamp;
             _heldSpanTicks = 0;
             _endOfStream = false;
+            _gopDecodeInProgress = false;
+        }
 
-            if (_platformHeld)
+        private void CloseCore(bool disposing)
+        {
+            if (disposing)
             {
-                _platformHeld = false;
+                CloseReaderOnly();
+            }
+            else
+            {
+                // On GC finalizer thread: do not touch managed SharpDX wrappers or WinForms Logs.
+                _reader = null;
+            }
+
+            if (System.Threading.Interlocked.Exchange(ref _platformHeld, 0) == 1 && disposing)
+            {
                 MediaFoundationRuntime.Release();
             }
         }
@@ -277,13 +300,13 @@ namespace DJMaxEditor.Video
                 return;
             }
             _disposed = true;
-            Close();
+            CloseCore(disposing: true);
             GC.SuppressFinalize(this);
         }
 
         ~MediaFoundationBgaSource()
         {
-            Close();
+            CloseCore(disposing: false);
         }
 
         private void ConfigureStreams()
@@ -415,31 +438,67 @@ namespace DJMaxEditor.Video
                 return true;
             }
 
+            bool forwardJump = target - _readerTicks > ForwardSeekToleranceTicks;
+            // If the previous call hit MaxFramesToSkip inside a long GOP (>300 frames),
+            // keep decoding forward from _readerTicks instead of seeking backwards to the
+            // same earlier keyframe on every tick.
             bool seek = _readerTicks == NoTimestamp
                 || target < _heldCoverStartTicks
                 || (target < _readerTicks && !wantsHeldFrame)
-                || target - _readerTicks > ForwardSeekToleranceTicks
+                || (forwardJump && !_gopDecodeInProgress)
                 || wantsHeldFrame;
 
             if (seek)
             {
+                _gopDecodeInProgress = false;
                 SeekTo(target);
             }
 
             long lastSeen;
-            if (DecodeTo(target, destination, out lastSeen))
+            bool hitSkipBudget;
+            if (DecodeTo(target, destination, out lastSeen, out hitSkipBudget))
             {
+                _gopDecodeInProgress = hitSkipBudget;
                 return true;
             }
+            _gopDecodeInProgress = false;
 
             if (lastSeen != NoTimestamp && lastSeen < target)
             {
                 SeekTo(lastSeen);
                 long ignored;
-                if (DecodeTo(lastSeen, destination, out ignored))
+                bool ignoredBudget;
+                if (DecodeTo(lastSeen, destination, out ignored, out ignoredBudget))
                 {
                     _endOfStream = true;
                     return true;
+                }
+            }
+            else if (_endOfStream && _heldTicks == NoTimestamp && target > 0)
+            {
+                // Newly opened video parked past its final video frame PTS: step backwards
+                // to recover and hold the final decodable frame instead of showing black.
+                long probe = target;
+                for (int attempt = 0; attempt < 4 && probe > 0; attempt++)
+                {
+                    probe = attempt < 3 ? Math.Max(0L, probe - TimeSpan.TicksPerSecond * (1L << attempt)) : 0L;
+                    SeekTo(probe);
+                    long seen;
+                    bool ignoredBudget;
+                    if (DecodeTo(target, destination, out seen, out ignoredBudget))
+                    {
+                        _endOfStream = true;
+                        return true;
+                    }
+                    if (seen != NoTimestamp)
+                    {
+                        SeekTo(seen);
+                        if (DecodeTo(seen, destination, out _, out _))
+                        {
+                            _endOfStream = true;
+                            return true;
+                        }
+                    }
                 }
             }
 
@@ -517,9 +576,10 @@ namespace DJMaxEditor.Video
             }
         }
 
-        private bool DecodeTo(long target, BgaFrameBuffer destination, out long lastSeen)
+        private bool DecodeTo(long target, BgaFrameBuffer destination, out long lastSeen, out bool hitSkipBudget)
         {
             lastSeen = NoTimestamp;
+            hitSkipBudget = false;
 
             for (int skipped = 0; skipped < MaxFramesToSkip && !_endOfStream; skipped++)
             {
@@ -556,6 +616,10 @@ namespace DJMaxEditor.Video
                     if (stillEarly && skipped + 1 < MaxFramesToSkip)
                     {
                         continue;
+                    }
+                    if (stillEarly)
+                    {
+                        hitSkipBudget = true;
                     }
 
                     if (!CopyFrame(sample, destination))

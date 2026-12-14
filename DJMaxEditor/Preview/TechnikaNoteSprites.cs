@@ -1506,7 +1506,9 @@ namespace DJMaxEditor.Preview
                 Bitmap sheet = LoadBitmap(name);
                 if (sheet != null)
                 {
-                    sprite = TechnikaNoteSprite.Slice(sheet);
+                    // ResourceManager.GetObject allocates a fresh Bitmap per getter call;
+                    // hand ownership to Slice so the source sheet is disposed after cloning frames.
+                    sprite = TechnikaNoteSprite.Slice(sheet, ownsSource: true);
                 }
             }
 

@@ -93,6 +93,38 @@ namespace DJMaxEditor
             return mutex;
         }
 
+        private static SecurityIdentifier GetCurrentUserSid()
+        {
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    return identity?.User;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsPipeOwnedByCurrentUser(NamedPipeClientStream client, SecurityIdentifier currentUserSid)
+        {
+            if (currentUserSid == null)
+            {
+                return false;
+            }
+            try
+            {
+                IdentityReference owner = client.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+                return owner != null && owner.Equals(currentUserSid);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         // Payload is newline-separated absolute paths (Windows paths cannot contain newlines);
         // an empty payload means "just bring the running window to the front".
         public static bool TrySendToFirstInstance(string[] paths, int timeoutMs)
@@ -106,15 +138,33 @@ namespace DJMaxEditor
                 return false;
             }
 
+            SecurityIdentifier currentUserSid = GetCurrentUserSid();
+            if (currentUserSid == null)
+            {
+                return false;
+            }
+
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
             for (;;)
             {
                 try
                 {
-                    using (var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
+                    using (var client = new NamedPipeClientStream(
+                        ".",
+                        PipeName,
+                        PipeAccessRights.Write | PipeAccessRights.ReadPermissions,
+                        PipeOptions.None,
+                        TokenImpersonationLevel.None,
+                        HandleInheritability.None))
                     {
                         int remaining = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
                         client.Connect(remaining);
+                        if (!IsPipeOwnedByCurrentUser(client, currentUserSid))
+                        {
+                            Diagnostics.DiagnosticLog.Write("singleinstance.security",
+                                "Refused to send file arguments to a named pipe not owned by the current user.");
+                            return false;
+                        }
                         client.Write(bytes, 0, bytes.Length);
                         client.Flush();
                         try
@@ -183,64 +233,95 @@ namespace DJMaxEditor
                 }
                 _stop = true;
                 try { _stopCts.Cancel(); } catch { }
-                try { _stopCts.Dispose(); } catch { }
+                Thread t = _thread;
+                bool joined = t == null || ReferenceEquals(t, Thread.CurrentThread) || t.Join(500);
+                if (joined)
+                {
+                    try { _stopCts.Dispose(); } catch { }
+                }
             }
 
             private void Run()
             {
                 PipeSecurity security = CreateCurrentUserPipeSecurity();
-                CancellationToken stopToken = _stopCts.Token;
-
-                while (!_stop && !stopToken.IsCancellationRequested)
+                if (security == null)
                 {
-                    try
+                    // Fail closed: never create a named pipe with a default permissive DACL.
+                    Diagnostics.DiagnosticLog.Write("singleinstance.security",
+                        "Skipped starting IPC pipe server because user-scoped PipeSecurity could not be created.");
+                    return;
+                }
+
+                CancellationToken stopToken;
+                try
+                {
+                    stopToken = _stopCts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                try
+                {
+                    while (!_stop && !stopToken.IsCancellationRequested)
                     {
-                        using (var pipe = new NamedPipeServerStream(
-                            PipeName,
-                            PipeDirection.In,
-                            1,
-                            PipeTransmissionMode.Byte,
-                            PipeOptions.Asynchronous,
-                            4096,
-                            4096,
-                            security))
+                        try
                         {
-                            try
+                            using (var pipe = new NamedPipeServerStream(
+                                PipeName,
+                                PipeDirection.In,
+                                1,
+                                PipeTransmissionMode.Byte,
+                                PipeOptions.Asynchronous,
+                                4096,
+                                4096,
+                                security))
                             {
-                                pipe.WaitForConnectionAsync(stopToken).GetAwaiter().GetResult();
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                return;
-                            }
+                                try
+                                {
+                                    pipe.WaitForConnectionAsync(stopToken).GetAwaiter().GetResult();
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    return;
+                                }
 
-                            if (!TryReadPayload(pipe, stopToken, out string[] paths))
-                            {
-                                continue;
-                            }
+                                if (!TryReadPayload(pipe, stopToken, out string[] paths))
+                                {
+                                    continue;
+                                }
 
-                            try
-                            {
-                                _onFiles?.Invoke(paths);
-                            }
-                            catch (Exception ex)
-                            {
-                                Diagnostics.DiagnosticLog.Exception("singleinstance.callback", ex);
+                                try
+                                {
+                                    _onFiles?.Invoke(paths);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Diagnostics.DiagnosticLog.Exception("singleinstance.callback", ex);
+                                }
                             }
                         }
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (_stop || stopToken.IsCancellationRequested)
+                        catch (ObjectDisposedException)
                         {
                             return;
                         }
-                        Diagnostics.DiagnosticLog.Exception("singleinstance.server", ex);
-                        Thread.Sleep(PollIntervalMs);
+                        catch (Exception ex)
+                        {
+                            if (_stop || stopToken.IsCancellationRequested)
+                            {
+                                return;
+                            }
+                            Diagnostics.DiagnosticLog.Exception("singleinstance.server", ex);
+                            Thread.Sleep(PollIntervalMs);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (_stop)
+                    {
+                        try { _stopCts.Dispose(); } catch { }
                     }
                 }
             }
@@ -255,27 +336,42 @@ namespace DJMaxEditor
                 using (var ms = new MemoryStream())
                 {
                     readCts.CancelAfter(ReadTimeoutMs);
-                    var buffer = new byte[4096];
-                    try
+                    // On .NET Framework 4.8, NamedPipeServerStream.ReadAsync inherits Stream.ReadAsync
+                    // and ignores CancellationToken once an async read is pending. Closing the pipe on
+                    // cancellation reliably aborts a stalled client and prevents permanent IPC deadlock.
+                    using (readCts.Token.Register(() => { try { pipe.Close(); } catch { } }))
                     {
-                        int read;
-                        while ((read = pipe.ReadAsync(buffer, 0, buffer.Length, readCts.Token)
-                            .GetAwaiter().GetResult()) > 0)
+                        var buffer = new byte[4096];
+                        try
                         {
-                            if (ms.Length + read > MaxPayloadBytes)
+                            int read;
+                            while ((read = pipe.ReadAsync(buffer, 0, buffer.Length, readCts.Token)
+                                .GetAwaiter().GetResult()) > 0)
                             {
-                                Diagnostics.DiagnosticLog.Write("singleinstance.drop",
-                                    "Dropped oversized IPC payload.");
-                                return false;
+                                if (ms.Length + read > MaxPayloadBytes)
+                                {
+                                    Diagnostics.DiagnosticLog.Write("singleinstance.drop",
+                                        "Dropped oversized IPC payload.");
+                                    return false;
+                                }
+                                ms.Write(buffer, 0, read);
                             }
-                            ms.Write(buffer, 0, read);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return false;
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            return false;
+                        }
+                        catch (IOException)
+                        {
+                            return false;
                         }
                     }
-                    catch (OperationCanceledException)
-                    {
-                        return false;
-                    }
-                    catch (IOException)
+
+                    if (readCts.IsCancellationRequested)
                     {
                         return false;
                     }

@@ -8,46 +8,96 @@ using DJMaxEditor.Preview;
 namespace DJMaxEditor.Controls.Editor.Renderers.Events
 {
     /// <summary>
-    /// Shared single-active cache for unpacked DJMAX RESPECT V note skins used by the chart
-    /// editor (Vertical, Horizontal Timeline, and Notes palette). Keeps memory footprint
-    /// minimal by loading bitmaps lazily on selection and disposing superseded skins.
+    /// Shared bounded LRU cache for unpacked DJMAX RESPECT V / Trilogy note skins used by the chart
+    /// editor (Vertical, Horizontal Timeline, and Notes palette). Keeps active skins alive across
+    /// open tabs to prevent use-after-dispose crashes, memoizes failed loads to avoid per-note disk
+    /// reparsing, and clears <see cref="GraphicsWrapper"/> on eviction.
     /// </summary>
     internal static class RespectVEditorNoteSkinCache
     {
+        private const int MaxCachedSkins = 8;
+
         private static readonly object Sync = new object();
-        private static string _loadedId;
-        private static RespectVNoteSkin _loadedSkin;
+        private static readonly Dictionary<string, RespectVNoteSkin> LoadedSkins =
+            new Dictionary<string, RespectVNoteSkin>(StringComparer.OrdinalIgnoreCase);
+        private static readonly LinkedList<string> LruOrder = new LinkedList<string>();
+        private static readonly HashSet<string> FailedIds =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<RespectVNoteSkin> LiveSkinSet = new HashSet<RespectVNoteSkin>();
         private static readonly Dictionary<Bitmap, Bitmap> RotatedCache = new Dictionary<Bitmap, Bitmap>();
+
+        public static bool IsAlive(RespectVNoteSkin skin)
+        {
+            if (skin == null) return false;
+            lock (Sync)
+            {
+                return LiveSkinSet.Contains(skin);
+            }
+        }
 
         public static RespectVNoteSkin GetOrLoad(RespectVSkinDescriptor descriptor)
         {
-            if (descriptor == null || !descriptor.HasAssetDirectory)
+            if (descriptor == null || !descriptor.HasAssetDirectory || string.IsNullOrWhiteSpace(descriptor.Id))
             {
                 return null;
             }
             lock (Sync)
             {
-                if (_loadedSkin != null &&
-                    string.Equals(_loadedId, descriptor.Id, StringComparison.OrdinalIgnoreCase))
+                RespectVNoteSkin existing;
+                if (LoadedSkins.TryGetValue(descriptor.Id, out existing))
                 {
-                    return _loadedSkin;
+                    TouchLruUnlocked(descriptor.Id);
+                    return existing;
+                }
+                if (FailedIds.Contains(descriptor.Id))
+                {
+                    return null;
                 }
 
                 RespectVNoteSkin next = RespectVNoteSkin.Load(descriptor);
                 if (next == null)
                 {
+                    FailedIds.Add(descriptor.Id);
                     return null;
                 }
 
-                ClearRotatedCacheUnlocked();
-                if (_loadedSkin != null)
+                while (LoadedSkins.Count >= MaxCachedSkins && LruOrder.Last != null)
                 {
-                    _loadedSkin.Dispose();
+                    string oldestId = LruOrder.Last.Value;
+                    LruOrder.RemoveLast();
+                    RespectVNoteSkin evicted;
+                    if (LoadedSkins.TryGetValue(oldestId, out evicted))
+                    {
+                        LoadedSkins.Remove(oldestId);
+                        LiveSkinSet.Remove(evicted);
+                        ClearRotatedCacheUnlocked();
+                        GraphicsWrapper.ClearCache();
+                        evicted.Dispose();
+                    }
                 }
-                _loadedSkin = next;
-                _loadedId = descriptor.Id;
-                return _loadedSkin;
+
+                LoadedSkins[descriptor.Id] = next;
+                LiveSkinSet.Add(next);
+                LruOrder.AddFirst(descriptor.Id);
+                return next;
             }
+        }
+
+        private static void TouchLruUnlocked(string id)
+        {
+            for (LinkedListNode<string> node = LruOrder.First; node != null; node = node.Next)
+            {
+                if (string.Equals(node.Value, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (node != LruOrder.First)
+                    {
+                        LruOrder.Remove(node);
+                        LruOrder.AddFirst(node);
+                    }
+                    return;
+                }
+            }
+            LruOrder.AddFirst(id);
         }
 
         /// <summary>
@@ -77,12 +127,15 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
             lock (Sync)
             {
                 ClearRotatedCacheUnlocked();
-                if (_loadedSkin != null)
+                GraphicsWrapper.ClearCache();
+                foreach (RespectVNoteSkin skin in LoadedSkins.Values)
                 {
-                    _loadedSkin.Dispose();
-                    _loadedSkin = null;
+                    if (skin != null) skin.Dispose();
                 }
-                _loadedId = null;
+                LoadedSkins.Clear();
+                LruOrder.Clear();
+                LiveSkinSet.Clear();
+                FailedIds.Clear();
             }
         }
 

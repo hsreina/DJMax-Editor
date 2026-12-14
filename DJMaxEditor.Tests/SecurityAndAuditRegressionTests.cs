@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -1866,6 +1867,1587 @@ namespace DJMaxEditor.Tests
                         }
                     AssertTrue(diffs == 0,
                         $"Scrolled-off Track 0 label bled {diffs} pixels onto Track 1 label area!");
+                }
+            });
+
+            Test("Audit2_PtCodec_EncryptsPtV0ZeroInstrumentAndHighInsNumV1", () =>
+            {
+                // 1. PT v1 with first InsNum = 50 (> 10) must still encrypt properly and round-trip.
+                var modelV1 = new PlayerData { Version = 1, Tempo = 135f, TickPerMinute = 192 };
+                var inst50 = new InstrumentData { InsNum = 50, Name = "kick50.ogg" };
+                modelV1.Instruments.Add(inst50);
+                var tr = new TrackData(0) { TrackName = "T0" };
+                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 48, Instrument = inst50, Duration = 6 });
+                modelV1.Tracks.AddTrack(tr);
+
+                string tmpPt = Path.Combine(Path.GetTempPath(), "djme_ptv1_" + Guid.NewGuid().ToString("N") + ".pt");
+                try
+                {
+                    var saver = new PTSaveFile();
+                    AssertTrue(saver.Save(tmpPt, modelV1), "PTSaveFile must save PT v1");
+                    byte[] plain = File.ReadAllBytes(tmpPt);
+                    byte[] enc = PtCodec.Encrypt(plain);
+                    AssertTrue(!plain.SequenceEqual(enc), "PtCodec.Encrypt must transform PT v1 with InsNum=50");
+                    byte[] dec = PtCodec.Decrypt(enc);
+                    AssertTrue(plain.SequenceEqual(dec), "PtCodec.Decrypt must restore exact PT v1 bytes");
+                }
+                finally
+                {
+                    if (File.Exists(tmpPt)) File.Delete(tmpPt);
+                }
+
+                // 2. 0-instrument PT v1 (first body dword = "EZTR" > 10) must also encrypt & round-trip.
+                var modelZeroIns = new PlayerData { Version = 1, Tempo = 120f, TickPerMinute = 192 };
+                modelZeroIns.Tracks.AddTrack(new TrackData(0) { TrackName = "T0" });
+                string tmpZero = Path.Combine(Path.GetTempPath(), "djme_ptzero_" + Guid.NewGuid().ToString("N") + ".pt");
+                try
+                {
+                    AssertTrue(new PTSaveFile().Save(tmpZero, modelZeroIns), "PTSaveFile must save 0-instrument chart");
+                    byte[] plain = File.ReadAllBytes(tmpZero);
+                    byte[] enc = PtCodec.Encrypt(plain);
+                    AssertTrue(!plain.SequenceEqual(enc), "PtCodec.Encrypt must encrypt 0-instrument chart");
+                    byte[] dec = PtCodec.Decrypt(enc);
+                    AssertTrue(plain.SequenceEqual(dec), "PtCodec.Decrypt must restore 0-instrument chart");
+                }
+                finally
+                {
+                    if (File.Exists(tmpZero)) File.Delete(tmpZero);
+                }
+
+                // 3. PT v0 chart must encrypt & round-trip cleanly.
+                var modelV0 = new PlayerData { Version = 0, Tempo = 128f, TickPerMinute = 192 };
+                var inst20 = new InstrumentData { InsNum = 20, Name = "snare.wav" };
+                modelV0.Instruments.Add(inst20);
+                var tr0 = new TrackData(0) { TrackName = "T0" };
+                tr0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 12, Instrument = inst20, Duration = 6 });
+                modelV0.Tracks.AddTrack(tr0);
+                string tmpV0 = Path.Combine(Path.GetTempPath(), "djme_ptv0_" + Guid.NewGuid().ToString("N") + ".pt");
+                try
+                {
+                    AssertTrue(new PTSaveFile().Save(tmpV0, modelV0), "PTSaveFile must save PT v0");
+                    byte[] plain = File.ReadAllBytes(tmpV0);
+                    byte[] enc = PtCodec.Encrypt(plain);
+                    AssertTrue(!plain.SequenceEqual(enc), "PtCodec.Encrypt must encrypt PT v0");
+                    byte[] dec = PtCodec.Decrypt(enc);
+                    AssertTrue(plain.SequenceEqual(dec), "PtCodec.Decrypt must restore PT v0");
+                }
+                finally
+                {
+                    if (File.Exists(tmpV0)) File.Delete(tmpV0);
+                }
+            });
+
+            Test("Audit2_TrackDataAndTracksList_ConcurrentReadersAndWritersSafe", () =>
+            {
+                var tracks = new TracksList();
+                var track = new TrackData(0) { TrackName = "T0" };
+                tracks.AddTrack(track);
+
+                Exception workerError = null;
+                bool stop = false;
+
+                var reader = new Thread(() =>
+                {
+                    try
+                    {
+                        while (!Volatile.Read(ref stop))
+                        {
+                            foreach (var t in tracks)
+                            {
+                                foreach (var ev in t.Events)
+                                {
+                                    var _ = ev.VirtualTick;
+                                }
+                            }
+                            var flat = tracks.Events;
+                            var __ = tracks.MaxTick + flat.Length;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref workerError, ex, null);
+                    }
+                });
+
+                reader.Start();
+                try
+                {
+                    var added = new List<EventData>();
+                    for (int i = 0; i < 400 && Volatile.Read(ref workerError) == null; i++)
+                    {
+                        var ev = new EventData { EventType = EventType.Note, TrackId = 0, Tick = i * 4, Duration = 6 };
+                        track.AddEvent(ev);
+                        added.Add(ev);
+                        if ((i & 7) == 0 && added.Count > 4)
+                        {
+                            track.RemoveEvent(added[0]);
+                            added.RemoveAt(0);
+                        }
+                        track.Volume = (byte)(i & 127);
+                    }
+                }
+                finally
+                {
+                    Volatile.Write(ref stop, true);
+                    AssertTrue(reader.Join(3000), "concurrent reader thread hung");
+                }
+                AssertTrue(workerError == null, "concurrent TrackData/TracksList threw: " + workerError);
+            });
+
+            Test("Audit2_SelectionPrunesOnUndo_And_VirtualDurationUndoPreservesSubTick", () =>
+            {
+                var model = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                var tr0 = new TrackData(0) { TrackName = "T0" };
+                var tr1 = new TrackData(1) { TrackName = "T1" };
+                model.Tracks.AddTrack(tr0);
+                model.Tracks.AddTrack(tr1);
+                var doc = new EditorDocumentContext(model, "undo_test.pt");
+
+                var template = new EventData { EventType = EventType.Note, TrackId = 0, VirtualTick = 24, VirtualDuration = 15 };
+                EventData created = doc.Edits.CreateEvent(template, 0, 24);
+                AssertTrue(created != null, "CreateEvent must succeed");
+                doc.Selection.Replace(new[] { created });
+                AssertTrue(doc.Selection.Contains(created), "created note selected");
+
+                // Undoing creation must prune the deleted note from Selection so ghost notes cannot resurrect.
+                doc.UndoManager.Undo();
+                AssertTrue(!doc.Selection.Contains(created) && doc.Selection.Count == 0,
+                    "Undo of CreateEvent must prune removed note from Selection");
+
+                // Redo restores the note; test sub-tick VirtualDuration undo preservation.
+                doc.UndoManager.Redo();
+                created.VirtualDuration = 15; // 2.5 native ticks
+                var change = new SetEventPropertiesAction.EventPropertyChange(
+                    created, SetEventPropertiesAction.EventPropertyKind.VirtualDuration, 15, 27);
+                var propAction = new SetEventPropertiesAction(new[] { change });
+                doc.UndoManager.ExecAction(propAction);
+                AssertTrue(created.VirtualDuration == 27, "ExecAction must set VirtualDuration=27");
+                doc.UndoManager.Undo();
+                AssertTrue(created.VirtualDuration == 15, $"Undo must restore exact sub-tick VirtualDuration=15, got {created.VirtualDuration}");
+
+                // MoveEventAction must deduplicate duplicate EventData references.
+                var dupMove = new MoveEventAction(model, new List<EventData> { created, created }, 0, 12);
+                dupMove.Redo();
+                AssertTrue(created.VirtualTick == 36, $"deduplicated move should advance once to 36, got {created.VirtualTick}");
+                dupMove.Undo();
+                AssertTrue(created.VirtualTick == 24, "deduplicated move undo should return to 24");
+
+                // MoveEventsExplicit must reject invalid SourceTrack.
+                bool invalidMove = doc.Edits.MoveEventsExplicit(new[]
+                {
+                    new MoveEventsAction.EventMove(created, sourceTrack: 99, sourceTick: 24, destinationTrack: 1, destinationTick: 48)
+                });
+                AssertTrue(!invalidMove, "MoveEventsExplicit must reject mismatched SourceTrack");
+                AssertTrue(created.TrackId == 0 && created.VirtualTick == 24, "failed move must leave event untouched");
+            });
+
+            Test("Audit2_Clipboard_DuplicatePreservesClipboard_And_NameFirstRemap", () =>
+            {
+                var modelA = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                var instA1 = new InstrumentData { InsNum = 1, Name = "kick.ogg" };
+                var instA2 = new InstrumentData { InsNum = 2, Name = "snare.ogg" };
+                modelA.Instruments.Add(instA1);
+                modelA.Instruments.Add(instA2);
+                var trA = new TrackData(0) { TrackName = "T0" };
+                var noteA1 = new EventData { EventType = EventType.Note, TrackId = 0, VirtualTick = 0, Instrument = instA1, Duration = 6 };
+                var noteA2 = new EventData { EventType = EventType.Note, TrackId = 0, VirtualTick = 24, Instrument = instA2, Duration = 6 };
+                trA.AddEvent(noteA1);
+                trA.AddEvent(noteA2);
+                modelA.Tracks.AddTrack(trA);
+
+                var docA = new EditorDocumentContext(modelA, "a.pt");
+                docA.Selection.Replace(new[] { noteA1 });
+                AssertTrue(docA.Clipboard.CopySelection(), "CopySelection must succeed");
+
+                // DuplicateSelection of noteA2 must NOT overwrite clipboard (which still holds noteA1/kick.ogg).
+                docA.Selection.Replace(new[] { noteA2 });
+                var duplicated = docA.Clipboard.DuplicateSelection(24);
+                AssertTrue(duplicated != null && duplicated.Count == 1, "DuplicateSelection must succeed");
+                AssertTrue(trA.Events.Count() == 3, "DuplicateSelection must insert a duplicate note");
+
+                // Paste into docB where "kick.ogg" has InsNum=7 (different InsNum, same Name).
+                var modelB = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                var instB1 = new InstrumentData { InsNum = 1, Name = "hihat.ogg" };
+                var instB7 = new InstrumentData { InsNum = 7, Name = "kick.ogg" };
+                modelB.Instruments.Add(instB1);
+                modelB.Instruments.Add(instB7);
+                var trB = new TrackData(0) { TrackName = "T0" };
+                modelB.Tracks.AddTrack(trB);
+
+                var docB = new EditorDocumentContext(modelB, "b.pt");
+                var pasted = docB.Clipboard.PasteAt(48);
+                AssertTrue(pasted != null && pasted.Count == 1, "PasteAt must succeed");
+                EventData pastedNote = trB.Events.First();
+                AssertTrue(ReferenceEquals(pastedNote.Instrument, instB7),
+                    $"paste must keep kick.ogg on clipboard and match by Name to InsNum=7, got InsNum={pastedNote.Instrument?.InsNum}");
+            });
+
+            Test("Audit2_SafeChartPath_DriveRootReservedNamesAndSkinManifestTraversal", () =>
+            {
+                string resolved;
+                AssertTrue(SafeChartPath.TryResolveContainedPath("D:\\", "audio/song.ogg", out resolved),
+                    "drive-root base directory D:\\ must resolve normal relative paths");
+                AssertTrue(resolved.StartsWith("D:\\", StringComparison.OrdinalIgnoreCase),
+                    "drive-root resolved path must remain rooted at D:\\");
+
+                AssertTrue(!SafeChartPath.TryResolveContainedPath("D:\\charts", "CON.wav", out _),
+                    "Windows reserved device name CON.wav must be rejected");
+                AssertTrue(!SafeChartPath.TryResolveContainedPath("D:\\charts", "sub/NUL", out _),
+                    "Windows reserved device name NUL must be rejected");
+                AssertTrue(!SafeChartPath.TryResolveContainedPath("D:\\charts", "COM1.ogg", out _),
+                    "Windows reserved device name COM1.ogg must be rejected");
+
+                // Skin manifest with ..\ traversal must be rejected / not load outside directory.
+                string tmpSkinRoot = Path.Combine(Path.GetTempPath(), "djme_skinsec_" + Guid.NewGuid().ToString("N"));
+                string skinDir = Path.Combine(tmpSkinRoot, "malicious_theme");
+                Directory.CreateDirectory(skinDir);
+                string outsidePng = Path.Combine(tmpSkinRoot, "secret.png");
+                try
+                {
+                    using (var bmp = new Bitmap(8, 8))
+                    {
+                        bmp.Save(outsidePng, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    File.WriteAllText(Path.Combine(skinDir, "theme.json"),
+                        "{\"id\":\"mal\",\"displayName\":\"Mal\",\"files\":{\"topBg\":\"../secret.png\"}}");
+                    var desc = new TechnikaStageThemeDescriptor("mal", "Mal", skinDir);
+                    using (TechnikaStageTheme theme = TechnikaStageTheme.Load(desc))
+                    {
+                        AssertTrue(theme == null || theme.TopBg == null,
+                            "TechnikaStageTheme must block ../ path traversal in theme.json");
+                    }
+                }
+                finally
+                {
+                    try { Directory.Delete(tmpSkinRoot, true); } catch { }
+                }
+            });
+
+            Test("Audit2_ByteArrayStream_ClearsStaleBytesAndGuardsOverflow", () =>
+            {
+                var stream = new ByteArrayStream(new byte[] { 1, 2, 3, 4, 5, 6 });
+                stream.SetLength(2);
+                stream.SetLength(6);
+                stream.Position = 0;
+                var buf = new byte[6];
+                AssertTrue(stream.Read(buf, 0, 6) == 6, "read after shrink+grow");
+                AssertTrue(buf[0] == 1 && buf[1] == 2 && buf[2] == 0 && buf[3] == 0 && buf[4] == 0 && buf[5] == 0,
+                    "SetLength shrink+grow must zero stale bytes");
+
+                // Overflow check on offset + count.
+                bool threw = false;
+                try
+                {
+                    stream.Read(buf, int.MaxValue - 2, 10);
+                }
+                catch (ArgumentException)
+                {
+                    threw = true;
+                }
+                AssertTrue(threw, "ByteArrayStream.Read must throw ArgumentException on offset+count overflow");
+            });
+
+            Test("Audit2_BmsAndBmson_TouchingLNs_StopEvents_ScratchLane_And_BomDetection", () =>
+            {
+                // 1. UTF-8 BOM classic BMS must be detected as BmsClassic.
+                byte[] bmsWithBom = Encoding.UTF8.GetPreamble().Concat(
+                    Encoding.UTF8.GetBytes("#TITLE Test\r\n#BPM 130\r\n#WAV01 kick.ogg\r\n#00111:0100\r\n")).ToArray();
+                var det = ChartFormatDetector.Detect(bmsWithBom, ".bms");
+                AssertTrue(det.Format == ChartFormat.BmsClassic, $"UTF-8 BOM BMS must detect as BmsClassic, got {det.Format}");
+
+                // 2. Touching LN tail and next LN head at same tick + Infinity BPM filtering.
+                var model = new PlayerData { Tempo = 140f, TickPerMinute = 192, SourceFormat = ChartFormat.BmsClassic };
+                model.BmsMetadata = new BmsMetadata();
+                model.BmsMetadata.TrackChannels[0] = "11";
+                var inst = new InstrumentData { InsNum = 1, Name = "lead.ogg" };
+                model.Instruments.Add(inst);
+                var tr = new TrackData(0) { TrackName = "1P Key 1" };
+                tr.AddEvent(new EventData { EventType = EventType.Tempo, TrackId = 0, Tick = 0, Tempo = float.PositiveInfinity });
+                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 0, Instrument = inst, Duration = 48 });
+                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 48, Instrument = inst, Duration = 48 });
+                model.Tracks.AddTrack(tr);
+
+                string bmsText = BmsChartSerializer.Serialize(model);
+                AssertTrue(!bmsText.Contains("Infinity"), "BmsChartSerializer must skip NaN/Infinity BPM");
+                var reparsed = BmsChartSerializer.Parse(bmsText);
+                int lnCount = reparsed.Tracks.Events.Count(e => e.EventType == EventType.Note && e.Duration > 6);
+                AssertTrue(lnCount == 2, $"touching LNs must both survive round-trip, got {lnCount}");
+
+                // 3. BMSON stop_events + scratch channel "16" -> x=8.
+                var bmsonModel = new PlayerData { Tempo = 120f, TickPerMinute = 192, SourceFormat = ChartFormat.BmsClassic };
+                bmsonModel.BmsMetadata = new BmsMetadata();
+                bmsonModel.BmsMetadata.TrackChannels[0] = "16";
+                bmsonModel.Instruments.Add(inst);
+                var trScratch = new TrackData(0) { TrackName = "Scratch" };
+                trScratch.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 48, Instrument = inst, Duration = 0 });
+                bmsonModel.Tracks.AddTrack(trScratch);
+                bmsonModel.Stops.Add(new ChartStopEvent(96 * EventData.VirtualTickSize, 24.0));
+
+                string bmsonJson = BmsonChartSerializer.Serialize(bmsonModel);
+                AssertTrue(bmsonJson.Contains("\"stop_events\""), "BMSON export must emit stop_events from PlayerData.Stops");
+                AssertTrue(bmsonJson.Contains("\"x\": 8") || bmsonJson.Contains("\"x\":8"),
+                    "BMSON export must map BMS scratch channel 16 to x=8");
+            });
+
+            Test("Audit2_Techmania_ShortDragRepeatHold_StopsSync_And_NegativePulseRejected", () =>
+            {
+                // 1. Short Drag & RepeatHold (<= 30 pulses) must remain Drag/RepeatHold when serialized from Techmania source.
+                var model = new PlayerData { Tempo = 120f, TickPerMinute = 192, SourceFormat = ChartFormat.TechmaniaTrack };
+                var inst = new InstrumentData { InsNum = 1, Name = "hit.ogg" };
+                model.Instruments.Add(inst);
+                var tr0 = new TrackData(0) { TrackName = "Lane 0" };
+                // VirtualDuration = 18 (3 native ticks -> <= 30 pulses) on BasicNote (Drag) and RepeatNote (RepeatHold).
+                tr0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 0, Duration = 3, VirtualDuration = 18, Attribute = (byte)EventAttribute.BasicNote, Instrument = inst });
+                tr0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 24, Duration = 3, VirtualDuration = 18, Attribute = (byte)EventAttribute.RepeatNote, Instrument = inst });
+                tr0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 48, Duration = 0, Attribute = (byte)EventAttribute.RepeatNoteEnd, Instrument = inst });
+                model.Tracks.AddTrack(tr0);
+                model.Stops.Add(new ChartStopEvent(96 * EventData.VirtualTickSize, 48.0));
+
+                string techJson = TechmaniaChartSerializer.Serialize(model);
+                AssertTrue(techJson.Contains("\"packedDragNotes\"") && techJson.Contains("\"packedNodes\""),
+                    "short .tech Drag (VirtualDuration>0) must stay Drag in packedDragNotes");
+                AssertTrue(techJson.Contains("RepeatHeadHold"),
+                    "short .tech RepeatNote (VirtualDuration>0) must stay RepeatHeadHold");
+                AssertTrue(techJson.Contains("\"timeStops\""), "Techmania writer must serialize PlayerData.Stops to timeStops");
+
+                var loaded = TechmaniaChartSerializer.Parse(Encoding.UTF8.GetBytes(techJson), 0);
+                AssertTrue(loaded.Stops.Count == 1, $"Techmania parser must load timeStops into PlayerData.Stops, got {loaded.Stops.Count}");
+
+                // 2. Negative pulse must be rejected with ChartLoadException.
+                string badTech = "{\"version\":\"3\",\"trackMetadata\":{\"title\":\"Bad\"},\"patterns\":[{\"patternMetadata\":{\"initBpm\":120,\"playableLanes\":4},\"packedNotes\":[\"0,-10,0,hit.ogg,100,0\"]}]}";
+                bool rejected = false;
+                try
+                {
+                    TechmaniaChartSerializer.Parse(Encoding.UTF8.GetBytes(badTech), 0);
+                }
+                catch (ChartLoadException)
+                {
+                    rejected = true;
+                }
+                AssertTrue(rejected, "TechmaniaChartSerializer must reject negative note pulses");
+            });
+
+            Test("Audit2_Ezff_TitlePreserved_ZeroKsSilentNote_And_Utf8BoundaryTruncation", () =>
+            {
+                var model = new PlayerData
+                {
+                    Tempo = 128f,
+                    TickPerMinute = 192,
+                    SourceFormat = ChartFormat.Ez2OnEzff,
+                    EzffMetadata = new DJMaxEditor.Files.Ez2On.EzffMetadata
+                    {
+                        Title = "你好世界_VeryLongChartTitle_测试多字节截断安全性_1234567890_ExtraBytes_填充超长标题边界测试",
+                        ZeroKeysoundMappedInsNum = 1
+                    }
+                };
+                var inst0 = new InstrumentData { InsNum = 1, Name = "zero_ks.ogg" }; // mapped to ksId 0 when ZeroKeysoundMappedInsNum == 1
+                model.Instruments.Add(inst0);
+                var tr = new TrackData(0) { TrackName = "Key 1" };
+                // Silent note (Instrument == null) must NOT collide with ksId 0.
+                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 12, Instrument = null, Duration = 6 });
+                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 24, Instrument = inst0, Duration = 6 });
+                model.Tracks.AddTrack(tr);
+
+                string eziOut;
+                byte[] ezBytes = DJMaxEditor.Files.Ez2On.EzffChartSerializer.Serialize(model, out eziOut);
+                var reparsed = DJMaxEditor.Files.Ez2On.EzffChartSerializer.Parse(ezBytes, eziOut);
+                AssertTrue(reparsed.EzffMetadata != null && !string.IsNullOrEmpty(reparsed.EzffMetadata.Title),
+                    "EzffChartSerializer must preserve EzffMetadata.Title");
+                AssertTrue(!reparsed.EzffMetadata.Title.Contains("\uFFFD"),
+                    "UTF-8 fixed-width truncation must never split multi-byte characters (no U+FFFD)");
+                var reparsedNotes = reparsed.Tracks.Events.Where(e => e.EventType == EventType.Note).ToList();
+                AssertTrue(reparsedNotes.Count == 2 &&
+                    (reparsedNotes[0].Instrument == null || reparsedNotes[0].Instrument.InsNum == 0) &&
+                    reparsedNotes[1].Instrument != null &&
+                    string.Equals(reparsedNotes[1].Instrument.Name, "zero_ks.ogg", StringComparison.OrdinalIgnoreCase),
+                    "silent note must not collide with keysound ID 0 when ZeroKeysoundMappedInsNum is set");
+            });
+
+            Test("Audit2_TQTrailer_TrackNameEmptyChartAndInvalidTempoGuards", () =>
+            {
+                // Empty chart must pad cleanly and reopen without malformed offset error.
+                var emptyModel = new PlayerData { Tempo = 132f, TickPerMinute = 192, SourceFormat = ChartFormat.TrailerRespectV };
+                emptyModel.Tracks.AddTrack(new TrackData(0) { TrackName = "CustomLaneAlpha" });
+                string tmpBytes = Path.Combine(Path.GetTempPath(), "djme_tq_" + Guid.NewGuid().ToString("N") + ".bytes");
+                try
+                {
+                    AssertTrue(new TQSaveFile().Save(tmpBytes, emptyModel), "TQSaveFile must save empty chart with custom track name");
+                    byte[] raw = File.ReadAllBytes(tmpBytes);
+                    TrailerReadResult stats;
+                    PlayerData loaded = TrailerChartReader.Read(raw, false, out stats);
+                    AssertTrue(loaded.Tracks.Count == 1, "empty chart reopened with 1 track");
+                    AssertTrue(loaded.Tracks.First().TrackName == "CustomLaneAlpha",
+                        $"TQSaveFile must preserve TrackName, got '{loaded.Tracks.First().TrackName}'");
+                }
+                finally
+                {
+                    if (File.Exists(tmpBytes)) File.Delete(tmpBytes);
+                }
+            });
+
+            Test("Audit2_VsrgProfileUniqueTracks_And_PatternTransformsOverflowGuards", () =>
+            {
+                var model = new PlayerData { Tempo = 120f, TickPerMinute = 192, SourceFormat = ChartFormat.PtffDecrypted };
+                var inst = new InstrumentData { InsNum = 1, Name = "k.ogg" };
+                model.Instruments.Add(inst);
+                // Sparse tracks: 0, 2, 5, 6
+                foreach (uint idx in new uint[] { 0, 2, 5, 6 })
+                {
+                    var t = new TrackData(idx) { TrackName = "T" + idx };
+                    t.AddEvent(new EventData { EventType = EventType.Note, TrackId = idx, Tick = 12, Instrument = inst, Duration = 6 });
+                    model.Tracks.AddTrack(t);
+                }
+                var profile = DJMaxEditor.Modes.VsrgModeResolver.Resolve(model, keyCountOverride: 4);
+                var uniqueTracks = new HashSet<uint>(profile.Lanes.Select(l => l.SourceTrackIdx));
+                AssertTrue(uniqueTracks.Count == profile.Lanes.Count,
+                    "VsrgModeProfile must never assign duplicate SourceTrackIdx across lanes");
+
+                // Pattern transform overflow guards (huge stretch factor & near-ushort-max LN duration).
+                var noteA = new EventData { EventType = EventType.Note, TrackId = 0, VirtualTick = 1000, VirtualDuration = 65000 };
+                var noteB = new EventData { EventType = EventType.Note, TrackId = 0, VirtualTick = 100000, VirtualDuration = 65000 };
+                var stretched = DJMaxEditor.Modes.VsrgPatternTransforms.BuildTimeStretch(new[] { noteA, noteB }, profile, 1e12);
+                AssertTrue(stretched.Moves.Count == 0 && stretched.Resizes.Count == 0,
+                    "BuildTimeStretch must abort safely to Empty on extreme tick overflow");
+                var quantized = DJMaxEditor.Modes.VsrgPatternTransforms.BuildQuantize(new[] { noteA }, profile, 4, 192 * EventData.VirtualTickSize);
+                AssertTrue(quantized.Resizes.All(r => r.DestinationDuration <= ushort.MaxValue && r.DestinationDuration >= 36),
+                    "BuildQuantize must clamp VirtualDuration cleanly without ushort wraparound");
+            });
+
+            Test("Audit2_BgaClockMap_HonorsStopsAndExtremeBpmOverflow", () =>
+            {
+                var model = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                var tr = new TrackData(0) { TrackName = "T0" };
+                tr.AddEvent(new EventData { EventType = EventType.Tempo, TrackId = 0, Tick = 0, Tempo = 120f });
+                model.Tracks.AddTrack(tr);
+                // Add a 1-beat (48 native ticks = 500ms at 120 BPM) stop at native tick 48.
+                model.Stops.Add(new ChartStopEvent(48 * EventData.VirtualTickSize, 48.0));
+
+                var clock = new BgaClockMap();
+                clock.Load(model);
+                // At 120 BPM, 96 native ticks = 2 beats = 1000ms + 500ms stop = 1500ms.
+                double msAt96 = clock.TimeForVirtualTick(96 * EventData.VirtualTickSize).TotalMilliseconds;
+                AssertTrue(Math.Abs(msAt96 - 1500.0) < 5.0,
+                    $"BgaClockMap must include stop duration (expected ~1500ms, got {msAt96:F1}ms)");
+
+                // Extreme BPM / tick must never throw OverflowException.
+                var extremeModel = new PlayerData { Tempo = float.PositiveInfinity, TickPerMinute = 192 };
+                extremeModel.Tracks.AddTrack(new TrackData(0));
+                clock.Load(extremeModel);
+                TimeSpan tExtreme = clock.TimeForVirtualTick(int.MaxValue);
+                AssertTrue(tExtreme >= TimeSpan.Zero, "BgaClockMap must clamp extreme BPM/tick cleanly");
+            });
+
+            Test("Audit2_StudioDesignSystemFontCache_PlayTickOverflow_And_TechnikaChainSameTickTieBreak", () =>
+            {
+                // 1. StudioDesignSystem caches shared Font instances.
+                Font f1 = StudioDesignSystem.BodyFont(9f, FontStyle.Regular);
+                Font f2 = StudioDesignSystem.BodyFont(9f, FontStyle.Regular);
+                AssertTrue(ReferenceEquals(f1, f2), "StudioDesignSystem.BodyFont must return cached Font instance");
+                Font u1 = StudioDesignSystem.UtilityFont(8.5f, FontStyle.Bold);
+                Font u2 = StudioDesignSystem.UtilityFont(8.5f, FontStyle.Bold);
+                AssertTrue(ReferenceEquals(u1, u2), "StudioDesignSystem.UtilityFont must return cached Font instance");
+
+                // 2. PlayTickDialog overflow & Infinity guards.
+                string hugeFmt = PlayTickDialog.FormatTimeMs(1e30);
+                AssertTrue(!string.IsNullOrEmpty(hugeFmt) && !hugeFmt.StartsWith("-"),
+                    $"FormatTimeMs must clamp huge double without overflow, got '{hugeFmt}'");
+                AssertTrue(!PlayTickDialog.TryParseTimeToMs("1e308", out _),
+                    "TryParseTimeToMs must reject values that overflow to Infinity");
+
+                // 3. TechnikaChainTopology same-tick tie-break: PressNoteEnd closes first span before PressNote starts next.
+                var tracks = new TracksList();
+                var l0 = new TrackData(0);
+                var l1 = new TrackData(1);
+                var l2 = new TrackData(2);
+                tracks.AddTrack(l0);
+                tracks.AddTrack(l1);
+                tracks.AddTrack(l2);
+
+                l0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 10, Attribute = (byte)EventAttribute.PressNote, Duration = 6 });
+                var mid1 = new EventData { EventType = EventType.Note, TrackId = 1, Tick = 20, Attribute = (byte)EventAttribute.BasicNote, Duration = 6 };
+                l1.AddEvent(mid1);
+                // At tick 30: lane 2 has PressNoteEnd closing span 1, lane 0 starts span 2 (PressNote)!
+                l2.AddEvent(new EventData { EventType = EventType.Note, TrackId = 2, Tick = 30, Attribute = (byte)EventAttribute.PressNoteEnd, Duration = 6 });
+                l0.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 30, Attribute = (byte)EventAttribute.PressNote, Duration = 6 });
+                l1.AddEvent(new EventData { EventType = EventType.Note, TrackId = 1, Tick = 40, Attribute = (byte)EventAttribute.PressNoteEnd, Duration = 6 });
+
+                var implicitNodes = TechnikaChainTopology.FindImplicitChainNodes(tracks);
+                AssertTrue(implicitNodes.Contains(mid1),
+                    "same-tick PressNoteEnd must close span 1 before lane-0 PressNote opens span 2");
+            });
+
+            Test("Bugfix_BgmTrackMuteUnmute_PreservesRunningVoiceAndRestoresPreMutedBgm", () =>
+            {
+                string tmpWav = Path.Combine(Path.GetTempPath(), "djme_bgm_mute_" + Guid.NewGuid().ToString("N") + ".wav");
+                try
+                {
+                    const int sampleRate = 22050;
+                    const int totalSamples = sampleRate * 2; // 2 seconds
+                    byte[] wavBytes = new byte[44 + totalSamples * 2];
+                    System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(wavBytes, 0);
+                    BitConverter.GetBytes(wavBytes.Length - 8).CopyTo(wavBytes, 4);
+                    System.Text.Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(wavBytes, 8);
+                    BitConverter.GetBytes(16).CopyTo(wavBytes, 16);
+                    BitConverter.GetBytes((short)1).CopyTo(wavBytes, 20);
+                    BitConverter.GetBytes((short)1).CopyTo(wavBytes, 22);
+                    BitConverter.GetBytes(sampleRate).CopyTo(wavBytes, 24);
+                    BitConverter.GetBytes(sampleRate * 2).CopyTo(wavBytes, 28);
+                    BitConverter.GetBytes((short)2).CopyTo(wavBytes, 32);
+                    BitConverter.GetBytes((short)16).CopyTo(wavBytes, 34);
+                    System.Text.Encoding.ASCII.GetBytes("data").CopyTo(wavBytes, 36);
+                    BitConverter.GetBytes(totalSamples * 2).CopyTo(wavBytes, 40);
+                    File.WriteAllBytes(tmpWav, wavBytes);
+
+                    using (var audio = new AudioPlayerFmodEx())
+                    {
+                        audio.SetSoundContext("bgm_mute_test");
+                        AssertTrue(audio.LoadSound(1, tmpWav, 0), "FMOD must load 2s WAV");
+                        AssertTrue(audio.PlaySound(7, 1, 1.0f, 64), "PlaySound on BGM track 7 must succeed");
+                        AssertTrue(audio.IsSoundPlayingOnTrack(7, 1), "IsSoundPlayingOnTrack must report live BGM voice");
+
+                        // Muting track 7 must mute the FMOD channel in-place without stopping it.
+                        AssertTrue(audio.SetTrackMuted(7, true), "SetTrackMuted(true) must succeed");
+                        FMODEX.Channel ch = audio.GetLatestChannel(7);
+                        AssertTrue(ch != null, "BGM channel must remain tracked after mute");
+                        bool isPlaying = false;
+                        bool isMuted = false;
+                        AssertTrue(ch.isPlaying(ref isPlaying) == FMODEX.RESULT.OK && isPlaying,
+                            "Muted BGM channel must stay alive/playing so unmute resumes seamlessly");
+                        AssertTrue(ch.getMute(ref isMuted) == FMODEX.RESULT.OK && isMuted,
+                            "Muted BGM channel must have FMOD mute=true");
+                        AssertTrue(audio.IsSoundPlayingOnTrack(7, 1),
+                            "Muted BGM voice must still report as playing to avoid double-trigger on unmute");
+
+                        // Unmuting track 7 must restore audible output on the same running voice.
+                        AssertTrue(audio.SetTrackMuted(7, false), "SetTrackMuted(false) must succeed");
+                        AssertTrue(ch.getMute(ref isMuted) == FMODEX.RESULT.OK && !isMuted,
+                            "Unmuted BGM channel must have FMOD mute=false");
+                        AssertTrue(ch.isPlaying(ref isPlaying) == FMODEX.RESULT.OK && isPlaying,
+                            "Unmuted BGM channel must still be playing");
+
+                        // StopAllSounds clears track voices and mute state.
+                        audio.StopAllSounds();
+                        AssertTrue(!audio.IsSoundPlayingOnTrack(7, 1), "StopAllSounds must clear live voices");
+                    }
+
+                    // Pre-muted BGM unmuted mid-song: CollectSoundingVoices with trackFilter + exact tick.
+                    var model = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                    var inst = new InstrumentData { InsNum = 1, Name = "bgm.wav" };
+                    model.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                    model.Instruments.Add(inst);
+                    var keyTrack = new TrackData(0) { TrackName = "Key 1" };
+                    keyTrack.AddEvent(new EventData { EventType = EventType.Note, TrackId = 0, Tick = 0, Instrument = inst, Duration = 6 });
+                    var bgmTrack = new TrackData(7) { TrackName = "BGM" };
+                    bgmTrack.AddEvent(new EventData { EventType = EventType.Note, TrackId = 7, Tick = 0, Instrument = inst, Duration = 6 });
+                    model.Tracks.AddTrack(keyTrack);
+                    model.Tracks.AddTrack(bgmTrack);
+
+                    var restored = MainForm.CollectSoundingVoices(
+                        model,
+                        nativeTick: 48,
+                        getSoundLengthMilliseconds: _ => 120000u,
+                        exactNativeTick: 48.5,
+                        includeCurrentTick: true,
+                        trackFilter: new HashSet<uint> { 7u });
+                    AssertTrue(restored.Count == 1 && restored[0].TrackIndex == 7 && restored[0].SoundIndex == 1,
+                        $"CollectSoundingVoices must restore only filtered BGM track 7, count={restored.Count}");
+                    AssertTrue(restored[0].OffsetMilliseconds >= 500 && restored[0].OffsetMilliseconds <= 512,
+                        $"Expected ~505ms mid-sample offset at exact tick 48.5 (120 BPM), got {restored[0].OffsetMilliseconds}ms");
+                }
+                finally
+                {
+                    if (File.Exists(tmpWav)) File.Delete(tmpWav);
+                }
+            });
+
+            Test("Bugfix_DibBackBuffer_ScrollVertical_ShiftsPixelsAndReturnsExposedBand", () =>
+            {
+                using (var dib = new DJMaxEditor.Controls.Editor.DibBackBuffer())
+                using (var probe = new Bitmap(40, 60, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    AssertTrue(dib.EnsureSize(40, 60), "DibBackBuffer.EnsureSize must succeed");
+                    dib.Graphics.FillRectangle(Brushes.Red, 0, 0, 40, 30);
+                    dib.Graphics.FillRectangle(Brushes.Blue, 0, 30, 40, 30);
+
+                    Rectangle exposedDown = dib.ScrollVertical(10);
+                    AssertTrue(exposedDown == new Rectangle(0, 50, 40, 10),
+                        $"ScrollVertical(+10) expected exposed (0,50,40,10), got {exposedDown}");
+                    dib.Graphics.FillRectangle(Brushes.Green, exposedDown);
+
+                    using (Graphics g = Graphics.FromImage(probe))
+                    {
+                        dib.Present(g, new Rectangle(0, 0, 40, 60));
+                    }
+                    AssertTrue(probe.GetPixel(10, 10).R > 200 && probe.GetPixel(10, 10).B < 20,
+                        "Row 10 must remain red after scrolling down by 10px");
+                    AssertTrue(probe.GetPixel(10, 25).B > 200 && probe.GetPixel(10, 25).R < 20,
+                        "Row 25 must now contain shifted blue band (previously row 35)");
+                    AssertTrue(probe.GetPixel(10, 55).G > 100 && probe.GetPixel(10, 55).R < 20,
+                        "Newly exposed bottom band must show green");
+
+                    Rectangle exposedUp = dib.ScrollVertical(-10);
+                    AssertTrue(exposedUp == new Rectangle(0, 0, 40, 10),
+                        $"ScrollVertical(-10) expected exposed (0,0,40,10), got {exposedUp}");
+                    using (Graphics g = Graphics.FromImage(probe))
+                    {
+                        dib.Present(g, new Rectangle(0, 0, 40, 60));
+                    }
+                    AssertTrue(probe.GetPixel(10, 35).B > 200 && probe.GetPixel(10, 35).R < 20,
+                        "Row 35 must shift back to blue after ScrollVertical(-10)");
+                }
+            });
+
+            Test("Bugfix_StudioPopupListBox_UsesNonModalStudioScrollBarInsteadOfNativeListBox", () =>
+            {
+                using (var popup = new StudioPopupListBox())
+                {
+                    AssertTrue(!typeof(ListBox).IsAssignableFrom(typeof(StudioPopupListBox)),
+                        "StudioPopupListBox must not inherit native WinForms ListBox (avoids modal SBTrackLoop stutter)");
+                    var entries = new List<StudioPopupListBox.Entry>();
+                    for (int i = 0; i < 30; i++)
+                    {
+                        entries.Add(new StudioPopupListBox.Entry("Skin " + i, i, isSeparator: i == 5));
+                    }
+                    popup.SetEntries(entries, activeIndex: 2);
+                    popup.Size = new Size(240, popup.ComputeHeight(10));
+                    popup.CreateControl();
+
+                    AssertTrue(popup.ItemCount == 30, "ItemCount must match entries");
+                    AssertTrue(popup.VerticalScrollBar != null && popup.VerticalScrollBar.Visible,
+                        "Custom StudioScrollBar must be visible when entries exceed viewport");
+
+                    popup.ScrollByWheelDelta(-120);
+                    AssertTrue(popup.ScrollOffsetPx > 0 && popup.VerticalScrollBar.Value == popup.ScrollOffsetPx,
+                        "Wheel scroll must advance ScrollOffsetPx and sync StudioScrollBar.Value");
+
+                    int activated = -1;
+                    popup.EntryActivated += (s, ev) => activated = (int)ev.Entry.Tag;
+                    popup.ActivateIndex(5); // separator must not activate
+                    AssertTrue(activated == -1, "Separator entry must not fire EntryActivated");
+                    popup.ActivateIndex(7);
+                    AssertTrue(activated == 7 && popup.ActiveIndex == 7,
+                        "Activating regular entry must fire EntryActivated and update ActiveIndex");
+
+                    // Offscreen paint + incremental DibBackBuffer vertical scroll sanity check.
+                    using (var bmp = new Bitmap(popup.Width, popup.Height))
+                    {
+                        popup.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                        popup.ScrollByWheelDelta(-120);
+                        popup.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                    }
+                }
+            });
+
+            Test("Bugfix_VerticalChartSurface_MirrorButton_MirrorsEntireChartWhenSelectionEmpty", () =>
+            {
+                var model = new PlayerData { Tempo = 120f, TickPerMinute = 192, SourceFormat = ChartFormat.PtffDecrypted };
+                var inst = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                model.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                model.Instruments.Add(inst);
+                for (uint i = 0; i < 14; i++)
+                {
+                    model.Tracks.AddTrack(new TrackData(i) { TrackName = "Track " + i });
+                }
+
+                // Trilogy 4K .pt layout: Track 0 = tempo, Tracks 3..6 = playable 4K lanes, Track 12 = BGM.
+                model.Tracks.GetTrackAtIndex(0).AddEvent(new EventData { EventType = EventType.Tempo, TrackId = 0, Tick = 0, Tempo = 120f });
+                var nLane1 = new EventData { EventType = EventType.Note, TrackId = 3, Tick = 48, Instrument = inst, Duration = 6 };
+                var nLane2 = new EventData { EventType = EventType.Note, TrackId = 4, Tick = 96, Instrument = inst, Duration = 6 };
+                var nLane3 = new EventData { EventType = EventType.Note, TrackId = 5, Tick = 120, Instrument = inst, Duration = 6 };
+                var nLane4 = new EventData { EventType = EventType.Note, TrackId = 6, Tick = 144, Instrument = inst, Duration = 6 };
+                var nBgm = new EventData { EventType = EventType.Note, TrackId = 12, Tick = 0, Instrument = inst, Duration = 6 };
+                model.Tracks.GetTrackAtIndex(3).AddEvent(nLane1);
+                model.Tracks.GetTrackAtIndex(4).AddEvent(nLane2);
+                model.Tracks.GetTrackAtIndex(5).AddEvent(nLane3);
+                model.Tracks.GetTrackAtIndex(6).AddEvent(nLane4);
+                model.Tracks.GetTrackAtIndex(12).AddEvent(nBgm);
+
+                var doc = new EditorDocumentContext(model, "mirror_4k.pt");
+                using (var surface = new DJMaxEditor.Controls.VerticalEditor.VerticalChartSurface())
+                {
+                    surface.Bind(doc);
+                    AssertTrue(doc.Selection.Count == 0, "Selection must start empty");
+
+                    FieldInfo mirrorBtnField = typeof(DJMaxEditor.Controls.VerticalEditor.VerticalChartSurface)
+                        .GetField("_mirrorButton", BindingFlags.Instance | BindingFlags.NonPublic);
+                    AssertTrue(mirrorBtnField != null, "_mirrorButton field must exist");
+                    var mirrorButton = mirrorBtnField.GetValue(surface) as Button;
+                    AssertTrue(mirrorButton != null, "_mirrorButton must be a Button");
+
+                    // Clicking MIRROR with empty selection must mirror ALL playable notes (3<->6, 4<->5) and leave BGM untouched.
+                    mirrorButton.PerformClick();
+                    AssertTrue(nLane1.TrackId == 6 && nLane2.TrackId == 5 && nLane3.TrackId == 4 && nLane4.TrackId == 3,
+                        $"Empty-selection MIRROR click must flip 4K lanes (got {nLane1.TrackId},{nLane2.TrackId},{nLane3.TrackId},{nLane4.TrackId})");
+                    AssertTrue(nBgm.TrackId == 12, "MIRROR must never move BGM track notes");
+                    AssertTrue(!string.IsNullOrEmpty(surface.ActiveActionToastText) && surface.ActiveActionToastText.Contains("4"),
+                        $"MIRROR must show active status toast with affected note count, got '{surface.ActiveActionToastText}'");
+
+                    // Offscreen render with active toast must succeed cleanly.
+                    using (var toastBmp = new Bitmap(640, 480))
+                    using (Graphics tg = Graphics.FromImage(toastBmp))
+                    {
+                        surface.RenderToGraphics(tg, new Rectangle(0, 0, 640, 480));
+                    }
+
+                    // TOOLS transform (rotate) and no-op (trim with no overlaps) must both report status feedback.
+                    AssertTrue(surface.RotateSelectionLanes(1, allowAllWhenEmpty: true), "RotateSelectionLanes(+1) must succeed");
+                    AssertTrue(!string.IsNullOrEmpty(surface.ActiveActionToastText) && surface.ActiveActionToastText.Contains("4"),
+                        $"Rotate tool must show status feedback, got '{surface.ActiveActionToastText}'");
+                    doc.UndoManager.Undo();
+
+                    AssertTrue(!surface.TrimLongNoteOverlaps(allowAllWhenEmpty: true), "Trim LNs should be no-op when no LNs exist");
+                    AssertTrue(!string.IsNullOrEmpty(surface.ActiveActionToastText),
+                        "No-op TOOLS action must still show user-visible status toast");
+
+                    // Single Undo must restore original lanes cleanly.
+                    doc.UndoManager.Undo();
+                    AssertTrue(nLane1.TrackId == 3 && nLane2.TrackId == 4 && nLane3.TrackId == 5 && nLane4.TrackId == 6,
+                        "Single Undo after empty-selection MIRROR must restore all lanes");
+
+                    // With a non-empty selection, clicking MIRROR must flip ONLY the selected note.
+                    doc.Selection.Replace(new[] { nLane1 });
+                    mirrorButton.PerformClick();
+                    AssertTrue(nLane1.TrackId == 6 && nLane2.TrackId == 4 && nLane3.TrackId == 5 && nLane4.TrackId == 6,
+                        "Selected MIRROR click must only mirror the selected note");
+                    AssertTrue(!string.IsNullOrEmpty(surface.ActiveActionToastText) && surface.ActiveActionToastText.Contains("1"),
+                        $"Selected MIRROR must show status feedback for 1 note, got '{surface.ActiveActionToastText}'");
+                }
+            });
+
+            Test("Bugfix_RespectVRenderer_AdditiveScreenMaskSliceFlipRotTint_NoOpaqueBlackArtifact", () =>
+            {
+                string tmpRoot = Path.Combine(Path.GetTempPath(), "djme_rv_skin_test_" + Guid.NewGuid().ToString("N"));
+                string gearDir = Path.Combine(tmpRoot, "RespectV", "Gears", "GearSynthetic");
+                Directory.CreateDirectory(gearDir);
+                try
+                {
+                    // 1. Blue opaque background PNG (16x16)
+                    using (var bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp)) g.Clear(Color.FromArgb(255, 20, 60, 140));
+                        bmp.Save(Path.Combine(gearDir, "bg.png"), ImageFormat.Png);
+                    }
+                    // 2. Opaque-black Additive PNG (32x32): black surround with pure green center dot
+                    using (var bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.Clear(Color.FromArgb(255, 0, 0, 0));
+                            using (var br = new SolidBrush(Color.FromArgb(255, 0, 220, 0)))
+                                g.FillRectangle(br, 10, 10, 12, 12);
+                        }
+                        bmp.Save(Path.Combine(gearDir, "add_glow.png"), ImageFormat.Png);
+                    }
+                    // 3. White 16x16 PNG used for 9-slice, RGB tint, flipX-pivot, and mask test
+                    using (var bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp)) g.Clear(Color.White);
+                        bmp.Save(Path.Combine(gearDir, "white.png"), ImageFormat.Png);
+                    }
+                    // 4. Mask PNG (16x16): left half opaque white, right half transparent
+                    using (var bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp))
+                        {
+                            g.Clear(Color.Transparent);
+                            g.FillRectangle(Brushes.White, 0, 0, 8, 16);
+                        }
+                        bmp.Save(Path.Combine(gearDir, "half_mask.png"), ImageFormat.Png);
+                    }
+
+                    string manifestJson = @"{
+  ""judgmentY"": -246.0,
+  ""accentColor"": ""#36D4FF"",
+  ""bg"": { ""name"": ""BG"", ""file"": ""bg.png"", ""x"": 0, ""y"": 0, ""w"": 506, ""h"": 1082, ""drawMode"": 1, ""pivotX"": 0.5, ""pivotY"": 0.5, ""order"": 1, ""color"": [1,1,1,1] },
+  ""masks"": [
+    { ""id"": 0, ""name"": ""HalfMask"", ""file"": ""half_mask.png"", ""x"": 0, ""y"": -350, ""w"": 200, ""h"": 100, ""pivotX"": 0.5, ""pivotY"": 0.5, ""customRange"": true, ""backOrder"": 309, ""frontOrder"": 311 }
+  ],
+  ""frameLayers"": [
+    { ""name"": ""AddGlow"", ""file"": ""add_glow.png"", ""x"": 0, ""y"": 100, ""w"": 200, ""h"": 200, ""pivotX"": 0.5, ""pivotY"": 0.5, ""order"": 305, ""blend"": ""additive"", ""color"": [1,1,1,1] },
+    { ""name"": ""MaskedRed"", ""file"": ""white.png"", ""x"": 0, ""y"": -350, ""w"": 200, ""h"": 100, ""pivotX"": 0.5, ""pivotY"": 0.5, ""order"": 310, ""maskInteraction"": 1, ""maskIds"": [0], ""color"": [1,0,0,1] },
+    { ""name"": ""SlicedBar"", ""file"": ""white.png"", ""x"": 0, ""y"": -460, ""w"": 400, ""h"": 40, ""drawMode"": 1, ""border"": [4,4,4,4], ""pivotX"": 0.5, ""pivotY"": 0.5, ""order"": 315, ""color"": [0,1,0,1] },
+    { ""name"": ""FlipLeft"", ""file"": ""white.png"", ""x"": 0, ""y"": 320, ""w"": 160, ""h"": 40, ""flipX"": true, ""pivotX"": 0.0, ""pivotY"": 0.5, ""order"": 320, ""color"": [1,1,0,1] },
+    { ""name"": ""OffscreenFever"", ""file"": ""white.png"", ""x"": 0, ""y"": -600, ""w"": 240, ""h"": 80, ""pivotX"": 0.5, ""pivotY"": 0.5, ""order"": 500, ""color"": [1,0,1,1] }
+  ],
+  ""modes"": { ""4B"": { ""buttons"": {}, ""extras"": [] } }
+}";
+                    File.WriteAllText(Path.Combine(gearDir, "manifest.json"), manifestJson);
+
+                    var desc = new DJMaxEditor.Preview.RespectVSkinDescriptor(
+                        "GearSynthetic",
+                        "Synthetic",
+                        gearDir,
+                        "#36D4FF");
+                    var proj = DJMaxEditor.Preview.VsrgPlayfieldProjection.Build(null, DJMaxEditor.Modes.VsrgGameStyle.DjmaxRespectV, 4);
+                    using (var renderer = new DJMaxEditor.Preview.VsrgPlayfieldRenderer())
+                    {
+                        renderer.SetProjection(proj);
+                        AssertTrue(renderer.Skins.SetGear(desc), "Synthetic gear skin must load");
+                        AssertTrue(renderer.Skins.Gear != null && renderer.Skins.Gear.Masks.Count == 1,
+                            "Synthetic gear must parse 1 SpriteMask");
+
+                        using (var bmp = new Bitmap(360, 540, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.Clear(Color.FromArgb(12, 14, 20));
+                                var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 360, 540), 0.0, null, false);
+                                renderer.Paint(in ctx);
+                            }
+
+                            // Center of playfield is x=180, y=270, scale ~= 0.5 (540 / 1080).
+                            // 1. Additive opaque-black border corner at Unity (x=+70, y=+170) -> screen (215, 185):
+                            //    must STILL be blue BG (B > 100), NOT black (0,0,0)!
+                            Color addCorner = bmp.GetPixel(215, 185);
+                            AssertTrue(addCorner.B > 80, $"Additive opaque-black surround must not black out BG, got {addCorner}");
+                            //    Additive green center at Unity (0, +100) -> screen (180, 220): must have bright green!
+                            Color addCenter = bmp.GetPixel(180, 220);
+                            AssertTrue(addCenter.G > 180, $"Additive center must brighten green channel, got {addCenter}");
+
+                            // 2. MaskedRed at Unity y=-350 (screen y=445): left half (x=150) must be red, right half (x=210) must NOT be red!
+                            Color maskInside = bmp.GetPixel(150, 445);
+                            Color maskOutside = bmp.GetPixel(210, 445);
+                            AssertTrue(maskInside.R > 180 && maskInside.G < 60, $"Inside SpriteMask must show tinted red, got {maskInside}");
+                            AssertTrue(maskOutside.R < 80 && maskOutside.B > 80, $"Outside SpriteMask must remain clipped to blue BG, got {maskOutside}");
+
+                            // 3. SlicedBar (400px wide green bar at Unity y=-460 -> screen y=500): must span wide x=100..260!
+                            Color sliceLeft = bmp.GetPixel(100, 500);
+                            Color sliceRight = bmp.GetPixel(260, 500);
+                            AssertTrue(sliceLeft.G > 180 && sliceRight.G > 180,
+                                $"9-slice wide bar must span full m_Size width, got L={sliceLeft} R={sliceRight}");
+
+                            // 4. FlipLeft (pivotX=0, flipX=true at Unity x=0, y=+320 -> screen y=110): must mirror to LEFT (x=140), NOT right (x=220)!
+                            Color flipLeftPx = bmp.GetPixel(140, 110);
+                            Color flipRightPx = bmp.GetPixel(220, 110);
+                            AssertTrue(flipLeftPx.R > 180 && flipLeftPx.G > 180 && flipLeftPx.B < 60,
+                                $"FlipX with pivotX=0 must render yellow on LEFT of pivot, got {flipLeftPx}");
+                            AssertTrue(flipRightPx.B > 80 && flipRightPx.R < 80,
+                                $"FlipX with pivotX=0 must NOT render on RIGHT of pivot, got {flipRightPx}");
+                        }
+
+                        // 5. Narrow letterboxed viewport: off-screen layer parked at Unity y=-600 (below -540)
+                        //    must be clipped to the 1080p camera band and NEVER bleed into the bottom margin.
+                        using (var narrowBmp = new Bitmap(220, 540, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(narrowBmp))
+                            {
+                                g.Clear(Color.FromArgb(12, 14, 20));
+                                var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 220, 540), 0.0, null, false);
+                                renderer.Paint(in ctx);
+                            }
+                            Color belowGear = narrowBmp.GetPixel(110, 520);
+                            AssertTrue(belowGear.R < 50 && belowGear.B < 60,
+                                $"Off-screen layer below y=-540 must be vertically clipped, got {belowGear}");
+                        }
+                    }
+                }
+                finally
+                {
+                    if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true);
+                }
+            });
+
+            Test("Bugfix_RespectVAllGearsAndNotes_LoadAndRenderCleanly", () =>
+            {
+                string repoLocalAssets = Path.GetFullPath(Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "DJMaxEditor", "LocalAssets"));
+                string rvDir = Path.Combine(repoLocalAssets, "RespectV");
+                if (!Directory.Exists(Path.Combine(rvDir, "Gears")))
+                {
+                    return; // Skip silently on clean CI checkouts without machine-local unpacked skins
+                }
+
+                var catalog = DJMaxEditor.Preview.RespectVSkinCatalog.Build(repoLocalAssets);
+                var proj = DJMaxEditor.Preview.VsrgPlayfieldProjection.Build(null, DJMaxEditor.Modes.VsrgGameStyle.DjmaxRespectV, 8);
+                string dumpDir = Environment.GetEnvironmentVariable("DJMAX_TEST_DUMP_GEARS_DIR");
+                if (!string.IsNullOrWhiteSpace(dumpDir)) Directory.CreateDirectory(dumpDir);
+
+                var noteBySuffix = new Dictionary<string, DJMaxEditor.Preview.RespectVSkinDescriptor>(StringComparer.OrdinalIgnoreCase);
+                foreach (var nd in catalog.Notes)
+                {
+                    if (nd.Id.StartsWith("Note", StringComparison.OrdinalIgnoreCase) &&
+                        nd.DirectoryPath != null &&
+                        nd.DirectoryPath.IndexOf(@"\RespectV\", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        noteBySuffix[nd.Id.Substring(4)] = nd;
+                    }
+                }
+
+                int rvGearCount = 0;
+                using (var renderer = new DJMaxEditor.Preview.VsrgPlayfieldRenderer())
+                {
+                    renderer.SetProjection(proj);
+                    foreach (var gd in catalog.Gears)
+                    {
+                        if (!gd.HasAssetDirectory || gd.DirectoryPath == null ||
+                            gd.DirectoryPath.IndexOf(@"\RespectV\", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+                        rvGearCount++;
+                        AssertTrue(renderer.Skins.SetGear(gd) && renderer.Skins.Gear != null,
+                            $"Failed to load Respect V gear '{gd.Id}'");
+
+                        string suf = gd.Id.StartsWith("Gear", StringComparison.OrdinalIgnoreCase) ? gd.Id.Substring(4) : gd.Id;
+                        DJMaxEditor.Preview.RespectVSkinDescriptor matchedNote;
+                        if (noteBySuffix.TryGetValue(suf, out matchedNote))
+                        {
+                            renderer.Skins.SetNote(matchedNote);
+                        }
+
+                        var layout8 = renderer.Skins.Gear.GetModeLayout(8, 6);
+                        AssertTrue(layout8 != null && (layout8.UnderNoteLayers.Count + layout8.OverNoteLayers.Count) >= 2,
+                            $"Gear '{gd.Id}' has insufficient visible layers");
+
+                        if (string.Equals(gd.Id, "GearNb", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasLeft = layout8.OverNoteLayers.Any(l => l.Name == "GearLeft") || layout8.UnderNoteLayers.Any(l => l.Name == "GearLeft");
+                            bool hasRight = layout8.OverNoteLayers.Any(l => l.Name == "GearRight") || layout8.UnderNoteLayers.Any(l => l.Name == "GearRight");
+                            AssertTrue(hasLeft && hasRight, "GearNb must include FgPanel GearLeft & GearRight side frames");
+                        }
+                        if (string.Equals(gd.Id, "GearBlueArchive", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasWidePad = layout8.OverNoteLayers.Any(l => l.File == "padBG.png" && l.DrawMode == 1 && l.W > 400f);
+                            AssertTrue(hasWidePad, "GearBlueArchive padBG must use drawMode=1 with full 472px width");
+                        }
+                        if (string.Equals(gd.Id, "GearMusedash", StringComparison.OrdinalIgnoreCase))
+                        {
+                            AssertTrue(renderer.Skins.Gear.Masks.Count >= 2, "GearMusedash must load MapMask SpriteMasks");
+                        }
+
+                        using (var bmp = new Bitmap(360, 540, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.Clear(Color.FromArgb(18, 22, 32));
+                                var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 360, 540), 0.0, null, false);
+                                renderer.Paint(in ctx);
+                            }
+                            if (!string.IsNullOrWhiteSpace(dumpDir))
+                            {
+                                bmp.Save(Path.Combine(dumpDir, gd.Id + ".png"), ImageFormat.Png);
+                            }
+                        }
+                    }
+                }
+                AssertTrue(rvGearCount >= 90, $"Expected all 92 Respect V gears to load and render, got {rvGearCount}");
+
+                // Also load & render all unpacked EZ2ON gears in native 8K mode.
+                string ezDumpDir = Environment.GetEnvironmentVariable("DJMAX_TEST_DUMP_EZ2ON_GEARS_DIR");
+                if (!string.IsNullOrWhiteSpace(ezDumpDir)) Directory.CreateDirectory(ezDumpDir);
+                var ezProj = DJMaxEditor.Preview.VsrgPlayfieldProjection.Build(null, DJMaxEditor.Modes.VsrgGameStyle.Ez2OnReboot, 8);
+                int ezGearCount = 0;
+                using (var ezRenderer = new DJMaxEditor.Preview.VsrgPlayfieldRenderer())
+                {
+                    ezRenderer.SetProjection(ezProj);
+                    foreach (var gd in catalog.Gears)
+                    {
+                        if (!gd.HasAssetDirectory || !gd.IsEz2On) continue;
+                        ezGearCount++;
+                        AssertTrue(ezRenderer.Skins.SetGear(gd) && ezRenderer.Skins.Gear != null,
+                            $"Failed to load EZ2ON gear '{gd.Id}'");
+                        var layout8 = ezRenderer.Skins.Gear.GetModeLayout(8, 8);
+                        AssertTrue(layout8 != null && (layout8.UnderNoteLayers.Count + layout8.OverNoteLayers.Count) >= 1,
+                            $"EZ2ON gear '{gd.Id}' has insufficient visible layers");
+
+                        if (string.Equals(gd.Id, "Ez2OnGear_turtle", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(gd.Id, "Ez2OnGear_star", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasChar = layout8.OverNoteLayers.Any(l => l.Name == "Gear-MainPanel-Character");
+                            AssertTrue(hasChar, $"EZ2ON gear '{gd.Id}' must include Gear-MainPanel-Character");
+                            var layout4 = ezRenderer.Skins.Gear.GetModeLayout(4, 4);
+                            var layout6 = ezRenderer.Skins.Gear.GetModeLayout(8, 6);
+                            AssertTrue(layout4.JudgmentLine != null && layout6.JudgmentLine != null && layout8.JudgmentLine != null &&
+                                !string.Equals(layout4.JudgmentLine.File, layout6.JudgmentLine.File, StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(layout6.JudgmentLine.File, layout8.JudgmentLine.File, StringComparison.OrdinalIgnoreCase),
+                                $"EZ2ON gear '{gd.Id}' must have distinct per-mode 4B/6B/8B JudgmentLines");
+                        }
+                        if (string.Equals(gd.Id, "Ez2OnGear_kings", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(gd.Id, "Ez2OnGear_variousways", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasChar = layout8.OverNoteLayers.Any(l => l.Name == "Gear-MainPanel-Character");
+                            AssertTrue(hasChar, $"EZ2ON gear '{gd.Id}' must include Gear-MainPanel-Character");
+                        }
+                        if (string.Equals(gd.Id, "Ez2OnGear_6th", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var gl = layout8.OverNoteLayers.FirstOrDefault(l => l.Name == "GrooveLight");
+                            AssertTrue(gl != null && gl.DrawMode == 1 && gl.BlendMode == DJMaxEditor.Preview.RespectVSpriteBlendMode.Additive,
+                                "Ez2OnGear_6th GrooveLight must use drawMode=1 and Additive blend");
+                        }
+                        if (string.Equals(gd.Id, "Ez2OnGear_4th", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(gd.Id, "Ez2OnGear_nightfall", StringComparison.OrdinalIgnoreCase))
+                        {
+                            AssertTrue(ezRenderer.Skins.Gear.OuterMaxX < 305f,
+                                $"EZ2ON gear '{gd.Id}' OuterMaxX should not be bloated by stray dust/bloom, got {ezRenderer.Skins.Gear.OuterMaxX}");
+                        }
+
+                        using (var bmp = new Bitmap(360, 540, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.Clear(Color.FromArgb(18, 22, 32));
+                                var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 360, 540), 0.0, null, false);
+                                ezRenderer.Paint(in ctx);
+                            }
+                            if (!string.IsNullOrWhiteSpace(ezDumpDir))
+                            {
+                                bmp.Save(Path.Combine(ezDumpDir, gd.Id + ".png"), ImageFormat.Png);
+                            }
+                        }
+                    }
+                }
+                if (Directory.Exists(Path.Combine(repoLocalAssets, "Ez2On", "gears")))
+                {
+                    AssertTrue(ezGearCount >= 50, $"Expected all 51 EZ2ON gears to load and render, got {ezGearCount}");
+                }
+            });
+
+            Test("Bugfix_LongNoteVerticalNineSlice_NoBlackTransparentEdgeBleed", () =>
+            {
+                // Reproduce EZ2ON O2 B / thin Respect V long notes (e.g., 50x16 with border=[0,5,0,5])
+                // stretched vertically to 180px: without WrapMode.TileFlipXY, GDI+ bilinear filtering
+                // blends the bottom 25-50% of strips.Mid with out-of-bounds transparent black (0,0,0,0).
+                string tmpRoot = Path.Combine(Path.GetTempPath(), "djme_ln_bleed_" + Guid.NewGuid().ToString("N"));
+                string noteDir = Path.Combine(tmpRoot, "Ez2On", "notes", "Ez2OnNote_TestThin");
+                Directory.CreateDirectory(noteDir);
+                try
+                {
+                    using (var bmp = new Bitmap(50, 16, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(bmp))
+                            g.Clear(Color.FromArgb(255, 110, 230, 255)); // bright solid cyan
+                        bmp.Save(Path.Combine(noteDir, "cyan.png"), ImageFormat.Png);
+                    }
+                    string manifestJson = @"{
+  ""id"": ""Ez2OnNote_TestThin"",
+  ""displayName"": ""TestThin"",
+  ""source"": ""EZ2ON"",
+  ""modes"": {
+    ""4B"": {
+      ""Track1"": { ""single"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,0,0,0] }, ""long"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,5,0,5] } },
+      ""Track2"": { ""single"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,0,0,0] }, ""long"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,5,0,5] } },
+      ""Track3"": { ""single"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,0,0,0] }, ""long"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,5,0,5] } },
+      ""Track4"": { ""single"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,0,0,0] }, ""long"": { ""file"": ""cyan.png"", ""w"": 50, ""h"": 16, ""border"": [0,5,0,5] } }
+    }
+  }
+}";
+                    File.WriteAllText(Path.Combine(noteDir, "manifest.json"), manifestJson);
+
+                    var model = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                    var ins = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                    model.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                    model.Instruments.Add(ins);
+                    var tr0 = new TrackData(0);
+                    model.Tracks.AddTrack(tr0);
+                    var tr3 = new TrackData(3);
+                    // One long note spanning ticks 48..240 (rendered tall in upper playfield at tick 0)
+                    tr3.AddEvent(new EventData { EventType = EventType.Note, TrackId = 3, Tick = 48, Duration = 192, Instrument = ins });
+                    model.Tracks.AddTrack(tr3);
+
+                    var proj = DJMaxEditor.Preview.VsrgPlayfieldProjection.Build(model, DJMaxEditor.Modes.VsrgGameStyle.DjmaxRespectV, 4);
+                    var noteDesc = new DJMaxEditor.Preview.RespectVSkinDescriptor("Ez2OnNote_TestThin", "TestThin", noteDir, "#6EE6FF", "EZ2ON");
+                    using (var renderer = new DJMaxEditor.Preview.VsrgPlayfieldRenderer())
+                    {
+                        renderer.SetProjection(proj);
+                        AssertTrue(renderer.Skins.SetNote(noteDesc), "Synthetic thin note skin must load");
+
+                        using (var bmp = new Bitmap(320, 540, PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.Clear(Color.Black);
+                                var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 320, 540), 0.0, null, false);
+                                renderer.Paint(in ctx);
+                            }
+
+                            // Locate column 1 center horizontally (stay strictly above the vector judgment line at y~464)
+                            // and verify EVERY row of the stretched long note body stays uniformly bright cyan with ZERO dark fade.
+                            int colX = -1;
+                            int minY = int.MaxValue, maxY = int.MinValue;
+                            for (int x = 40; x < 200; x++)
+                            {
+                                int cyanRows = 0;
+                                for (int y = 40; y < 400; y++)
+                                {
+                                    Color c = bmp.GetPixel(x, y);
+                                    if (c.B > 200 && c.G > 180 && c.R > 80) cyanRows++;
+                                }
+                                if (cyanRows > 100)
+                                {
+                                    colX = x + 6; // step safely inside column interior
+                                    break;
+                                }
+                            }
+                            AssertTrue(colX > 0, "Expected long note column to render bright cyan pixels");
+                            for (int y = 40; y < 400; y++)
+                            {
+                                Color c = bmp.GetPixel(colX, y);
+                                if (c.B > 200 && c.G > 180)
+                                {
+                                    if (y < minY) minY = y;
+                                    if (y > maxY) maxY = y;
+                                }
+                            }
+                            int spanH = maxY - minY;
+                            AssertTrue(spanH >= 120, $"Expected tall stretched long note (>=120px), got {spanH}px");
+                            for (int y = minY + 4; y <= maxY - 4; y++)
+                            {
+                                Color c = bmp.GetPixel(colX, y);
+                                AssertTrue(c.B > 190 && c.G > 170,
+                                    $"Long note must not fade to black at y={y} (span {minY}..{maxY}), got {c}");
+                            }
+                        }
+                    }
+
+                    // Also render real EZ2ON O2 B long note if unpacked local assets exist.
+                    string repoLocalAssets = Path.GetFullPath(Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "DJMaxEditor", "LocalAssets"));
+                    string o2bDir = Path.Combine(repoLocalAssets, "Ez2On", "notes", "Ez2OnNote_o2b");
+                    string o2jamGearDir = Path.Combine(repoLocalAssets, "Ez2On", "gears", "Ez2OnGear_o2jam");
+                    if (Directory.Exists(o2bDir) && Directory.Exists(o2jamGearDir))
+                    {
+                        var ezModel = new PlayerData { Tempo = 120f, TickPerMinute = 192 };
+                        var ins2 = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                        ezModel.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                        ezModel.Instruments.Add(ins2);
+                        ezModel.Tracks.AddTrack(new TrackData(0));
+                        for (uint tid = 3; tid <= 10; tid++)
+                        {
+                            var tr = new TrackData(tid);
+                            if (tid == 6 || tid == 7)
+                                tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = tid, Tick = 48, Duration = 240, Instrument = ins2 });
+                            ezModel.Tracks.AddTrack(tr);
+                        }
+                        var ezProj = DJMaxEditor.Preview.VsrgPlayfieldProjection.Build(ezModel, DJMaxEditor.Modes.VsrgGameStyle.Ez2OnReboot, 8);
+                        var o2bDesc = new DJMaxEditor.Preview.RespectVSkinDescriptor("Ez2OnNote_o2b", "O2 B", o2bDir, "#6EE6FF", "EZ2ON");
+                        var o2gDesc = new DJMaxEditor.Preview.RespectVSkinDescriptor("Ez2OnGear_o2jam", "O2Jam", o2jamGearDir, "#6EE6FF", "EZ2ON");
+                        using (var ezRen = new DJMaxEditor.Preview.VsrgPlayfieldRenderer())
+                        {
+                            ezRen.SetProjection(ezProj);
+                            AssertTrue(ezRen.Skins.SetGear(o2gDesc), "O2Jam gear must load");
+                            AssertTrue(ezRen.Skins.SetNote(o2bDesc), "O2 B note must load");
+                            using (var bmp = new Bitmap(360, 540, PixelFormat.Format32bppArgb))
+                            {
+                                using (Graphics g = Graphics.FromImage(bmp))
+                                {
+                                    g.Clear(Color.FromArgb(14, 16, 22));
+                                    var ctx = new DJMaxEditor.Preview.GameplayPreviewRenderContext(g, new RectangleF(0, 0, 360, 540), 0.0, null, false);
+                                    ezRen.Paint(in ctx);
+                                }
+                                string dumpLn = Environment.GetEnvironmentVariable("DJMAX_TEST_DUMP_LN_PNG");
+                                if (!string.IsNullOrWhiteSpace(dumpLn))
+                                {
+                                    bmp.Save(dumpLn, ImageFormat.Png);
+                                }
+                                // Find the cyan O2 B long note column (Track 7 -> col 4) and assert no black fade in its lower 30%
+                                int bx = -1, yTop = int.MaxValue, yBot = int.MinValue;
+                                for (int x = 140; x < 230; x++)
+                                {
+                                    int hits = 0;
+                                    for (int y = 40; y < 340; y++)
+                                    {
+                                        Color c = bmp.GetPixel(x, y);
+                                        if (c.B > 180 && c.G > 140 && c.R < 150) hits++;
+                                    }
+                                    if (hits > 80) { bx = x + 3; break; }
+                                }
+                                AssertTrue(bx > 0, "Expected O2 B cyan long note column to render");
+                                for (int y = 40; y < 340; y++)
+                                {
+                                    Color c = bmp.GetPixel(bx, y);
+                                    if (c.B > 160 && c.G > 120)
+                                    {
+                                        if (y < yTop) yTop = y;
+                                        if (y > yBot) yBot = y;
+                                    }
+                                }
+                                AssertTrue(yBot - yTop >= 100, $"Expected tall O2 B long note, got {yBot - yTop}px");
+                                for (int y = yTop + 6; y <= yBot - 6; y++)
+                                {
+                                    Color c = bmp.GetPixel(bx, y);
+                                    AssertTrue(c.B > 120 || c.R > 120 || c.G > 120,
+                                        $"O2 B long note must not fade to black at y={y} ({yTop}..{yBot}), got {c}");
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true);
+                }
+            });
+
+            Test("LaneGuide_Ez2On4k5k6k8k_AutoDetectsAndDrawsKeySideAndTrack22BgmZones", () =>
+            {
+                var zr = new DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer();
+                string[] themeNames = zr.Themes.Select(t => t.GetName()).ToArray();
+                foreach (string expected in new[] { "EZ2ON 4K", "EZ2ON 5K", "EZ2ON 6K", "EZ2ON 8K" })
+                {
+                    AssertTrue(themeNames.Contains(expected),
+                        $"ZonesRenderer must register '{expected}' Lane Guide theme");
+                }
+
+                Func<int, PlayerData> makeEzChart = keyCount =>
+                {
+                    var m = new PlayerData
+                    {
+                        Tempo = 130f,
+                        TickPerMinute = 192,
+                        SourceFormat = ChartFormat.Ez2OnEzff
+                    };
+                    var ins = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                    m.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                    m.Instruments.Add(ins);
+                    for (uint t = 0; t < 24; t++)
+                    {
+                        var tr = new TrackData(t) { TrackName = "Track_" + t.ToString("00") };
+                        if (t >= 3 && t < 3 + (uint)keyCount)
+                        {
+                            tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = t, Tick = 48, Duration = 6, Instrument = ins });
+                        }
+                        m.Tracks.AddTrack(tr);
+                    }
+                    return m;
+                };
+
+                AssertTrue(DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(makeEzChart(4)) == "EZ2ON 4K",
+                    "EZ2ON 4K chart must auto-select EZ2ON 4K");
+                AssertTrue(DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(makeEzChart(5)) == "EZ2ON 5K",
+                    "EZ2ON 5K chart must auto-select EZ2ON 5K");
+                AssertTrue(DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(makeEzChart(6)) == "EZ2ON 6K",
+                    "EZ2ON 6K chart must auto-select EZ2ON 6K");
+                AssertTrue(DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(makeEzChart(8)) == "EZ2ON 8K",
+                    "EZ2ON 8K chart must auto-select EZ2ON 8K");
+
+                // Empty .ez chart falls back to EzffMetadata.DetectedKeyCount.
+                var emptyEz8 = new PlayerData
+                {
+                    Tempo = 120f,
+                    TickPerMinute = 192,
+                    SourceFormat = ChartFormat.Ez2OnEzff,
+                    EzffMetadata = new DJMaxEditor.Files.Ez2On.EzffMetadata { DetectedKeyCount = 8 }
+                };
+                AssertTrue(DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer.ResolveAutoZoneName(emptyEz8) == "EZ2ON 8K",
+                    "Empty EZ2ON chart with DetectedKeyCount=8 must auto-select EZ2ON 8K");
+
+                // Render EZ2ON 8K across tracks 0..63 and verify Side L (3), Keys (4..9), Side R (10), and Track 22..63 BGM top label + borders.
+                var ez8Renderer = zr.Themes.First(t => t.GetName() == "EZ2ON 8K");
+                const int trackH = 120;
+                const int canvasW = 500;
+                var gw = new DJMaxEditor.Controls.Editor.GraphicsWrapper();
+
+                Func<int, Bitmap> renderSingleTrack = trackIdx =>
+                {
+                    var bmp = new Bitmap(canvasW, trackH, PixelFormat.Format32bppArgb);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.FromArgb(16, 22, 32));
+                        gw.UpdateGraphics(g);
+                        ez8Renderer.DrawZones(gw, trackIdx, 0, 0, canvasW, trackH, new Rectangle(0, 0, canvasW, trackH));
+                        gw.UpdateGraphics(null);
+                    }
+                    return bmp;
+                };
+
+                Color sideColor = Color.FromArgb(0xFF, 0xCB, 0xF3, 0xF0);
+                Color keyColor = Color.FromArgb(0xFF, 0xFF, 0x9F, 0x1C);
+                Color bgmColor = Color.CornflowerBlue;
+
+                using (Bitmap t3 = renderSingleTrack(3))
+                {
+                    AssertTrue(t3.GetPixel(10, 1).ToArgb() == sideColor.ToArgb(), "EZ2ON 8K Track 3 (Side L) top border must be Player2Visible");
+                    AssertTrue(t3.GetPixel(10, trackH - 2).ToArgb() == sideColor.ToArgb(), "EZ2ON 8K Track 3 (Side L) bottom border must be Player2Visible");
+                }
+                using (Bitmap t4 = renderSingleTrack(4))
+                {
+                    AssertTrue(t4.GetPixel(10, 1).ToArgb() == keyColor.ToArgb(), "EZ2ON 8K Track 4 (Keys start) top border must be Player1Visible");
+                }
+                using (Bitmap t9 = renderSingleTrack(9))
+                {
+                    AssertTrue(t9.GetPixel(10, trackH - 2).ToArgb() == keyColor.ToArgb(), "EZ2ON 8K Track 9 (Keys end) bottom border must be Player1Visible");
+                }
+                using (Bitmap t10 = renderSingleTrack(10))
+                {
+                    AssertTrue(t10.GetPixel(10, 1).ToArgb() == sideColor.ToArgb(), "EZ2ON 8K Track 10 (Side R) top border must be Player2Visible");
+                    AssertTrue(t10.GetPixel(10, trackH - 2).ToArgb() == sideColor.ToArgb(), "EZ2ON 8K Track 10 (Side R) bottom border must be Player2Visible");
+                }
+                using (Bitmap t15 = renderSingleTrack(15))
+                {
+                    Color bg = Color.FromArgb(16, 22, 32);
+                    AssertTrue(t15.GetPixel(10, 1).ToArgb() == bg.ToArgb() && t15.GetPixel(10, trackH - 2).ToArgb() == bg.ToArgb(),
+                        "EZ2ON 8K reserved Track 15 must not draw zone borders");
+                }
+                using (Bitmap t22 = renderSingleTrack(22))
+                {
+                    AssertTrue(t22.GetPixel(10, 1).ToArgb() == bgmColor.ToArgb(),
+                        "EZ2ON 8K Track 22 (BGM start) top border must be CornflowerBlue");
+                    int labelPixels = 0;
+                    for (int y = 10; y < 60; y++)
+                    {
+                        for (int x = 35; x < 360; x++)
+                        {
+                            Color c = t22.GetPixel(x, y);
+                            if (c.B > 150 && c.R < 150) labelPixels++;
+                        }
+                    }
+                    AssertTrue(labelPixels > 50,
+                        $"EZ2ON BGM label must render at top of Track 22 (found {labelPixels} pixels)");
+                }
+                using (Bitmap t63 = renderSingleTrack(63))
+                {
+                    AssertTrue(t63.GetPixel(10, trackH - 2).ToArgb() == bgmColor.ToArgb(),
+                        "EZ2ON 8K Track 63 (BGM end) bottom border must be CornflowerBlue");
+                }
+            });
+
+            Test("Bugfix_SurfaceSwitchPreservesZoom_And_FractionalZoomHasNoUnpaintedRowGap", () =>
+            {
+                // 1. Switching Horizontal -> Vertical -> Horizontal must preserve Horizontal zoom (not apply Vertical's 0.22 px/vtick -> 44%).
+                var model = new PlayerData { Tempo = 130f, TickPerMinute = 192, SourceFormat = ChartFormat.Ez2OnEzff };
+                var ins = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                model.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                model.Instruments.Add(ins);
+                for (uint t = 0; t < 32; t++)
+                {
+                    var tr = new TrackData(t) { TrackName = "Track_" + t.ToString("00") };
+                    if (t >= 3 && t <= 6)
+                    {
+                        tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = t, Tick = 48, Duration = 6, Instrument = ins });
+                    }
+                    model.Tracks.AddTrack(tr);
+                }
+                var doc = new EditorDocumentContext(model, "Airwave_4K_SHD.ez");
+                using (var form = new EditorForm())
+                {
+                    form.Bind(doc);
+                    AssertTrue(Math.Abs(form.Editor.GetZoom() - EditorControl.DefaultZoom) < 0.0001f,
+                        $"Initial horizontal zoom must be {EditorControl.DefaultZoom}, got {form.Editor.GetZoom()}");
+
+                    form.Editor.SetZoom(0.75f);
+                    form.SwitchSurface(EditorSurfaceKind.VerticalVsrg);
+                    form.ActiveSurface.PlayheadVirtualTick = 2304;
+                    form.SwitchSurface(EditorSurfaceKind.Horizontal);
+
+                    AssertTrue(Math.Abs(form.Editor.GetZoom() - 0.75f) < 0.0001f,
+                        $"Switching Vertical->Horizontal must preserve horizontal zoom 0.75, got {form.Editor.GetZoom()}");
+                    AssertTrue(form.ActiveSurface.PlayheadVirtualTick == 2304,
+                        $"Switching Vertical->Horizontal must preserve playhead tick 2304, got {form.ActiveSurface.PlayheadVirtualTick}");
+                }
+
+                // 2. Even at fractional zoom 0.22f (44%, where 120 * 0.22 = 26.4px), TracksRenderer must leave
+                // ZERO unpainted 1px row gaps and ZERO stale cyan horizontal smear trails across scrolled redraws.
+                const float fracZoom = 0.22f;
+                const int w = 480;
+                const int h = 760;
+                var eventsRenderer = new DJMaxEditor.Controls.Editor.Renderers.EventsRenderer();
+                var zonesRenderer = new DJMaxEditor.Controls.Editor.Renderers.ZonesRenderer();
+                using (var tracksRenderer = new DJMaxEditor.Controls.Editor.Renderers.TracksRenderer(eventsRenderer, zonesRenderer))
+                using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.None;
+                    g.Clear(Color.Magenta); // Sentinel color: MUST be 100% overwritten without prior Clear()
+
+                    var gw = new DJMaxEditor.Controls.Editor.GraphicsWrapper();
+                    gw.UpdateGraphics(g);
+                    var drawableZone = new Rectangle(0, 0, 20000, 32 * 120);
+                    int beatSize = EventData.VirtualTickSize * 192;
+                    int blockSize = beatSize / 8;
+
+                    // Render 8 shifted frames directly over the same buffer (no g.Clear between frames) to catch any unpainted 1px row gap.
+                    for (int step = 0; step < 8; step++)
+                    {
+                        int originX = step * 15;
+                        int vW = (int)Math.Ceiling(w / (double)fracZoom) + 12;
+                        int vH = (int)Math.Ceiling(h / (double)fracZoom) + 12;
+                        var bounds = new Rectangle(originX, 0, vW, vH);
+                        gw.BeginDeviceSpace(fracZoom, fracZoom, -originX * fracZoom, 0f);
+                        tracksRenderer.RenderTrackBackgroundAndGrid(gw, model.Tracks, bounds, beatSize, blockSize, 20000, drawableZone, bounds);
+                        gw.EndDeviceSpace();
+                    }
+
+                    int magentaLeaks = 0;
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x += 4)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            if (c.R == 255 && c.G == 0 && c.B == 255)
+                            {
+                                magentaLeaks++;
+                            }
+                        }
+                    }
+                    AssertTrue(magentaLeaks == 0,
+                        $"Fractional zoom 0.22f left {magentaLeaks} unpainted sentinel pixels between tracks");
+
+                    // Verify previously-buggy gap rows (52, 184, 316, 448, 580, 712) have no horizontal cyan smear trails
+                    // (at most 3 cyan vertical beat lines across width 480 at beat spacing 253.4px).
+                    foreach (int gapY in new[] { 52, 184, 316, 448, 580, 712 })
+                    {
+                        int cyanCount = 0;
+                        for (int x = 0; x < w; x++)
+                        {
+                            Color c = bmp.GetPixel(x, gapY);
+                            if (c.B > 130 && c.G > 110 && c.R < 80)
+                            {
+                                cyanCount++;
+                            }
+                        }
+                        AssertTrue(cyanCount <= 4,
+                            $"Row y={gapY} at zoom 0.22f must not accumulate horizontal cyan smear (found {cyanCount} cyan pixels)");
+                    }
+                }
+            });
+
+            Test("Shortcuts_HorizontalAndVerticalParity_WheelCtrlDNavigationShiftArrowAndTransforms", () =>
+            {
+                // Build an editable EZ2ON 4K chart (tracks 3..6 playable + 22..26 BGM) long enough for scrolling.
+                var model = new PlayerData { Tempo = 130f, TickPerMinute = 192, SourceFormat = ChartFormat.Ez2OnEzff };
+                var ins = new InstrumentData { InsNum = 1, Name = "hit.wav" };
+                model.Instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+                model.Instruments.Add(ins);
+                for (uint t = 0; t < 28; t++)
+                {
+                    var tr = new TrackData(t) { TrackName = "Track_" + t.ToString("00") };
+                    if (t == 3)
+                    {
+                        // Off-grid note at tick 51 (virtual 306) for Quantize test, plus far note for scrollbar range.
+                        tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = t, Tick = 51, Duration = 6, Instrument = ins });
+                        tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = t, Tick = 4800, Duration = 6, Instrument = ins });
+                    }
+                    else if (t >= 22 && t <= 27)
+                    {
+                        tr.AddEvent(new EventData { EventType = EventType.Note, TrackId = t, Tick = 96, Duration = 6, Instrument = ins });
+                    }
+                    model.Tracks.AddTrack(tr);
+                }
+
+                var doc = new EditorDocumentContext(model, "parity_4k.ez");
+                using (var form = new EditorForm())
+                {
+                    form.Size = new Size(900, 600);
+                    form.Bind(doc);
+
+                    EditorControl h = form.Editor;
+                    var v = form.VerticalSurface;
+                    h.NoteValue = 8; // quantize step = 24 native ticks = 144 virtual ticks
+
+                    // 1. Wheel parity: Ctrl+Wheel and Alt+Wheel zoom on BOTH Horizontal and Vertical.
+                    float hZoom0 = h.GetZoom();
+                    h.HandleMouseWheelInput(120, Keys.Control, 100);
+                    AssertTrue(h.GetZoom() > hZoom0, "Horizontal Ctrl+Wheel up must zoom in");
+                    float hZoom1 = h.GetZoom();
+                    h.HandleMouseWheelInput(-120, Keys.Alt, 100);
+                    AssertTrue(h.GetZoom() < hZoom1, "Horizontal Alt+Wheel down must zoom out");
+
+                    // Horizontal Shift+Wheel scrolls horizontally.
+                    var hBarField = typeof(EditorControl).GetField("hScrollBar", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var hBar = (DJMaxEditor.UI.StudioScrollBar)hBarField.GetValue(h);
+                    h.UpdateScrollbars();
+                    int hScroll0 = hBar.Value;
+                    h.HandleMouseWheelInput(-120, Keys.Shift, 100);
+                    AssertTrue(hBar.Value > hScroll0, "Horizontal Shift+Wheel down must scroll timeline right");
+
+                    // Horizontal End / Home / PageDown / PageUp navigation.
+                    AssertTrue(h.HandleEditorShortcut(Keys.End), "Horizontal End must be handled");
+                    AssertTrue(hBar.Value > hScroll0, "Horizontal End must jump toward timeline end");
+                    AssertTrue(h.HandleEditorShortcut(Keys.Home), "Horizontal Home must be handled");
+                    AssertTrue(hBar.Value == hBar.Minimum, "Horizontal Home must jump to timeline start");
+                    AssertTrue(h.HandleEditorShortcut(Keys.PageDown), "Horizontal PageDown must be handled");
+                    int afterPgDn = hBar.Value;
+                    AssertTrue(afterPgDn > 0, "Horizontal PageDown must advance timeline");
+                    AssertTrue(h.HandleEditorShortcut(Keys.PageUp), "Horizontal PageUp must be handled");
+                    AssertTrue(hBar.Value < afterPgDn, "Horizontal PageUp must rewind timeline");
+
+                    // Horizontal Ctrl+D duplicates selection; Esc deselects.
+                    EventData note0 = model.Tracks.GetTrackAtIndex(3).Events.First();
+                    doc.Selection.Replace(new[] { note0 });
+                    int beforeDup = model.Tracks.Events.Length;
+                    AssertTrue(h.HandleEditorShortcut(Keys.Control | Keys.D), "Horizontal Ctrl+D must be handled");
+                    AssertTrue(model.Tracks.Events.Length == beforeDup + 1, "Horizontal Ctrl+D must duplicate selection");
+                    doc.UndoManager.Undo();
+                    AssertTrue(model.Tracks.Events.Length == beforeDup, "Undo must revert Horizontal Ctrl+D");
+
+                    // Horizontal Ctrl+M (Mirror), Ctrl+] (Rotate), Ctrl+Q (Quantize).
+                    doc.Selection.Replace(new[] { note0 });
+                    AssertTrue(h.HandleEditorShortcut(Keys.Control | Keys.M), "Horizontal Ctrl+M must be handled");
+                    AssertTrue(note0.TrackId == 6, $"Horizontal Ctrl+M must mirror 4K Track 3 -> 6, got {note0.TrackId}");
+                    AssertTrue(h.HandleEditorShortcut(Keys.Control | Keys.OemCloseBrackets), "Horizontal Ctrl+] must rotate right");
+                    AssertTrue(note0.TrackId == 3, $"Horizontal Ctrl+] must rotate 4K Track 6 -> 3, got {note0.TrackId}");
+                    AssertTrue(h.HandleEditorShortcut(Keys.Control | Keys.Q), "Horizontal Ctrl+Q must quantize");
+                    AssertTrue(note0.VirtualTick == 288, $"Horizontal Ctrl+Q must snap vtick 306 -> 288 (1/8 grid), got {note0.VirtualTick}");
+                    AssertTrue(h.HandleEditorShortcut(Keys.Escape), "Horizontal Esc must deselect");
+                    AssertTrue(doc.Selection.Count == 0, "Horizontal Esc must clear selection");
+
+                    // 2. Vertical parity: Ctrl+Wheel, Alt+Wheel, Ctrl+D, Shift+Up (4x), Ctrl+M, Ctrl+].
+                    form.SwitchSurface(EditorSurfaceKind.VerticalVsrg);
+                    double vZoom0 = v.TimeZoom;
+                    v.HandleMouseWheelInput(120, Keys.Control, 200);
+                    AssertTrue(v.TimeZoom > vZoom0, "Vertical Ctrl+Wheel up must zoom in");
+                    double vZoom1 = v.TimeZoom;
+                    v.HandleMouseWheelInput(-120, Keys.Alt, 200);
+                    AssertTrue(v.TimeZoom < vZoom1, "Vertical Alt+Wheel down must zoom out");
+
+                    // Vertical Shift+Up nudges by 4x quantize step (4 * 144 = 576 vticks).
+                    doc.Selection.Replace(new[] { note0 });
+                    int vtickBefore = note0.VirtualTick;
+                    AssertTrue(v.HandleCanvasKeyDown(Keys.Shift | Keys.Up), "Vertical Shift+Up must be handled");
+                    AssertTrue(note0.VirtualTick == vtickBefore + 144 * 4,
+                        $"Vertical Shift+Up must nudge 4x step (+576), got +{note0.VirtualTick - vtickBefore}");
+
+                    // Vertical Ctrl+D duplicates selection.
+                    int vBeforeDup = model.Tracks.Events.Length;
+                    AssertTrue(v.HandleCanvasKeyDown(Keys.Control | Keys.D), "Vertical Ctrl+D must be handled");
+                    AssertTrue(model.Tracks.Events.Length == vBeforeDup + 1, "Vertical Ctrl+D must duplicate selection");
+
+                    // Vertical Ctrl+M mirrors with empty selection too.
+                    doc.Selection.Clear();
+                    AssertTrue(v.HandleCanvasKeyDown(Keys.Control | Keys.M), "Vertical Ctrl+M must be handled");
+                    AssertTrue(note0.TrackId == 6, $"Vertical Ctrl+M must mirror 4K Track 3 -> 6, got {note0.TrackId}");
+
+                    // 3. MainForm deselect menu must NOT steal Ctrl+D (DisplayString = "Esc", ShortcutKeys = None),
+                    //    and Ctrl+NumPad0 must reset zoom identically to Ctrl+D0 in both Horizontal and Vertical views.
+                    using (var main = new MainForm())
+                    {
+                        var deselectItem = typeof(MainForm)
+                            .GetField("deselectToolStripMenuItem", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                            ?.GetValue(main) as ToolStripMenuItem;
+                        AssertTrue(deselectItem != null, "MainForm must have deselectToolStripMenuItem");
+                        AssertTrue(deselectItem.ShortcutKeys == Keys.None,
+                            $"deselectToolStripMenuItem must not bind Ctrl+D, got {deselectItem.ShortcutKeys}");
+                        AssertTrue(deselectItem.ShortcutKeyDisplayString == "Esc",
+                            $"deselectToolStripMenuItem display string must be 'Esc', got '{deselectItem.ShortcutKeyDisplayString}'");
+
+                        var homeFormField = typeof(MainForm).GetField("m_homeForm", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        var processCmdKey = typeof(MainForm).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        AssertTrue(homeFormField != null && processCmdKey != null, "MainForm must expose m_homeForm and ProcessCmdKey");
+
+                        object prevHome = homeFormField.GetValue(main);
+                        homeFormField.SetValue(main, form);
+                        try
+                        {
+                            form.SwitchSurface(EditorSurfaceKind.Horizontal);
+                            form.Editor.SetZoom(0.75f);
+                            object[] argsH = { new Message(), Keys.Control | Keys.NumPad0 };
+                            AssertTrue((bool)processCmdKey.Invoke(main, argsH), "Ctrl+NumPad0 must be handled in Horizontal view");
+                            AssertTrue(Math.Abs(form.Editor.GetZoom() - EditorControl.DefaultZoom) < 0.0001f,
+                                $"Ctrl+NumPad0 must reset Horizontal zoom to {EditorControl.DefaultZoom}, got {form.Editor.GetZoom()}");
+
+                            form.SwitchSurface(EditorSurfaceKind.VerticalVsrg);
+                            form.VerticalSurface.TrySetTimeZoom(0.45f);
+                            object[] argsV = { new Message(), Keys.Control | Keys.NumPad0 };
+                            AssertTrue((bool)processCmdKey.Invoke(main, argsV), "Ctrl+NumPad0 must be handled in Vertical view");
+                            AssertTrue(Math.Abs(form.VerticalSurface.TimeZoom - DJMaxEditor.Controls.VerticalEditor.VerticalEditorLayout.DefaultPixelsPerVirtualTick) < 0.001,
+                                $"Ctrl+NumPad0 must reset Vertical zoom to default, got {form.VerticalSurface.TimeZoom}");
+                        }
+                        finally
+                        {
+                            homeFormField.SetValue(main, prevHome);
+                        }
+                    }
                 }
             });
         }

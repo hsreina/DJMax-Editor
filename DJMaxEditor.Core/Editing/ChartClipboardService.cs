@@ -57,33 +57,44 @@ namespace DJMaxEditor.Editor
 
         public bool CutSelection()
         {
+            if (_document.Selection.Count == 0 ||
+                !DocumentMutationGuard.CanMutate(_document.Model, true, out _))
+            {
+                return false;
+            }
             return CopySelection() && _document.Edits.DeleteSelection();
         }
 
         public IList<EventData> DuplicateSelection(int virtualTickOffset)
         {
-            if (_document.Selection.Count == 0 || virtualTickOffset <= 0)
+            if (_document.Selection.Count == 0 ||
+                virtualTickOffset <= 0 ||
+                !DocumentMutationGuard.CanMutate(_document.Model, true, out _) ||
+                _document.Model.Tracks == null ||
+                _document.Model.Tracks.Count == 0)
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
 
-            int earliestTick = int.MaxValue;
+            var clones = new List<EventData>(_document.Selection.Count);
             foreach (EventData selected in _document.Selection.Items)
             {
-                earliestTick = Math.Min(earliestTick, selected.VirtualTick);
+                if (selected == null) continue;
+                long tick = (long)selected.VirtualTick + virtualTickOffset;
+                if (tick < 0 || tick > int.MaxValue)
+                {
+                    return new ReadOnlyCollection<EventData>(new List<EventData>());
+                }
+                var clone = (EventData)selected.Clone();
+                clone.VirtualTick = (int)tick;
+                clones.Add(clone);
             }
 
-            long destination = (long)earliestTick + virtualTickOffset;
-            if (destination < 0 || destination > int.MaxValue)
+            if (clones.Count == 0 || !_document.Edits.AddEvents(clones))
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
-
-            if (!CopySelection())
-            {
-                return new ReadOnlyCollection<EventData>(new List<EventData>());
-            }
-            return PasteAt((int)destination);
+            return new ReadOnlyCollection<EventData>(clones);
         }
 
         public IList<EventData> PasteAt(int destinationVirtualTick)
@@ -141,8 +152,8 @@ namespace DJMaxEditor.Editor
         }
 
         // Pasted notes must reference instruments owned by the destination document:
-        // reuse the instrument with the same InsNum when it exists, otherwise stage it
-        // to be committed together with the undoable add action.
+        // prefer an exact non-placeholder Name match, otherwise reuse the instrument
+        // with the same InsNum when it exists, or stage a new one for undoable add.
         private InstrumentData ResolveInstrument(InstrumentData source, List<InstrumentData> pendingAdditions)
         {
             if (source == null)
@@ -151,6 +162,29 @@ namespace DJMaxEditor.Editor
             }
 
             var instruments = _document.Model.Instruments;
+            bool hasDistinctName = !string.IsNullOrWhiteSpace(source.Name) &&
+                !string.Equals(source.Name, "none", StringComparison.OrdinalIgnoreCase);
+
+            if (hasDistinctName)
+            {
+                for (int i = 0; i < instruments.Count; i++)
+                {
+                    InstrumentData existing = instruments[i];
+                    if (existing != null &&
+                        string.Equals(existing.Name, source.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return existing;
+                    }
+                }
+                for (int i = 0; i < pendingAdditions.Count; i++)
+                {
+                    if (string.Equals(pendingAdditions[i].Name, source.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return pendingAdditions[i];
+                    }
+                }
+            }
+
             for (int i = 0; i < instruments.Count; i++)
             {
                 InstrumentData existing = instruments[i];

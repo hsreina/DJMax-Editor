@@ -201,7 +201,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
             Rectangle rect = layout.CanvasRect;
             VsrgModeProfile profile = layout.Profile;
             VsrgGameStyle style = profile != null ? profile.GameStyle : VsrgGameStyle.DjmaxRespectV;
-            int auxSig = ComputeAuxSignature(layout.AuxColumns);
+            int auxSig = GetCachedAuxSignature(layout.AuxColumns);
 
             // Axis-aligned rects + pre-baked 1:1 32bppPArgb sprites: NearestNeighbor + HighSpeed
             // produces razor-sharp edges and avoids expensive per-frame GDI+ resampling.
@@ -546,22 +546,53 @@ namespace DJMaxEditor.Controls.VerticalEditor
             g.DrawImageUnscaled(_waveBitmap, dstX, dstY);
         }
 
+        private IReadOnlyList<VerticalAuxColumn> _cachedAuxColsRef;
+        private int _cachedAuxColsCount = -1;
+        private int _cachedAuxSig;
+
+        private int[] _cachedDensityRef;
+        private int _cachedDensityVersion = int.MinValue;
+        private int _cachedDensityHash;
+
+        private IDictionary<int, double> _cachedMeasureRatiosRef;
+        private int _cachedMeasureRatiosCount = -1;
+        private int _cachedDefaultMeasure = -1;
+        private readonly List<double> _cachedMeasureStarts = new List<double>(256);
+
         private void AllocateWaveBuffer(int w, int h)
         {
-            ReleaseWaveBuffer();
+            ReleaseWaveBuffer(true);
             _waveW = w;
             _waveH = h;
             _wavePixels = new int[w * h];
             _wavePixelsHandle = GCHandle.Alloc(_wavePixels, GCHandleType.Pinned);
-            _waveBitmap = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, _wavePixelsHandle.AddrOfPinnedObject());
+            try
+            {
+                _waveBitmap = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, _wavePixelsHandle.AddrOfPinnedObject());
+            }
+            catch
+            {
+                if (_wavePixelsHandle.IsAllocated)
+                {
+                    _wavePixelsHandle.Free();
+                }
+                _wavePixels = null;
+                _waveW = 0;
+                _waveH = 0;
+                throw;
+            }
             _waveCacheValid = false;
         }
 
-        private void ReleaseWaveBuffer()
+        private void ReleaseWaveBuffer(bool disposing = true)
         {
-            if (_waveBitmap != null)
+            if (disposing && _waveBitmap != null)
             {
                 _waveBitmap.Dispose();
+                _waveBitmap = null;
+            }
+            else if (!disposing)
+            {
                 _waveBitmap = null;
             }
             if (_wavePixelsHandle.IsAllocated)
@@ -572,6 +603,11 @@ namespace DJMaxEditor.Controls.VerticalEditor
             _waveW = 0;
             _waveH = 0;
             _waveCacheValid = false;
+        }
+
+        ~VerticalChartRenderer()
+        {
+            ReleaseWaveBuffer(false);
         }
 
         private void RasterizeWaveRange(
@@ -667,6 +703,14 @@ namespace DJMaxEditor.Controls.VerticalEditor
             {
                 measureIndex = Math.Max(0, (int)Math.Floor(bottomTick / defaultMeasure));
                 measureStart = measureIndex * (double)defaultMeasure;
+            }
+            else
+            {
+                EnsureMeasureStartCache(ratios, defaultMeasure, topTick + defaultMeasure);
+                measureIndex = FindFirstMeasureIndexAtOrBefore(_cachedMeasureStarts, bottomTick);
+                measureStart = measureIndex < _cachedMeasureStarts.Count
+                    ? _cachedMeasureStarts[measureIndex]
+                    : 0.0;
             }
 
             int safety = 0;
@@ -1196,32 +1240,56 @@ namespace DJMaxEditor.Controls.VerticalEditor
             int dstBot = Math.Min((int)(h * 0.4f), slices.CapBottomHeight);
             int dstMid = Math.Max(0, h - dstTop - dstBot);
 
-            if (dstTop > 0 && slices.TopCap != null)
+            PixelOffsetMode prevOffset = g.PixelOffsetMode;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            try
             {
-                if (dstTop == slices.TopCap.Height)
+                if (dstTop > 0 && slices.TopCap != null)
                 {
-                    g.DrawImageUnscaled(slices.TopCap, x, y);
+                    if (dstTop == slices.TopCap.Height)
+                    {
+                        g.DrawImageUnscaled(slices.TopCap, x, y);
+                    }
+                    else
+                    {
+                        g.DrawImage(
+                            slices.TopCap,
+                            new Rectangle(x, y, w, dstTop),
+                            0, 0, slices.TopCap.Width, slices.TopCap.Height,
+                            GraphicsUnit.Pixel,
+                            _tileFlipAttributes);
+                    }
                 }
-                else
+                if (dstMid > 0 && slices.MidStrip != null)
                 {
-                    g.DrawImage(slices.TopCap, new Rectangle(x, y, w, dstTop), new Rectangle(0, 0, w, slices.TopCap.Height), GraphicsUnit.Pixel);
+                    g.DrawImage(
+                        slices.MidStrip,
+                        new Rectangle(x, y + dstTop, w, dstMid),
+                        0, 0, slices.MidStrip.Width, slices.MidStrip.Height,
+                        GraphicsUnit.Pixel,
+                        _tileFlipAttributes);
+                }
+                if (dstBot > 0 && slices.BottomCap != null)
+                {
+                    int botY = y + dstTop + dstMid;
+                    if (dstBot == slices.BottomCap.Height)
+                    {
+                        g.DrawImageUnscaled(slices.BottomCap, x, botY);
+                    }
+                    else
+                    {
+                        g.DrawImage(
+                            slices.BottomCap,
+                            new Rectangle(x, botY, w, dstBot),
+                            0, 0, slices.BottomCap.Width, slices.BottomCap.Height,
+                            GraphicsUnit.Pixel,
+                            _tileFlipAttributes);
+                    }
                 }
             }
-            if (dstMid > 0 && slices.MidStrip != null)
+            finally
             {
-                g.DrawImage(slices.MidStrip, new Rectangle(x, y + dstTop, w, dstMid), new Rectangle(0, 0, w, slices.MidStrip.Height), GraphicsUnit.Pixel);
-            }
-            if (dstBot > 0 && slices.BottomCap != null)
-            {
-                int botY = y + dstTop + dstMid;
-                if (dstBot == slices.BottomCap.Height)
-                {
-                    g.DrawImageUnscaled(slices.BottomCap, x, botY);
-                }
-                else
-                {
-                    g.DrawImage(slices.BottomCap, new Rectangle(x, botY, w, dstBot), new Rectangle(0, 0, w, slices.BottomCap.Height), GraphicsUnit.Pixel);
-                }
+                g.PixelOffsetMode = prevOffset;
             }
         }
 
@@ -1795,7 +1863,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
             double maxTick = Math.Max(1.0, overlay.MaxChartVirtualTick);
 
             int[] density = overlay.MinimapDensity;
-            int densityHash = ComputeDensityHash(density);
+            int densityHash = GetCachedDensityHash(density, overlay.MinimapDensityVersion);
             var key = new MinimapCacheKey(w, h, overlay.MinimapDensityVersion, densityHash);
 
             if (_minimapBaseCache == null || !_minimapCacheKey.Equals(key))
@@ -1856,6 +1924,84 @@ namespace DJMaxEditor.Controls.VerticalEditor
             // Playhead tick marker in minimap.
             float playY = (float)(layout.BaselineY - (Math.Max(0.0, Math.Min(maxTick, overlay.PlayheadVirtualTick)) / maxTick) * fh);
             g.DrawLine(_minimapPlayheadPen, left + 1f, playY, left + fw - 1f, playY);
+        }
+
+        private int GetCachedAuxSignature(IReadOnlyList<VerticalAuxColumn> cols)
+        {
+            int count = cols != null ? cols.Count : 0;
+            if (ReferenceEquals(cols, _cachedAuxColsRef) && count == _cachedAuxColsCount)
+            {
+                return _cachedAuxSig;
+            }
+            _cachedAuxColsRef = cols;
+            _cachedAuxColsCount = count;
+            _cachedAuxSig = ComputeAuxSignature(cols);
+            return _cachedAuxSig;
+        }
+
+        private int GetCachedDensityHash(int[] density, int version)
+        {
+            if (ReferenceEquals(density, _cachedDensityRef) && version == _cachedDensityVersion)
+            {
+                return _cachedDensityHash;
+            }
+            _cachedDensityRef = density;
+            _cachedDensityVersion = version;
+            _cachedDensityHash = ComputeDensityHash(density);
+            return _cachedDensityHash;
+        }
+
+        private void EnsureMeasureStartCache(IDictionary<int, double> ratios, int defaultMeasure, double requiredTick)
+        {
+            if (!ReferenceEquals(ratios, _cachedMeasureRatiosRef) ||
+                ratios.Count != _cachedMeasureRatiosCount ||
+                defaultMeasure != _cachedDefaultMeasure)
+            {
+                _cachedMeasureRatiosRef = ratios;
+                _cachedMeasureRatiosCount = ratios.Count;
+                _cachedDefaultMeasure = defaultMeasure;
+                _cachedMeasureStarts.Clear();
+                _cachedMeasureStarts.Add(0.0);
+            }
+
+            if (_cachedMeasureStarts.Count == 0)
+            {
+                _cachedMeasureStarts.Add(0.0);
+            }
+
+            int idx = _cachedMeasureStarts.Count - 1;
+            double cur = _cachedMeasureStarts[idx];
+            while (cur < requiredTick && _cachedMeasureStarts.Count < 65536)
+            {
+                double ratio = 1.0;
+                if (ratios.TryGetValue(idx, out double custom) && custom > 0.0 && custom <= 16.0)
+                {
+                    ratio = custom;
+                }
+                cur += defaultMeasure * ratio;
+                idx++;
+                _cachedMeasureStarts.Add(cur);
+            }
+        }
+
+        private static int FindFirstMeasureIndexAtOrBefore(List<double> starts, double targetTick)
+        {
+            if (starts.Count <= 1 || targetTick <= 0.0) return 0;
+            int lo = 0;
+            int hi = starts.Count - 1;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo + 1) >> 1);
+                if (starts[mid] <= targetTick)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+            return Math.Max(0, lo - 1);
         }
 
         private static int ComputeAuxSignature(IReadOnlyList<VerticalAuxColumn> cols)
@@ -2058,6 +2204,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
             _opacityAttributes.Dispose();
             _tileFlipAttributes.Dispose();
+            GC.SuppressFinalize(this);
         }
 
         // -------------------------------------------------------------------------------

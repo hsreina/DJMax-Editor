@@ -45,7 +45,6 @@ namespace DJMaxEditor
             WeifenLuo.WinFormsUI.Docking.DockPanelGradient dockPanelGradient3 = new WeifenLuo.WinFormsUI.Docking.DockPanelGradient();
             WeifenLuo.WinFormsUI.Docking.TabGradient tabGradient6 = new WeifenLuo.WinFormsUI.Docking.TabGradient();
             WeifenLuo.WinFormsUI.Docking.TabGradient tabGradient7 = new WeifenLuo.WinFormsUI.Docking.TabGradient();
-            this.RenderTimer = new System.Windows.Forms.Timer(this.components);
             this.menuStrip1 = new System.Windows.Forms.MenuStrip();
             this.fileToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.openToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
@@ -84,9 +83,7 @@ namespace DJMaxEditor
             this.toolStripMenuItem1 = new System.Windows.Forms.ToolStripMenuItem();
             this.aboutToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.openFileDialog1 = new System.Windows.Forms.OpenFileDialog();
-            this.backgroundWorker1 = new System.ComponentModel.BackgroundWorker();
             this.saveFileDialog1 = new System.Windows.Forms.SaveFileDialog();
-            this.UpdateTimer = new System.Windows.Forms.Timer(this.components);
             this.LongIntervaleTimer = new System.Windows.Forms.Timer(this.components);
             this.toolStripButton1 = new System.Windows.Forms.ToolStripButton();
             this.toolStripButton2 = new System.Windows.Forms.ToolStripButton();
@@ -108,17 +105,10 @@ namespace DJMaxEditor
             this.toolStrip1 = new System.Windows.Forms.ToolStrip();
             this.zoneRendererToolStripDropDownButton = new System.Windows.Forms.ToolStripDropDownButton();
             this.eventDisplayModeToolStripDropDownButton = new System.Windows.Forms.ToolStripDropDownButton();
-            this.PlayerTimer = new System.Windows.Forms.Timer(this.components);
             this.dockPanel = new WeifenLuo.WinFormsUI.Docking.DockPanel();
             this.menuStrip1.SuspendLayout();
             this.toolStrip1.SuspendLayout();
             this.SuspendLayout();
-            // 
-            // RenderTimer
-            // 
-            this.RenderTimer.Enabled = false;
-            this.RenderTimer.Interval = 16;
-            this.RenderTimer.Tick += new System.EventHandler(this.timer1_Tick);
             // 
             // menuStrip1
             // 
@@ -249,7 +239,8 @@ namespace DJMaxEditor
             // deselectToolStripMenuItem
             // 
             this.deselectToolStripMenuItem.Name = "deselectToolStripMenuItem";
-            this.deselectToolStripMenuItem.ShortcutKeys = ((System.Windows.Forms.Keys)((System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.D)));
+            this.deselectToolStripMenuItem.ShortcutKeyDisplayString = "Esc";
+            this.deselectToolStripMenuItem.ShortcutKeys = System.Windows.Forms.Keys.None;
             this.deselectToolStripMenuItem.Size = new System.Drawing.Size(224, 26);
             this.deselectToolStripMenuItem.Text = "Deselect";
             this.deselectToolStripMenuItem.Click += new System.EventHandler(this.deselectToolStripMenuItem_Click);
@@ -475,12 +466,6 @@ namespace DJMaxEditor
             this.saveFileDialog1.OverwritePrompt = true;
             this.saveFileDialog1.ValidateNames = true;
             // 
-            // UpdateTimer
-            // 
-            this.UpdateTimer.Enabled = false;
-            this.UpdateTimer.Interval = 50;
-            this.UpdateTimer.Tick += new System.EventHandler(this.UpdateTimer_Tick);
-            // 
             // LongIntervaleTimer
             // 
             this.LongIntervaleTimer.Enabled = true;
@@ -657,12 +642,6 @@ namespace DJMaxEditor
             this.eventDisplayModeToolStripDropDownButton.Text = "Attribute";
             this.eventDisplayModeToolStripDropDownButton.DropDownItemClicked += new System.Windows.Forms.ToolStripItemClickedEventHandler(this.eventDisplayModeToolStripDropDownButton_DropDownItemClicked);
             // 
-            // PlayerTimer
-            // 
-            this.PlayerTimer.Enabled = false;
-            this.PlayerTimer.Interval = 16;
-            this.PlayerTimer.Tick += new System.EventHandler(this.PlayerTimer_Tick);
-            // 
             // dockPanel
             // 
             this.dockPanel.Dock = System.Windows.Forms.DockStyle.Fill;
@@ -751,14 +730,12 @@ namespace DJMaxEditor
 
         #endregion
 
-        private System.Windows.Forms.Timer RenderTimer;
         private System.Windows.Forms.MenuStrip menuStrip1;
         private System.Windows.Forms.ToolStripMenuItem toolStripMenuItem1;
         private System.Windows.Forms.ToolStripMenuItem aboutToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem fileToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem openToolStripMenuItem;
         private System.Windows.Forms.OpenFileDialog openFileDialog1;
-        private System.ComponentModel.BackgroundWorker backgroundWorker1;
         private System.Windows.Forms.ToolStripMenuItem optionsToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem follwTrackPrgressToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem ViewsMenu;
@@ -778,7 +755,6 @@ namespace DJMaxEditor
         private System.Windows.Forms.ToolStripMenuItem stopToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem fullScreenToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem eventsToolStripMenuItem;
-        private System.Windows.Forms.Timer UpdateTimer;
         private System.Windows.Forms.Timer LongIntervaleTimer;
         private System.Windows.Forms.ToolStripMenuItem editToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem undoToolStripMenuItem;
@@ -815,6 +791,5 @@ namespace DJMaxEditor
         private System.Windows.Forms.ToolStripMenuItem boxSelectFilterBeatToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem boxSelectFilterVideoStartToolStripMenuItem;
         private System.Windows.Forms.ToolStripDropDownButton zoneRendererToolStripDropDownButton;
-        private System.Windows.Forms.Timer PlayerTimer;
     }
 }

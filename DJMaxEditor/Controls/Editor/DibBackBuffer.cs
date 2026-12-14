@@ -43,7 +43,7 @@ namespace DJMaxEditor.Controls.Editor
                 return true;
             }
 
-            ReleaseBuffers();
+            ReleaseBuffers(true);
 
             IntPtr screenDc = GetDC(IntPtr.Zero);
             try
@@ -76,7 +76,7 @@ namespace DJMaxEditor.Controls.Editor
                     0);
                 if (_hBitmap == IntPtr.Zero || _bits == IntPtr.Zero)
                 {
-                    ReleaseBuffers();
+                    ReleaseBuffers(true);
                     return false;
                 }
 
@@ -89,7 +89,7 @@ namespace DJMaxEditor.Controls.Editor
             }
             catch
             {
-                ReleaseBuffers();
+                ReleaseBuffers(true);
                 return false;
             }
             finally
@@ -160,6 +160,38 @@ namespace DJMaxEditor.Controls.Editor
             }
         }
 
+        /// <summary>
+        /// Shifts the cached pixels vertically by <paramref name="deltaY"/> pixels
+        /// (positive shifts content up as the viewport scrolls down) and returns the
+        /// newly exposed horizontal band that must be repainted.
+        /// </summary>
+        public Rectangle ScrollVertical(int deltaY)
+        {
+            if (_disposed || _graphics == null || _memDc == IntPtr.Zero || deltaY == 0)
+            {
+                return Rectangle.Empty;
+            }
+
+            int absDelta = Math.Abs(deltaY);
+            if (absDelta >= _height)
+            {
+                return new Rectangle(0, 0, _width, _height);
+            }
+
+            _graphics.Flush(FlushIntention.Sync);
+            int copyHeight = _height - absDelta;
+            if (deltaY > 0)
+            {
+                BitBlt(_memDc, 0, 0, _width, copyHeight, _memDc, 0, absDelta, SRCCOPY);
+                return new Rectangle(0, copyHeight, _width, absDelta);
+            }
+            else
+            {
+                BitBlt(_memDc, 0, absDelta, _width, copyHeight, _memDc, 0, 0, SRCCOPY);
+                return new Rectangle(0, 0, _width, absDelta);
+            }
+        }
+
         public void Present(Graphics destination, Rectangle clipRect)
         {
             if (_disposed || destination == null || _graphics == null || _memDc == IntPtr.Zero)
@@ -192,6 +224,15 @@ namespace DJMaxEditor.Controls.Editor
             }
         }
 
+        ~DibBackBuffer()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                ReleaseBuffers(false);
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed)
@@ -199,19 +240,28 @@ namespace DJMaxEditor.Controls.Editor
                 return;
             }
             _disposed = true;
-            ReleaseBuffers();
+            ReleaseBuffers(true);
+            GC.SuppressFinalize(this);
         }
 
-        private void ReleaseBuffers()
+        private void ReleaseBuffers(bool disposing)
         {
-            if (_graphics != null)
+            if (disposing)
             {
-                _graphics.Dispose();
-                _graphics = null;
+                if (_graphics != null)
+                {
+                    _graphics.Dispose();
+                    _graphics = null;
+                }
+                if (_bitmap != null)
+                {
+                    _bitmap.Dispose();
+                    _bitmap = null;
+                }
             }
-            if (_bitmap != null)
+            else
             {
-                _bitmap.Dispose();
+                _graphics = null;
                 _bitmap = null;
             }
             if (_memDc != IntPtr.Zero)

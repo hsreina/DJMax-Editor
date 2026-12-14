@@ -238,11 +238,22 @@ namespace DJMaxEditor
             }
         }
 
+        private const long MaxMemorySoundBytes = 256L * 1024L * 1024L;
+
         private FMODEX.RESULT LoadSoundFromMemory(string path, ref FMODEX.Sound sound)
         {
             byte[] data;
             try
             {
+                var info = new FileInfo(path);
+                if (!info.Exists)
+                {
+                    return FMODEX.RESULT.ERR_FILE_NOTFOUND;
+                }
+                if (info.Length <= 0 || info.Length > MaxMemorySoundBytes)
+                {
+                    return FMODEX.RESULT.ERR_MEMORY;
+                }
                 data = File.ReadAllBytes(path);
             }
             catch
@@ -326,13 +337,18 @@ namespace DJMaxEditor
         {
             uint serial = BitConverter.ToUInt32(page1AndRest, 14);
             List<byte[]> candidates = CollectCandidateVorbisIdents(path);
+            byte[] combined = null;
 
             for (int i = 0; i < candidates.Count; i++)
             {
                 byte[] page0 = BuildVorbisBosPage(serial, candidates[i]);
-                byte[] combined = new byte[page0.Length + page1AndRest.Length];
+                int totalLen = page0.Length + page1AndRest.Length;
+                if (combined == null || combined.Length != totalLen)
+                {
+                    combined = new byte[totalLen];
+                    Buffer.BlockCopy(page1AndRest, 0, combined, page0.Length, page1AndRest.Length);
+                }
                 Buffer.BlockCopy(page0, 0, combined, 0, page0.Length);
-                Buffer.BlockCopy(page1AndRest, 0, combined, page0.Length, page1AndRest.Length);
 
                 FMODEX.Sound probe = null;
                 FMODEX.RESULT res = CreateSoundFromMemoryBuffer(combined, ref probe);
@@ -483,27 +499,85 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                channelIndex %= MAX_CHANNEL;
-
-                if (channelIndex >= MAX_CHANNEL)
+                List<TrackVoice> list;
+                if (!_trackChannels.TryGetValue(channelIndex, out list) || list.Count == 0)
                 {
                     return false;
                 }
 
-                FMODEX.Channel channel = _channels[channelIndex];
-                if (channel == null)
+                PruneStoppedChannelsLocked(list);
+                bool anyOk = false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    bool paused = false;
+                    FMODEX.RESULT iresult = list[i].Channel.getPaused(ref paused);
+                    if (iresult == FMODEX.RESULT.OK)
+                    {
+                        list[i].Channel.setPaused(!paused);
+                        anyOk = true;
+                    }
+                }
+                return anyOk;
+            }
+        }
+
+        public bool SetTrackMuted(uint channelIndex, bool muted)
+        {
+            lock (_audioLock)
+            {
+                if (_disposed || m_system == null)
                 {
                     return false;
                 }
 
-                bool paused = false;
-                FMODEX.RESULT iresult = channel.getPaused(ref paused);
-                if (iresult == FMODEX.RESULT.OK)
+                if (muted)
                 {
-                    channel.setPaused(!paused);
+                    _mutedTracks.Add(channelIndex);
+                }
+                else
+                {
+                    _mutedTracks.Remove(channelIndex);
                 }
 
-                return iresult == FMODEX.RESULT.OK;
+                List<TrackVoice> list;
+                if (!_trackChannels.TryGetValue(channelIndex, out list) || list.Count == 0)
+                {
+                    return true;
+                }
+
+                PruneStoppedChannelsLocked(list);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    list[i].Channel.setMute(muted);
+                }
+                return true;
+            }
+        }
+
+        public bool IsSoundPlayingOnTrack(uint channelIndex, uint soundIndex)
+        {
+            lock (_audioLock)
+            {
+                if (_disposed || m_system == null)
+                {
+                    return false;
+                }
+
+                List<TrackVoice> list;
+                if (!_trackChannels.TryGetValue(channelIndex, out list) || list.Count == 0)
+                {
+                    return false;
+                }
+
+                PruneStoppedChannelsLocked(list);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].SoundIndex == soundIndex)
+                    {
+                        return true;
+                    }
+                }
+                return false;
             }
         }
 
@@ -516,27 +590,31 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                channelIndex %= MAX_CHANNEL;
-
-                if (channelIndex >= MAX_CHANNEL)
+                bool anyStopped = false;
+                if (channelIndex == AuditionReservedChannel && _auditionChannel != null)
                 {
-                    return false;
+                    _auditionChannel.stop();
+                    _auditionChannel = null;
+                    anyStopped = true;
                 }
 
-                FMODEX.Channel channel = _channels[channelIndex];
-                if (channel == null)
+                List<TrackVoice> list;
+                if (_trackChannels.TryGetValue(channelIndex, out list) && list.Count > 0)
                 {
-                    return false;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        FMODEX.Channel ch = list[i].Channel;
+                        if (ch == null) continue;
+                        bool isPlaying = false;
+                        if (ch.isPlaying(ref isPlaying) == FMODEX.RESULT.OK && isPlaying)
+                        {
+                            if (ch.stop() == FMODEX.RESULT.OK) anyStopped = true;
+                        }
+                    }
+                    list.Clear();
                 }
 
-                bool isPlaying = false;
-                FMODEX.RESULT iresult = channel.isPlaying(ref isPlaying);
-                if (iresult == FMODEX.RESULT.OK && isPlaying)
-                {
-                    iresult = channel.stop();
-                }
-
-                return iresult == FMODEX.RESULT.OK;
+                return anyStopped;
             }
         }
 
@@ -556,28 +634,48 @@ namespace DJMaxEditor
                 m_playbackGroup.setPaused(false);
             }
             // Auditioned sounds live outside the playback group; stop them explicitly.
-            foreach (FMODEX.Channel channel in _channels)
+            if (_auditionChannel != null)
             {
-                if (channel != null)
+                _auditionChannel.stop();
+                _auditionChannel = null;
+            }
+            foreach (List<TrackVoice> list in _trackChannels.Values)
+            {
+                for (int i = 0; i < list.Count; i++)
                 {
-                    channel.stop();
+                    list[i].Channel?.stop();
+                }
+                list.Clear();
+            }
+            _trackChannels.Clear();
+            _mutedTracks.Clear();
+        }
+
+        private static void PruneStoppedChannelsLocked(List<TrackVoice> list)
+        {
+            int write = 0;
+            for (int read = 0; read < list.Count; read++)
+            {
+                TrackVoice voice = list[read];
+                FMODEX.Channel ch = voice.Channel;
+                if (ch == null) continue;
+                bool isPlaying = false;
+                if (ch.isPlaying(ref isPlaying) == FMODEX.RESULT.OK && isPlaying)
+                {
+                    list[write++] = voice;
                 }
             }
-            Array.Clear(_channels, 0, _channels.Length);
+            if (write < list.Count)
+            {
+                list.RemoveRange(write, list.Count - write);
+            }
         }
 
         public bool PlaySound(uint channelIndex, uint soundIndex, float volume, byte pan, uint offsetMilliseconds = 0, bool audition = false)
         {
             lock (_audioLock)
             {
-                if (_disposed || m_system == null)
-                {
-                    return false;
-                }
-
-                channelIndex %= MAX_CHANNEL;
-
-                if ((soundIndex >= MAX_SOUND) || (channelIndex >= MAX_CHANNEL))
+                if (_disposed || m_system == null || soundIndex >= MAX_SOUND)
                 {
                     return false;
                 }
@@ -588,12 +686,12 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                // Audition channels live outside m_playbackGroup; stop any previous audition
-                // on this slot before overwriting the handle so it can never be orphaned.
-                if (audition && _channels[channelIndex] != null)
+                // Audition channels live outside m_playbackGroup in a dedicated slot so they
+                // can never collide with or orphan voices on track 99 of >=100-track charts.
+                if (audition && _auditionChannel != null)
                 {
-                    _channels[channelIndex].stop();
-                    _channels[channelIndex] = null;
+                    _auditionChannel.stop();
+                    _auditionChannel = null;
                 }
 
                 // convert pan settings
@@ -608,10 +706,9 @@ namespace DJMaxEditor
                 }
 
                 FMODEX.Channel chan = null;
-                FMODEX.RESULT result = m_system.playSound(FMODEX.CHANNELINDEX.FREE, sound, true, ref _channels[channelIndex]);
-                if (result == FMODEX.RESULT.OK)
+                FMODEX.RESULT result = m_system.playSound(FMODEX.CHANNELINDEX.FREE, sound, true, ref chan);
+                if (result == FMODEX.RESULT.OK && chan != null)
                 {
-                    chan = _channels[channelIndex];
                     // A paused group mutes its channels no matter the channel's own paused
                     // state, so auditioned sounds stay out of the transport group.
                     if (m_playbackGroup != null && !audition)
@@ -630,10 +727,33 @@ namespace DJMaxEditor
                         if (seekResult != FMODEX.RESULT.OK)
                         {
                             chan.stop();
-                            _channels[channelIndex] = null;
                             return false;
                         }
                     }
+
+                    if (audition)
+                    {
+                        _auditionChannel = chan;
+                    }
+                    else
+                    {
+                        if (_mutedTracks.Contains(channelIndex))
+                        {
+                            chan.setMute(true);
+                        }
+                        List<TrackVoice> list;
+                        if (!_trackChannels.TryGetValue(channelIndex, out list))
+                        {
+                            list = new List<TrackVoice>(4);
+                            _trackChannels[channelIndex] = list;
+                        }
+                        else if (list.Count >= 4)
+                        {
+                            PruneStoppedChannelsLocked(list);
+                        }
+                        list.Add(new TrackVoice { Channel = chan, SoundIndex = soundIndex });
+                    }
+
                     chan.setPaused(false);
                 }
 
@@ -672,18 +792,22 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                channelIndex %= MAX_CHANNEL;
-
-                FMODEX.Channel channel = _channels[channelIndex];
-
-                if (channel == null)
+                List<TrackVoice> list;
+                if (!_trackChannels.TryGetValue(channelIndex, out list) || list.Count == 0)
                 {
                     return false;
                 }
 
-                FMODEX.RESULT result = channel.setVolume(volume);
-
-                return result == FMODEX.RESULT.OK;
+                PruneStoppedChannelsLocked(list);
+                bool anyOk = false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Channel.setVolume(volume) == FMODEX.RESULT.OK)
+                    {
+                        anyOk = true;
+                    }
+                }
+                return anyOk;
             }
         }
 
@@ -702,6 +826,14 @@ namespace DJMaxEditor
                 return false;
             }
 
+            string resolvedKey;
+            FMODEX.Sound targetSound;
+            FMODEX.SOUND_FORMAT sFormat = FMODEX.SOUND_FORMAT.NONE;
+            int channels = 0;
+            int bits = 0;
+            uint lenMs = 0;
+            uint pcmBytes = 0;
+
             lock (_audioLock)
             {
                 if (_disposed || m_system == null)
@@ -709,24 +841,21 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                string key = soundContextKey ?? _soundContextKey;
+                resolvedKey = (soundContextKey ?? _soundContextKey) ?? string.Empty;
                 SoundTable table;
-                if (!_soundTables.TryGetValue(key ?? string.Empty, out table) || table == null)
+                if (!_soundTables.TryGetValue(resolvedKey, out table) || table == null)
                 {
                     return false;
                 }
 
-                FMODEX.Sound sound = table.Sounds[soundIndex];
-                if (sound == null)
+                targetSound = table.Sounds[soundIndex];
+                if (targetSound == null)
                 {
                     return false;
                 }
 
                 FMODEX.SOUND_TYPE sType = FMODEX.SOUND_TYPE.UNKNOWN;
-                FMODEX.SOUND_FORMAT sFormat = FMODEX.SOUND_FORMAT.NONE;
-                int channels = 0;
-                int bits = 0;
-                if (sound.getFormat(ref sType, ref sFormat, ref channels, ref bits) != FMODEX.RESULT.OK ||
+                if (targetSound.getFormat(ref sType, ref sFormat, ref channels, ref bits) != FMODEX.RESULT.OK ||
                     channels <= 0 || bits < 8)
                 {
                     return false;
@@ -741,102 +870,93 @@ namespace DJMaxEditor
                     return false;
                 }
 
-                uint lenMs = 0;
-                uint pcmBytes = 0;
-                if (sound.getLength(ref lenMs, FMODEX.TIMEUNIT.MS) != FMODEX.RESULT.OK ||
-                    sound.getLength(ref pcmBytes, FMODEX.TIMEUNIT.PCMBYTES) != FMODEX.RESULT.OK ||
+                if (targetSound.getLength(ref lenMs, FMODEX.TIMEUNIT.MS) != FMODEX.RESULT.OK ||
+                    targetSound.getLength(ref pcmBytes, FMODEX.TIMEUNIT.PCMBYTES) != FMODEX.RESULT.OK ||
                     lenMs == 0 || pcmBytes == 0)
                 {
                     return false;
                 }
-
-                int bytesPerSample = bits / 8;
-                int bytesPerFrame = bytesPerSample * channels;
-                if (bytesPerFrame <= 0)
-                {
-                    return false;
-                }
-
-                long totalFrames = pcmBytes / bytesPerFrame;
-                if (totalFrames <= 0)
-                {
-                    return false;
-                }
-
-                int bucketCount = Math.Max(1, Math.Min(120000, (int)Math.Ceiling((lenMs * (double)bucketsPerSecond) / 1000.0)));
-                var result = new float[bucketCount];
-
-                IntPtr ptr1 = IntPtr.Zero;
-                IntPtr ptr2 = IntPtr.Zero;
-                uint len1 = 0;
-                uint len2 = 0;
-                if (sound.@lock(0, pcmBytes, ref ptr1, ref ptr2, ref len1, ref len2) != FMODEX.RESULT.OK)
-                {
-                    return false;
-                }
-
-                try
-                {
-                    // Decimate gently inside wide buckets so 3-minute 48kHz tracks extract in ~3-5 ms
-                    // while still sampling >100 frames per 12.5 ms bucket.
-                    double framesPerBucket = totalFrames / (double)bucketCount;
-                    int frameStride = framesPerBucket > 256.0 ? 4 : (framesPerBucket > 64.0 ? 2 : 1);
-                    const int chunkBytesTarget = 65536;
-                    int chunkFrames = Math.Max(1, chunkBytesTarget / bytesPerFrame);
-                    byte[] chunk = new byte[chunkFrames * bytesPerFrame];
-
-                    long globalFrame = 0;
-                    ExtractLockedBuffer(ptr1, len1, sFormat, channels, bytesPerSample, bytesPerFrame,
-                        totalFrames, bucketCount, frameStride, chunk, ref globalFrame, result);
-                    if (ptr2 != IntPtr.Zero && len2 > 0)
-                    {
-                        ExtractLockedBuffer(ptr2, len2, sFormat, channels, bytesPerSample, bytesPerFrame,
-                            totalFrames, bucketCount, frameStride, chunk, ref globalFrame, result);
-                    }
-                }
-                finally
-                {
-                    sound.unlock(ptr1, ptr2, len1, len2);
-                }
-
-                peaks = result;
-                durationMs = lenMs;
-                return true;
             }
-        }
 
-        private static void ExtractLockedBuffer(
-            IntPtr basePtr,
-            uint byteLength,
-            FMODEX.SOUND_FORMAT format,
-            int channels,
-            int bytesPerSample,
-            int bytesPerFrame,
-            long totalFrames,
-            int bucketCount,
-            int frameStride,
-            byte[] chunk,
-            ref long globalFrame,
-            float[] peaks)
-        {
-            if (basePtr == IntPtr.Zero || byteLength == 0)
+            int bytesPerSample = bits / 8;
+            int bytesPerFrame = bytesPerSample * channels;
+            if (bytesPerFrame <= 0)
             {
-                return;
+                return false;
             }
 
-            long offset = 0;
-            long maxBytes = byteLength - (byteLength % (uint)bytesPerFrame);
+            long totalFrames = pcmBytes / bytesPerFrame;
+            if (totalFrames <= 0)
+            {
+                return false;
+            }
+
+            int bucketCount = Math.Max(1, Math.Min(120000, (int)Math.Ceiling((lenMs * (double)bucketsPerSecond) / 1000.0)));
+            var result = new float[bucketCount];
+            double framesPerBucket = totalFrames / (double)bucketCount;
+            int frameStride = framesPerBucket > 256.0 ? 4 : (framesPerBucket > 64.0 ? 2 : 1);
+            const int chunkBytesTarget = 262144; // 256 KB per short lock slice (<0.05 ms memcpy)
+            int chunkFrames = Math.Max(1, chunkBytesTarget / bytesPerFrame);
+            byte[] chunk = new byte[chunkFrames * bytesPerFrame];
             double frameToBucket = bucketCount / (double)Math.Max(1L, totalFrames);
 
-            while (offset < maxBytes)
+            uint byteOffset = 0;
+            uint maxAlignedBytes = pcmBytes - (pcmBytes % (uint)bytesPerFrame);
+            long globalFrame = 0;
+
+            while (byteOffset < maxAlignedBytes)
             {
-                int toCopy = (int)Math.Min(chunk.Length, maxBytes - offset);
-                toCopy -= toCopy % bytesPerFrame;
-                if (toCopy <= 0) break;
+                uint sliceBytes = (uint)Math.Min((long)chunk.Length, (long)(maxAlignedBytes - byteOffset));
+                sliceBytes -= sliceBytes % (uint)bytesPerFrame;
+                if (sliceBytes == 0) break;
 
-                Marshal.Copy(new IntPtr(basePtr.ToInt64() + offset), chunk, 0, toCopy);
-                int framesInChunk = toCopy / bytesPerFrame;
+                int copied = 0;
+                lock (_audioLock)
+                {
+                    if (_disposed || m_system == null)
+                    {
+                        return false;
+                    }
+                    SoundTable table;
+                    if (!_soundTables.TryGetValue(resolvedKey, out table) ||
+                        table == null ||
+                        !ReferenceEquals(table.Sounds[soundIndex], targetSound))
+                    {
+                        return false;
+                    }
 
+                    IntPtr ptr1 = IntPtr.Zero;
+                    IntPtr ptr2 = IntPtr.Zero;
+                    uint len1 = 0;
+                    uint len2 = 0;
+                    if (targetSound.@lock(byteOffset, sliceBytes, ref ptr1, ref ptr2, ref len1, ref len2) != FMODEX.RESULT.OK)
+                    {
+                        return false;
+                    }
+                    try
+                    {
+                        if (ptr1 != IntPtr.Zero && len1 > 0)
+                        {
+                            int n1 = (int)Math.Min(len1, (uint)chunk.Length);
+                            Marshal.Copy(ptr1, chunk, 0, n1);
+                            copied += n1;
+                        }
+                        if (ptr2 != IntPtr.Zero && len2 > 0 && copied < chunk.Length)
+                        {
+                            int n2 = (int)Math.Min(len2, (uint)(chunk.Length - copied));
+                            Marshal.Copy(ptr2, chunk, copied, n2);
+                            copied += n2;
+                        }
+                    }
+                    finally
+                    {
+                        targetSound.unlock(ptr1, ptr2, len1, len2);
+                    }
+                }
+
+                // Decode samples and accumulate peaks completely outside _audioLock so
+                // PlaybackSequencer and UI timers never contend on PCM scanning.
+                int framesInChunk = copied / bytesPerFrame;
                 for (int f = 0; f < framesInChunk; f += frameStride)
                 {
                     int frameByte = f * bytesPerFrame;
@@ -844,20 +964,35 @@ namespace DJMaxEditor
                     for (int ch = 0; ch < channels; ch++)
                     {
                         int sOff = frameByte + (ch * bytesPerSample);
-                        float amp = DecodeSampleAmplitude(chunk, sOff, format);
+                        float amp = DecodeSampleAmplitude(chunk, sOff, sFormat);
                         if (amp > framePeak) framePeak = amp;
                     }
 
                     int bucket = (int)((globalFrame + f) * frameToBucket);
-                    if (bucket >= bucketCount) bucket = bucketCount - 1;
-                    if (bucket >= 0 && framePeak > peaks[bucket])
+                    if (bucket >= 0 && bucket < bucketCount && framePeak > result[bucket])
                     {
-                        peaks[bucket] = framePeak;
+                        result[bucket] = framePeak;
                     }
                 }
 
                 globalFrame += framesInChunk;
-                offset += toCopy;
+                byteOffset += sliceBytes;
+            }
+
+            peaks = result;
+            durationMs = lenMs;
+            return true;
+        }
+
+        internal FMODEX.Channel GetLatestChannel(uint channelIndex)
+        {
+            lock (_audioLock)
+            {
+                if (_trackChannels.TryGetValue(channelIndex, out List<TrackVoice> list) && list.Count > 0)
+                {
+                    return list[list.Count - 1].Channel;
+                }
+                return channelIndex == AuditionReservedChannel ? _auditionChannel : null;
             }
         }
 
@@ -910,16 +1045,20 @@ namespace DJMaxEditor
                     return 0;
                 }
 
-                channelIndex %= MAX_CHANNEL;
-
                 uint result = 0;
-
-                FMODEX.Channel channel = _channels[channelIndex];
+                FMODEX.Channel channel = null;
+                if (_trackChannels.TryGetValue(channelIndex, out List<TrackVoice> list) && list.Count > 0)
+                {
+                    channel = list[list.Count - 1].Channel;
+                }
+                else if (channelIndex == AuditionReservedChannel)
+                {
+                    channel = _auditionChannel;
+                }
 
                 if (channel != null)
                 {
-                    FMODEX.RESULT fmodResult =
-                        channel.getPosition(ref result, FMODEX.TIMEUNIT.PCM);
+                    channel.getPosition(ref result, FMODEX.TIMEUNIT.PCM);
                 }
 
                 return result;
@@ -1000,7 +1139,20 @@ namespace DJMaxEditor
 
         private FMODEX.ChannelGroup m_playbackGroup = null;
 
-        private FMODEX.Channel[] _channels = new FMODEX.Channel[MAX_CHANNEL];
+        private const uint AuditionReservedChannel = 99;
+
+        private struct TrackVoice
+        {
+            public FMODEX.Channel Channel;
+            public uint SoundIndex;
+        }
+
+        private FMODEX.Channel _auditionChannel;
+
+        private readonly Dictionary<uint, List<TrackVoice>> _trackChannels =
+            new Dictionary<uint, List<TrackVoice>>();
+
+        private readonly HashSet<uint> _mutedTracks = new HashSet<uint>();
 
         public const int MAX_CHANNEL = 100;
 

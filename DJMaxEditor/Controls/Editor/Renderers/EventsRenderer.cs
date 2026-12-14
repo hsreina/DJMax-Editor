@@ -1,5 +1,6 @@
 using DJMaxEditor.Controls.Editor.Renderers.Events;
 using DJMaxEditor.DJMax;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 
@@ -56,8 +57,9 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
     }
 
-    internal class EventsRenderer
+    internal class EventsRenderer : IDisposable
     {
+        private bool _disposed;
         public const int VirtualTrackheight = 120;
 
         public IEventRenderer Theme
@@ -211,6 +213,22 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             Point eventPosition = GetEventPosition(eventData, trackY);
 
             this.RenderEventDataAtInRect(g, eventData, eventRectangle, eventPosition.X, eventPosition.Y);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            for (int i = 0; i < Themes.Count; i++)
+            {
+                if (Themes[i] is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
         }
 
         public const int VirtualNoteWidth = 120;

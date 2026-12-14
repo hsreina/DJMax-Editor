@@ -797,7 +797,8 @@ namespace DJMaxEditor.Preview
                     if (obj == null) continue;
                     string id = (string)obj["id"];
                     if (string.IsNullOrWhiteSpace(id) || seen.Contains(id)) continue;
-                    string itemDir = Path.Combine(catDir, id);
+                    string itemDir;
+                    if (!Files.SafeChartPath.TryResolveContainedPath(catDir, id, out itemDir)) continue;
                     if (!File.Exists(Path.Combine(itemDir, "manifest.json"))) continue;
 
                     string display = (string)obj["displayName"];

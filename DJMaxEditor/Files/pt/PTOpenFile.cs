@@ -11,7 +11,7 @@ namespace DJMaxEditor
     internal class PTOpenFile : PTFile, IOpenFile
     {
         private const int PtffHeaderSize = 0x18;
-        private const int MaxInstrumentCount = 1000;
+        private const int MaxInstrumentCount = ushort.MaxValue;
         private const int MaxTrackCount = 1024;
 
         private bool m_encrypted;
@@ -70,7 +70,16 @@ namespace DJMaxEditor
                 return false;
             }
 
-            byte[] buff = sourceBytes ?? File.ReadAllBytes(filename);
+            byte[] buff;
+            try
+            {
+                buff = sourceBytes ?? SafeChartPath.ReadFileBytesBounded(filename);
+            }
+            catch (Exception ex)
+            {
+                Logs.Write("Failed to read PTFF file ({0}): {1}", Filename, ex.Message);
+                return false;
+            }
             if (buff == null || buff.Length < PtffHeaderSize)
             {
                 Logs.Write("PTFF file is missing or truncated header");
@@ -159,6 +168,12 @@ namespace DJMaxEditor
                     string oggName = stream.ReadString(0x40);
                     Logs.Write("insNo : {0} - {1}; op: {2}, {3}", insNo, oggName, unknown1, unknown2);
 
+                    if (insNo == 0)
+                    {
+                        // InsNum 0 is reserved for the placeholder "none" entry already added above.
+                        continue;
+                    }
+
                     var inst = new InstrumentData
                     {
                         InsNum = insNo,
@@ -221,7 +236,8 @@ namespace DJMaxEditor
 
                     for (int i = 0; i < eventsCount; i++)
                     {
-                        int tick = stream.ReadInt();
+                        int rawTick = stream.ReadInt();
+                        int tick = rawTick < 0 ? 0 : Math.Min(rawTick, PlayerData.MaxSafeTick);
                         byte id = stream.ReadByte();
 
                         if (version == 1)
@@ -271,13 +287,16 @@ namespace DJMaxEditor
                                 case EventType.Tempo:
                                     {
                                         float tempo = BitConverter.ToSingle(extraData, 3);
-                                        trackEvents.Add(new EventData
+                                        if (!float.IsNaN(tempo) && !float.IsInfinity(tempo) && tempo > 0f)
                                         {
-                                            TrackId = trackIndex,
-                                            Tick = tick,
-                                            EventType = EventType.Tempo,
-                                            Tempo = tempo
-                                        });
+                                            trackEvents.Add(new EventData
+                                            {
+                                                TrackId = trackIndex,
+                                                Tick = tick,
+                                                EventType = EventType.Tempo,
+                                                Tempo = tempo
+                                            });
+                                        }
                                     }
                                     break;
                                 case EventType.Beat:
@@ -344,13 +363,16 @@ namespace DJMaxEditor
                                 case EventType.Tempo:
                                     {
                                         float tempo = BitConverter.ToSingle(extraData, 0);
-                                        trackEvents.Add(new EventData
+                                        if (!float.IsNaN(tempo) && !float.IsInfinity(tempo) && tempo > 0f)
                                         {
-                                            TrackId = trackIndex,
-                                            Tick = tick,
-                                            EventType = EventType.Tempo,
-                                            Tempo = tempo
-                                        });
+                                            trackEvents.Add(new EventData
+                                            {
+                                                TrackId = trackIndex,
+                                                Tick = tick,
+                                                EventType = EventType.Tempo,
+                                                Tempo = tempo
+                                            });
+                                        }
                                     }
                                     break;
                                 case EventType.Beat:

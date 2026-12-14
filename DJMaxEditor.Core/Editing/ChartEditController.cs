@@ -74,7 +74,10 @@ namespace DJMaxEditor.Editor
             for (int i = 0; i < moves.Count; i++)
             {
                 MoveEventsAction.EventMove move = moves[i];
-                if (move.Item == null ||
+                if (move == null ||
+                    move.Item == null ||
+                    move.SourceTrack >= trackCount ||
+                    move.SourceTick < 0 ||
                     move.DestinationTrack >= trackCount ||
                     move.DestinationTick < 0)
                 {
@@ -147,7 +150,12 @@ namespace DJMaxEditor.Editor
                 for (int i = 0; i < moves.Count; i++)
                 {
                     MoveEventsAction.EventMove move = moves[i];
-                    if (move == null || move.Item == null || move.DestinationTrack >= trackCount || move.DestinationTick < 0)
+                    if (move == null ||
+                        move.Item == null ||
+                        move.SourceTrack >= trackCount ||
+                        move.SourceTick < 0 ||
+                        move.DestinationTrack >= trackCount ||
+                        move.DestinationTick < 0)
                     {
                         return false;
                     }
@@ -223,10 +231,7 @@ namespace DJMaxEditor.Editor
             }
 
             _undo.ExecAction(new RemoveEventAction(_document.Model, list.ToArray()));
-            for (int i = 0; i < list.Count; i++)
-            {
-                _document.Selection.Remove(list[i]);
-            }
+            _document.Selection.RemoveRange(list);
             return true;
         }
 
@@ -349,18 +354,19 @@ namespace DJMaxEditor.Editor
                 return false;
             }
 
+            ushort targetVirtualDuration = (ushort)(duration * EventData.VirtualTickSize);
             var changes = new List<SetEventPropertiesAction.EventPropertyChange>();
             foreach (EventData item in _document.Selection.Items)
             {
-                if (item.EventType != EventType.Note || item.Duration == duration)
+                if (item.EventType != EventType.Note || item.VirtualDuration == targetVirtualDuration)
                 {
                     continue;
                 }
                 changes.Add(new SetEventPropertiesAction.EventPropertyChange(
                     item,
-                    SetEventPropertiesAction.EventPropertyKind.Duration,
-                    item.Duration,
-                    duration));
+                    SetEventPropertiesAction.EventPropertyKind.VirtualDuration,
+                    item.VirtualDuration,
+                    targetVirtualDuration));
             }
             if (changes.Count == 0)
             {

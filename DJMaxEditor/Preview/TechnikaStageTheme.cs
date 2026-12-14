@@ -95,16 +95,16 @@ namespace DJMaxEditor.Preview
                             string relPath = (string)item["path"];
                             if (!IsTechnika3StageThemeId(id) || seen.Contains(id)) continue;
 
-                            string dir = Path.Combine(
-                                themesRoot,
-                                string.IsNullOrWhiteSpace(relPath) ? id : relPath);
+                            string candidateRel = string.IsNullOrWhiteSpace(relPath) ? id : relPath;
+                            string dir;
+                            if (!Files.SafeChartPath.TryResolveContainedPath(themesRoot, candidateRel, out dir)) continue;
                             if (!Directory.Exists(dir)) continue;
 
                             seen.Add(id);
                             list.Add(new TechnikaStageThemeDescriptor(
                                 id,
                                 string.IsNullOrWhiteSpace(displayName) ? id : displayName,
-                                Path.GetFullPath(dir)));
+                                dir));
                         }
                     }
                 }
@@ -377,17 +377,36 @@ namespace DJMaxEditor.Preview
                 int fh = sheet.Height / frameCount;
                 if (fh <= 0) return null;
                 var frames = new Bitmap[frameCount];
-                for (int i = 0; i < frameCount; i++)
+                try
                 {
-                    var cell = new Bitmap(sheet.Width, fh, PixelFormat.Format32bppPArgb);
-                    using (Graphics g = Graphics.FromImage(cell))
+                    for (int i = 0; i < frameCount; i++)
                     {
-                        g.DrawImage(sheet, new Rectangle(0, 0, sheet.Width, fh),
-                            0, i * fh, sheet.Width, fh, GraphicsUnit.Pixel);
+                        var cell = new Bitmap(sheet.Width, fh, PixelFormat.Format32bppPArgb);
+                        try
+                        {
+                            using (Graphics g = Graphics.FromImage(cell))
+                            {
+                                g.DrawImage(sheet, new Rectangle(0, 0, sheet.Width, fh),
+                                    0, i * fh, sheet.Width, fh, GraphicsUnit.Pixel);
+                            }
+                        }
+                        catch
+                        {
+                            cell.Dispose();
+                            throw;
+                        }
+                        frames[i] = cell;
                     }
-                    frames[i] = cell;
+                    return frames;
                 }
-                return frames;
+                catch
+                {
+                    for (int i = 0; i < frames.Length; i++)
+                    {
+                        frames[i]?.Dispose();
+                    }
+                    return null;
+                }
             }
         }
 
@@ -402,17 +421,36 @@ namespace DJMaxEditor.Preview
                 int fw = sheet.Width / frameCount;
                 if (fw <= 0) return null;
                 var frames = new Bitmap[frameCount];
-                for (int i = 0; i < frameCount; i++)
+                try
                 {
-                    var cell = new Bitmap(fw, sheet.Height, PixelFormat.Format32bppPArgb);
-                    using (Graphics g = Graphics.FromImage(cell))
+                    for (int i = 0; i < frameCount; i++)
                     {
-                        g.DrawImage(sheet, new Rectangle(0, 0, fw, sheet.Height),
-                            i * fw, 0, fw, sheet.Height, GraphicsUnit.Pixel);
+                        var cell = new Bitmap(fw, sheet.Height, PixelFormat.Format32bppPArgb);
+                        try
+                        {
+                            using (Graphics g = Graphics.FromImage(cell))
+                            {
+                                g.DrawImage(sheet, new Rectangle(0, 0, fw, sheet.Height),
+                                    i * fw, 0, fw, sheet.Height, GraphicsUnit.Pixel);
+                            }
+                        }
+                        catch
+                        {
+                            cell.Dispose();
+                            throw;
+                        }
+                        frames[i] = cell;
                     }
-                    frames[i] = cell;
+                    return frames;
                 }
-                return frames;
+                catch
+                {
+                    for (int i = 0; i < frames.Length; i++)
+                    {
+                        frames[i]?.Dispose();
+                    }
+                    return null;
+                }
             }
         }
 
@@ -443,7 +481,11 @@ namespace DJMaxEditor.Preview
             {
                 rel = fallbackFileName;
             }
-            string fullPath = Path.Combine(dir, rel);
+            string fullPath;
+            if (!Files.SafeChartPath.TryResolveContainedPath(dir, rel, out fullPath))
+            {
+                return null;
+            }
             return LoadBitmapUnpinned(fullPath);
         }
 
@@ -453,21 +495,25 @@ namespace DJMaxEditor.Preview
             {
                 return null;
             }
+            Bitmap bmp = null;
             try
             {
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 using (Image raw = Image.FromStream(fs, false, false))
                 {
-                    var bmp = new Bitmap(raw.Width, raw.Height, PixelFormat.Format32bppPArgb);
+                    bmp = new Bitmap(raw.Width, raw.Height, PixelFormat.Format32bppPArgb);
                     using (Graphics g = Graphics.FromImage(bmp))
                     {
                         g.DrawImage(raw, 0, 0, raw.Width, raw.Height);
                     }
-                    return bmp;
+                    Bitmap result = bmp;
+                    bmp = null;
+                    return result;
                 }
             }
             catch (Exception)
             {
+                bmp?.Dispose();
                 return null;
             }
         }

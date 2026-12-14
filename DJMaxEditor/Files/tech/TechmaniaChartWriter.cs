@@ -58,7 +58,7 @@ namespace DJMaxEditor.Files.Tech
             // Mixes verbatim original drag objects (untouched notes keep their curves and
             // lane-crossing anchors) and freshly built straight ones (new or edited drags).
             var packedDrags = new JsonArray();
-            IDictionary<long, VerbatimDrag> verbatimDrags =
+            Dictionary<long, List<VerbatimDrag>> verbatimDrags =
                 LoadVerbatimDrags(activeRoot);
 
             // End-of-scan flags keyed (lane, pulse) from the marker tracks 4-7.
@@ -71,16 +71,19 @@ namespace DJMaxEditor.Files.Tech
             // 4-15 are not packed notes.
             // Specials 16-19 and keysound tracks 20+ map back to their original format lane
             // through the retained metadata (BGA VideoStart markers stay editor-only).
+            var claimedFormatLanes = new HashSet<int>();
+            if (retained != null)
+            {
+                foreach (int mappedLane in retained.FormatLaneByTrack.Values)
+                {
+                    claimedFormatLanes.Add(mappedLane);
+                }
+            }
+            int nextFreeFormatLane = LaneCount;
+
             for (int trackIndex = 0; trackIndex <= MaxModelTrackIndex; trackIndex++)
             {
                 if (trackIndex >= FirstMarkerTrack && trackIndex < FirstSpecialTrack)
-                {
-                    continue;
-                }
-                // The synthesized backing-track trigger is editor-only scaffolding: the
-                // backing file stays in pattern metadata and must never appear as a packed
-                // note (the original chart deliberately had no such note).
-                if (retained != null && trackIndex == retained.BackingTrackModelTrack)
                 {
                     continue;
                 }
@@ -102,13 +105,39 @@ namespace DJMaxEditor.Files.Tech
                 {
                     continue;
                 }
-                int formatLane = retained != null
-                    ? retained.FormatLaneForTrack(trackIndex)
-                    : trackIndex;
+
+                bool isBackingScaffoldingTrack = retained != null && trackIndex == retained.BackingTrackModelTrack;
+                int formatLane;
+                if (retained == null || trackIndex < LaneCount)
+                {
+                    formatLane = trackIndex;
+                }
+                else if (retained.FormatLaneByTrack.TryGetValue(trackIndex, out int mapped))
+                {
+                    formatLane = mapped;
+                }
+                else
+                {
+                    while (claimedFormatLanes.Contains(nextFreeFormatLane) && nextFreeFormatLane <= MaxWritableFormatLane)
+                    {
+                        nextFreeFormatLane++;
+                    }
+                    formatLane = nextFreeFormatLane <= MaxWritableFormatLane ? nextFreeFormatLane++ : -1;
+                    if (formatLane >= 0) claimedFormatLanes.Add(formatLane);
+                }
+
                 foreach (EventData evt in track.Events)
                 {
                     if (evt == null || evt.EventType != EventType.Note ||
                         evt.Attribute == 100)
+                    {
+                        continue;
+                    }
+                    if (isBackingScaffoldingTrack &&
+                        evt.VirtualTick == 0 &&
+                        evt.VirtualDuration == 0 &&
+                        evt.Instrument != null &&
+                        string.Equals(evt.Instrument.Name, retained.BackingTrack, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
@@ -132,6 +161,8 @@ namespace DJMaxEditor.Files.Tech
                 return a.Key.CompareTo(b.Key);
             });
 
+            bool isTechmaniaSource = player.SourceFormat == FormatDetection.ChartFormat.TechmaniaTrack;
+
             foreach (KeyValuePair<int, EventData> entry in ordered)
             {
                 int lane = entry.Key;
@@ -145,7 +176,7 @@ namespace DJMaxEditor.Files.Tech
                     ? evt.Instrument.Name ?? string.Empty
                     : string.Empty;
 
-                TechnikaNoteKind kind = TechnikaNoteClassifier.Classify(evt);
+                TechnikaNoteKind kind = TechnikaNoteClassifier.Classify(evt, isTechmaniaSource);
                 switch (kind)
                 {
                     case TechnikaNoteKind.Basic:
@@ -165,17 +196,10 @@ namespace DJMaxEditor.Files.Tech
                         break;
 
                     case TechnikaNoteKind.Drag:
-                        VerbatimDrag original;
-                        if (verbatimDrags.TryGetValue(Key(lane, pulse), out original) &&
-                            original.Duration == duration &&
-                            original.Volume == volume &&
-                            original.ModelPan == evt.Pan &&
-                            original.Keysound == sound)
+                        VerbatimDrag original = TryTakeVerbatimDrag(
+                            verbatimDrags, Key(lane, pulse), duration, volume, evt.Pan, sound);
+                        if (original != null)
                         {
-                            // Head pulse/lane, length, volume, pan and keysound all match the
-                            // import: the note was never edited, so its authored curve rides
-                            // through verbatim. Any edit (a moved, resized, re-voiced or newly
-                            // drawn drag) misses a key and is rebuilt as a straight drag.
                             packedDrags.Add(original.Node.DeepClone());
                         }
                         else
@@ -222,13 +246,7 @@ namespace DJMaxEditor.Files.Tech
                         : DefaultBeatsPerScan
                 },
                 bpmEvents = CollectBpmEvents(player),
-                timeStops = retained != null
-                    ? retained.TimeStops.Select(s => new TimeStopDto
-                    {
-                        pulse = s.Pulse,
-                        duration = s.Duration
-                    }).ToList()
-                    : new List<TimeStopDto>(),
+                timeStops = CollectTimeStops(player, retained),
                 packedNotes = packedNotes,
                 packedHoldNotes = packedHolds,
                 packedDragNotes = packedDrags
@@ -481,7 +499,8 @@ namespace DJMaxEditor.Files.Tech
             {
                 foreach (EventData evt in track.Events)
                 {
-                    if (evt == null || evt.EventType != EventType.Tempo || evt.Tempo <= 0)
+                    if (evt == null || evt.EventType != EventType.Tempo ||
+                        float.IsNaN(evt.Tempo) || float.IsInfinity(evt.Tempo) || evt.Tempo <= 0f)
                     {
                         continue;
                     }
@@ -589,9 +608,44 @@ namespace DJMaxEditor.Files.Tech
         /// shape) is written back byte-for-byte; anything the user changed misses a key and
         /// is rebuilt straight.
         /// </summary>
-        private static Dictionary<long, VerbatimDrag> LoadVerbatimDrags(JsonObject active)
+        private static List<TimeStopDto> CollectTimeStops(PlayerData player, TechMetadata retained)
         {
-            var result = new Dictionary<long, VerbatimDrag>();
+            if (retained != null && retained.TimeStops.Count > 0 &&
+                (player.Stops == null || player.Stops.Count == retained.TimeStops.Count))
+            {
+                return retained.TimeStops.Select(s => new TimeStopDto
+                {
+                    pulse = s.Pulse,
+                    duration = s.Duration
+                }).ToList();
+            }
+
+            var result = new List<TimeStopDto>();
+            if (player.Stops == null || player.Stops.Count == 0)
+            {
+                return result;
+            }
+
+            var timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(player);
+            foreach (ChartStopEvent stop in player.Stops
+                .Where(s => s != null && s.HasPositiveDuration)
+                .OrderBy(s => s.VirtualTick))
+            {
+                double bpmAtStop = timeMap.BpmAtTick(stop.Tick);
+                double bmsUnits = stop.ResolveBmsStopUnits(bpmAtStop);
+                int durPulses = Math.Max(1, (int)Math.Round(bmsUnits * (PulsesPerBeat / 48.0), MidpointRounding.AwayFromZero));
+                result.Add(new TimeStopDto
+                {
+                    pulse = ToPulse(stop.VirtualTick),
+                    duration = durPulses
+                });
+            }
+            return result;
+        }
+
+        private static Dictionary<long, List<VerbatimDrag>> LoadVerbatimDrags(JsonObject active)
+        {
+            var result = new Dictionary<long, List<VerbatimDrag>>();
             if (active == null)
             {
                 return result;
@@ -622,16 +676,51 @@ namespace DJMaxEditor.Files.Tech
                 }
 
                 int duration = DragDurationPulsesFromNodes(drag["packedNodes"] as JsonArray, head);
-                result[Key(note.Lane, note.Pulse)] = new VerbatimDrag
+                long key = Key(note.Lane, note.Pulse);
+                List<VerbatimDrag> bucket;
+                if (!result.TryGetValue(key, out bucket))
+                {
+                    bucket = new List<VerbatimDrag>(1);
+                    result[key] = bucket;
+                }
+                bucket.Add(new VerbatimDrag
                 {
                     Node = drag,
                     Duration = duration,
                     Volume = Math.Max(0, Math.Min(100, note.Volume)),
                     ModelPan = ToModelPan(note.Pan),
                     Keysound = note.Keysound ?? string.Empty
-                };
+                });
             }
             return result;
+        }
+
+        private static VerbatimDrag TryTakeVerbatimDrag(
+            Dictionary<long, List<VerbatimDrag>> table,
+            long key,
+            int duration,
+            int volume,
+            byte modelPan,
+            string sound)
+        {
+            List<VerbatimDrag> bucket;
+            if (!table.TryGetValue(key, out bucket) || bucket.Count == 0)
+            {
+                return null;
+            }
+            for (int i = 0; i < bucket.Count; i++)
+            {
+                VerbatimDrag candidate = bucket[i];
+                if (candidate.Duration == duration &&
+                    candidate.Volume == volume &&
+                    candidate.ModelPan == modelPan &&
+                    candidate.Keysound == sound)
+                {
+                    bucket.RemoveAt(i);
+                    return candidate;
+                }
+            }
+            return null;
         }
 
         private sealed class VerbatimDrag

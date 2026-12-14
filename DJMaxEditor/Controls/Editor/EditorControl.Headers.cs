@@ -79,6 +79,9 @@ namespace DJMaxEditor
         private SolidBrush _headerSilencedBrush;
         private SolidBrush _headerNameBrush;
         private SolidBrush _headerMutedBrush;
+        private readonly Dictionary<int, SolidBrush> _headerColorBrushCache = new Dictionary<int, SolidBrush>();
+        private readonly Dictionary<int, Pen> _headerColorPenCache = new Dictionary<int, Pen>();
+        private readonly PointF[] _rulerPlayheadTri = new PointF[3];
 
         // Cached sorted tempo tags keyed by Tracks.Events reference (O(log N + K) lookup per frame).
         private EventData[] _cachedRulerEventsRef;
@@ -123,8 +126,8 @@ namespace DJMaxEditor
             _headerBadgeFont = StudioDesignSystem.UtilityFont(7.75f);
             _headerNameFont = StudioDesignSystem.BodyFont(8.5f, FontStyle.Regular);
             _headerSubFont = StudioDesignSystem.UtilityFont(7.5f);
-            _rulerBarFont = new Font("Consolas", 7.75f, FontStyle.Bold);
-            _rulerTagFont = new Font("Consolas", 7.25f, FontStyle.Bold);
+            _rulerBarFont = StudioDesignSystem.UtilityFont(7.75f, FontStyle.Bold);
+            _rulerTagFont = StudioDesignSystem.UtilityFont(7.25f, FontStyle.Bold);
             _centerFormat = new StringFormat
             {
                 Alignment = StringAlignment.Center,
@@ -168,6 +171,13 @@ namespace DJMaxEditor
             _rulerPanel.MouseDown += RulerPanel_MouseDown;
             _rulerPanel.MouseMove += RulerPanel_MouseMove;
             _rulerPanel.MouseUp += RulerPanel_MouseUp;
+            _rulerPanel.MouseCaptureChanged += (s, ev) =>
+            {
+                if (_rulerScrubbing && !_rulerPanel.Capture)
+                {
+                    _rulerScrubbing = false;
+                }
+            };
             _rulerPanel.MouseWheel += DrawingArea_MouseWheel;
 
             _trackHeaderPanel = new BufferedHeaderPanel { BackColor = StudioDesignSystem.Deck };
@@ -195,11 +205,7 @@ namespace DJMaxEditor
         private void DisposeStudioHeaders()
         {
             StudioLocale.LanguageChanged -= OnHeaderLocaleChanged;
-            _headerBadgeFont?.Dispose();
-            _headerNameFont?.Dispose();
-            _headerSubFont?.Dispose();
-            _rulerBarFont?.Dispose();
-            _rulerTagFont?.Dispose();
+            // Header/ruler fonts are owned by StudioDesignSystem's shared font cache.
             _centerFormat?.Dispose();
             _leftEllipsisFormat?.Dispose();
             _headerToolTip?.Dispose();
@@ -219,6 +225,40 @@ namespace DJMaxEditor
             _headerSilencedBrush?.Dispose();
             _headerNameBrush?.Dispose();
             _headerMutedBrush?.Dispose();
+            foreach (var brush in _headerColorBrushCache.Values)
+            {
+                brush?.Dispose();
+            }
+            _headerColorBrushCache.Clear();
+            foreach (var pen in _headerColorPenCache.Values)
+            {
+                pen?.Dispose();
+            }
+            _headerColorPenCache.Clear();
+        }
+
+        private SolidBrush GetHeaderBrush(Color color)
+        {
+            int key = color.ToArgb();
+            SolidBrush brush;
+            if (!_headerColorBrushCache.TryGetValue(key, out brush))
+            {
+                brush = new SolidBrush(color);
+                _headerColorBrushCache[key] = brush;
+            }
+            return brush;
+        }
+
+        private Pen GetHeaderPen(Color color)
+        {
+            int key = color.ToArgb();
+            Pen pen;
+            if (!_headerColorPenCache.TryGetValue(key, out pen))
+            {
+                pen = new Pen(color);
+                _headerColorPenCache[key] = pen;
+            }
+            return pen;
         }
 
         private void OnHeaderLocaleChanged(object sender, EventArgs e)
@@ -226,7 +266,16 @@ namespace DJMaxEditor
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(InvalidateHeaders));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) InvalidateHeaders();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             InvalidateHeaders();
@@ -270,12 +319,19 @@ namespace DJMaxEditor
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() =>
+                if (!IsHandleCreated) return;
+                try
                 {
-                    _cornerPanel?.Invalidate();
-                    _trackHeaderPanel?.Invalidate();
-                    DrawingArea?.Invalidate();
-                }));
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (IsDisposed) return;
+                        _cornerPanel?.Invalidate();
+                        _trackHeaderPanel?.Invalidate();
+                        DrawingArea?.Invalidate();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             _cornerPanel?.Invalidate();
@@ -306,11 +362,8 @@ namespace DJMaxEditor
             int h = _cornerPanel.Height;
             g.Clear(StudioDesignSystem.Lift);
 
-            using (var borderPen = new Pen(StudioDesignSystem.Border))
-            {
-                g.DrawLine(borderPen, 0, h - 1, w, h - 1);
-                g.DrawLine(borderPen, w - 1, 0, w - 1, h);
-            }
+            g.DrawLine(_headerBorderPen, 0, h - 1, w, h - 1);
+            g.DrawLine(_headerBorderPen, w - 1, 0, w - 1, h);
 
             string title = StudioLocale.T("TRACKS", "轨道");
             TextRenderer.DrawText(
@@ -448,14 +501,11 @@ namespace DJMaxEditor
             {
                 SmoothingMode prev = g.SmoothingMode;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                var tri = new[]
-                {
-                    new PointF(playX - 5.5f, h - 11f),
-                    new PointF(playX + 5.5f, h - 11f),
-                    new PointF(playX, h - 1f)
-                };
+                _rulerPlayheadTri[0] = new PointF(playX - 5.5f, h - 11f);
+                _rulerPlayheadTri[1] = new PointF(playX + 5.5f, h - 11f);
+                _rulerPlayheadTri[2] = new PointF(playX, h - 1f);
                 g.DrawLine(_rulerHeadStemPen, playX, 0, playX, h - 10f);
-                g.FillPolygon(_rulerHeadBrush, tri);
+                g.FillPolygon(_rulerHeadBrush, _rulerPlayheadTri);
                 g.SmoothingMode = prev;
             }
         }
@@ -601,10 +651,7 @@ namespace DJMaxEditor
 
             if (!_ready || _playerData == null)
             {
-                using (var borderPen = new Pen(StudioDesignSystem.Border))
-                {
-                    g.DrawLine(borderPen, w - 1, 0, w - 1, h);
-                }
+                g.DrawLine(_headerBorderPen, w - 1, 0, w - 1, h);
                 return;
             }
 
@@ -622,10 +669,7 @@ namespace DJMaxEditor
             }
 
             g.ResetClip();
-            using (var borderPen = new Pen(StudioDesignSystem.Border))
-            {
-                g.DrawLine(borderPen, w - 1, 0, w - 1, h);
-            }
+            g.DrawLine(_headerBorderPen, w - 1, 0, w - 1, h);
         }
 
         private void PaintTrackHeaderPane(Graphics g, int screenTop, int screenHeight, int virtualTop, int viewY, int width)
@@ -642,97 +686,81 @@ namespace DJMaxEditor
                 float rowHeightPx = laneVirtualH * zoom;
                 TrackAudioMixer mixer = _playerData.TrackMixer;
 
-                using (var evenBrush = new SolidBrush(StudioDesignSystem.Deck))
-                using (var oddBrush = new SolidBrush(Color.FromArgb(20, 27, 40)))
-                using (var silencedBrush = new SolidBrush(Color.FromArgb(13, 17, 26)))
-                using (var dividerPen = new Pen(StudioDesignSystem.Border))
-                using (var nameBrush = new SolidBrush(StudioDesignSystem.Frost))
-                using (var mutedNameBrush = new SolidBrush(StudioDesignSystem.Muted))
+                foreach (TrackData track in _playerData.Tracks)
                 {
-                    foreach (TrackData track in _playerData.Tracks)
+                    int trackIdx = (int)track.Idx;
+                    int trackVirtualTop = trackIdx * laneVirtualH;
+                    float rowY = (trackVirtualTop - boundsY) * zoom + screenTop;
+                    if (rowY + rowHeightPx < screenTop || rowY > screenTop + screenHeight)
                     {
-                        int trackIdx = (int)track.Idx;
-                        int trackVirtualTop = trackIdx * laneVirtualH;
-                        float rowY = (trackVirtualTop - boundsY) * zoom + screenTop;
-                        if (rowY + rowHeightPx < screenTop || rowY > screenTop + screenHeight)
+                        continue;
+                    }
+
+                    var rowRect = new Rectangle(0, (int)Math.Floor(rowY), width - 1, Math.Max(1, (int)Math.Ceiling(rowHeightPx)));
+                    bool isMuted = mixer.IsMuted(track.Idx);
+                    bool isSoloed = mixer.IsSoloed(track.Idx);
+                    bool isAudible = mixer.IsAudible(track.Idx);
+
+                    g.FillRectangle(!isAudible ? _headerSilencedBrush : ((trackIdx & 1) == 1 ? _headerOddBrush : _headerEvenBrush), rowRect);
+                    g.DrawLine(_headerBorderPen, 0, rowRect.Bottom - 1, width - 1, rowRect.Bottom - 1);
+
+                    TrackRoleDescriptor role = _roleMap != null ? _roleMap.GetForTrack(track.Idx) : null;
+                    Color accent = role != null ? role.AccentColor : StudioDesignSystem.Muted;
+                    if (!isAudible)
+                    {
+                        accent = Color.FromArgb(75, accent.R, accent.G, accent.B);
+                    }
+
+                    // Left 3px role accent bar
+                    g.FillRectangle(GetHeaderBrush(accent), 0, rowRect.Top, 3, rowRect.Height);
+
+                    bool twoLine = rowRect.Height >= 40;
+                    int topLineY = twoLine ? rowRect.Top + 6 : rowRect.Top + Math.Max(1, (rowRect.Height - MixerButtonSize) / 2);
+
+                    // Role badge pill (e.g. 1K, 2K, FX-L, L1, BGM)
+                    string badgeText = role != null ? role.Badge : ("T" + trackIdx);
+                    int badgeW = Math.Min(42, Math.Max(28, badgeText.Length * 7 + 10));
+                    var badgeRect = new Rectangle(7, topLineY, badgeW, MixerButtonSize);
+                    Color badgeBg = role != null && role.IsPlayableLane && isAudible
+                        ? StudioDesignSystem.WithAlpha(accent, 42)
+                        : StudioDesignSystem.Lift;
+                    Color badgeFg = isAudible ? accent : StudioDesignSystem.Muted;
+                    g.FillRectangle(GetHeaderBrush(badgeBg), badgeRect);
+                    g.DrawRectangle(GetHeaderPen(StudioDesignSystem.WithAlpha(badgeFg, 150)), badgeRect.X, badgeRect.Y, badgeRect.Width - 1, badgeRect.Height - 1);
+                    g.DrawString(badgeText, _headerBadgeFont, GetHeaderBrush(badgeFg), badgeRect, _centerFormat);
+
+                    // M & S toggle chips
+                    Rectangle muteRect = GetTrackMuteRect(rowRect);
+                    Rectangle soloRect = GetTrackSoloRect(rowRect);
+                    bool hoverM = _hoverTrackIndex == trackIdx && _hoverMute;
+                    bool hoverS = _hoverTrackIndex == trackIdx && _hoverSolo;
+
+                    DrawMixerChip(g, muteRect, "M", isMuted, hoverM,
+                        Color.FromArgb(235, 138, 42), Color.FromArgb(14, 18, 28));
+                    DrawMixerChip(g, soloRect, "S", isSoloed, hoverS,
+                        StudioDesignSystem.PulseCyan, Color.FromArgb(10, 18, 28));
+
+                    // Track index + name
+                    string displayName = string.IsNullOrWhiteSpace(track.TrackName)
+                        ? ("Track " + track.Idx)
+                        : track.TrackName;
+                    Brush fg = isAudible ? _headerNameBrush : _headerMutedBrush;
+                    if (twoLine)
+                    {
+                        // Subtle track index next to badge
+                        var idxRect = new RectangleF(badgeRect.Right + 5, topLineY, muteRect.Left - badgeRect.Right - 8, MixerButtonSize);
+                        if (idxRect.Width > 18)
                         {
-                            continue;
+                            g.DrawString("#" + track.Idx, _headerSubFont, _headerMutedBrush, idxRect, _leftEllipsisFormat);
                         }
 
-                        var rowRect = new Rectangle(0, (int)Math.Floor(rowY), width - 1, Math.Max(1, (int)Math.Ceiling(rowHeightPx)));
-                        bool isMuted = mixer.IsMuted(track.Idx);
-                        bool isSoloed = mixer.IsSoloed(track.Idx);
-                        bool isAudible = mixer.IsAudible(track.Idx);
-
-                        g.FillRectangle(!isAudible ? silencedBrush : ((trackIdx & 1) == 1 ? oddBrush : evenBrush), rowRect);
-                        g.DrawLine(dividerPen, 0, rowRect.Bottom - 1, width - 1, rowRect.Bottom - 1);
-
-                        TrackRoleDescriptor role = _roleMap != null ? _roleMap.GetForTrack(track.Idx) : null;
-                        Color accent = role != null ? role.AccentColor : StudioDesignSystem.Muted;
-                        if (!isAudible)
-                        {
-                            accent = Color.FromArgb(75, accent.R, accent.G, accent.B);
-                        }
-
-                        // Left 3px role accent bar
-                        using (var accentBrush = new SolidBrush(accent))
-                        {
-                            g.FillRectangle(accentBrush, 0, rowRect.Top, 3, rowRect.Height);
-                        }
-
-                        bool twoLine = rowRect.Height >= 40;
-                        int topLineY = twoLine ? rowRect.Top + 6 : rowRect.Top + Math.Max(1, (rowRect.Height - MixerButtonSize) / 2);
-
-                        // Role badge pill (e.g. 1K, 2K, FX-L, L1, BGM)
-                        string badgeText = role != null ? role.Badge : ("T" + trackIdx);
-                        int badgeW = Math.Min(42, Math.Max(28, badgeText.Length * 7 + 10));
-                        var badgeRect = new Rectangle(7, topLineY, badgeW, MixerButtonSize);
-                        Color badgeBg = role != null && role.IsPlayableLane && isAudible
-                            ? StudioDesignSystem.WithAlpha(accent, 42)
-                            : StudioDesignSystem.Lift;
-                        Color badgeFg = isAudible ? accent : StudioDesignSystem.Muted;
-                        using (var bBg = new SolidBrush(badgeBg))
-                        using (var bBorder = new Pen(StudioDesignSystem.WithAlpha(badgeFg, 150)))
-                        using (var bFg = new SolidBrush(badgeFg))
-                        {
-                            g.FillRectangle(bBg, badgeRect);
-                            g.DrawRectangle(bBorder, badgeRect.X, badgeRect.Y, badgeRect.Width - 1, badgeRect.Height - 1);
-                            g.DrawString(badgeText, _headerBadgeFont, bFg, badgeRect, _centerFormat);
-                        }
-
-                        // M & S toggle chips
-                        Rectangle muteRect = GetTrackMuteRect(rowRect);
-                        Rectangle soloRect = GetTrackSoloRect(rowRect);
-                        bool hoverM = _hoverTrackIndex == trackIdx && _hoverMute;
-                        bool hoverS = _hoverTrackIndex == trackIdx && _hoverSolo;
-
-                        DrawMixerChip(g, muteRect, "M", isMuted, hoverM,
-                            Color.FromArgb(235, 138, 42), Color.FromArgb(14, 18, 28));
-                        DrawMixerChip(g, soloRect, "S", isSoloed, hoverS,
-                            StudioDesignSystem.PulseCyan, Color.FromArgb(10, 18, 28));
-
-                        // Track index + name
-                        string displayName = string.IsNullOrWhiteSpace(track.TrackName)
-                            ? ("Track " + track.Idx)
-                            : track.TrackName;
-                        Brush fg = isAudible ? nameBrush : mutedNameBrush;
-                        if (twoLine)
-                        {
-                            // Subtle track index next to badge
-                            var idxRect = new RectangleF(badgeRect.Right + 5, topLineY, muteRect.Left - badgeRect.Right - 8, MixerButtonSize);
-                            if (idxRect.Width > 18)
-                            {
-                                g.DrawString("#" + track.Idx, _headerSubFont, mutedNameBrush, idxRect, _leftEllipsisFormat);
-                            }
-
-                            var nameRect = new RectangleF(8, topLineY + MixerButtonSize + 4, width - 16, Math.Max(14, rowRect.Height - (MixerButtonSize + 12)));
-                            g.DrawString(displayName, _headerNameFont, fg, nameRect, _leftEllipsisFormat);
-                        }
-                        else
-                        {
-                            var nameRect = new RectangleF(badgeRect.Right + 5, rowRect.Top, Math.Max(10, muteRect.Left - badgeRect.Right - 8), rowRect.Height);
-                            g.DrawString(displayName, _headerNameFont, fg, nameRect, _leftEllipsisFormat);
-                        }
+                        var nameRect = new RectangleF(8, topLineY + MixerButtonSize + 4, width - 16, Math.Max(14, rowRect.Height - (MixerButtonSize + 12)));
+                        g.DrawString(displayName, _headerNameFont, fg, nameRect, _leftEllipsisFormat);
+                    }
+                    else
+                    {
+                        var nameRect = new RectangleF(badgeRect.Right + 5, rowRect.Top, Math.Max(10, muteRect.Left - badgeRect.Right - 8), rowRect.Height);
+                        g.DrawString(displayName, _headerNameFont, fg, nameRect, _leftEllipsisFormat);
                     }
                 }
             }
@@ -770,14 +798,9 @@ namespace DJMaxEditor
                 ? activeText
                 : (hovered ? StudioDesignSystem.Frost : StudioDesignSystem.Muted);
 
-            using (var bg = new SolidBrush(fill))
-            using (var pen = new Pen(border))
-            using (var fg = new SolidBrush(text))
-            {
-                g.FillRectangle(bg, rect);
-                g.DrawRectangle(pen, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
-                g.DrawString(glyph, _headerBadgeFont, fg, rect, _centerFormat);
-            }
+            g.FillRectangle(GetHeaderBrush(fill), rect);
+            g.DrawRectangle(GetHeaderPen(border), rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
+            g.DrawString(glyph, _headerBadgeFont, GetHeaderBrush(text), rect, _centerFormat);
         }
 
         /// <summary>

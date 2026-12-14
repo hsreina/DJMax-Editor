@@ -127,6 +127,31 @@ namespace DJMaxEditor.Preview
         private readonly ImageAttributes _tileFlipAttributes = CreateTileFlipAttributes();
         private readonly ColorMatrix _opacityMatrix = new ColorMatrix();
         private readonly PointF[] _destPoints = new PointF[3];
+        private sealed class ChainMemberComparer : IComparer<int>
+        {
+            public IReadOnlyList<ProjectedGameplayNote> Notes;
+
+            public int Compare(int a, int b)
+            {
+                ProjectedGameplayNote na = Notes[a];
+                ProjectedGameplayNote nb = Notes[b];
+                bool aHead = IsRunHead(na.Kind);
+                bool bHead = IsRunHead(nb.Kind);
+                if (aHead != bHead)
+                {
+                    return aHead ? -1 : 1;
+                }
+                int pulse = na.Pulse.CompareTo(nb.Pulse);
+                if (pulse != 0)
+                {
+                    return pulse;
+                }
+                return na.Lane.CompareTo(nb.Lane);
+            }
+        }
+
+        private readonly ChainMemberComparer _chainComparer = new ChainMemberComparer();
+
         private bool _disposed;
 
         private static ImageAttributes CreateTileFlipAttributes()
@@ -2133,21 +2158,9 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            _chainMembers.Sort(delegate(int a, int b)
-            {
-                bool aHead = IsRunHead(notes[a].Kind);
-                bool bHead = IsRunHead(notes[b].Kind);
-                if (aHead != bHead)
-                {
-                    return aHead ? -1 : 1;
-                }
-                int pulse = notes[a].Pulse.CompareTo(notes[b].Pulse);
-                if (pulse != 0)
-                {
-                    return pulse;
-                }
-                return notes[a].Lane.CompareTo(notes[b].Lane);
-            });
+            _chainComparer.Notes = notes;
+            _chainMembers.Sort(_chainComparer);
+            _chainComparer.Notes = null;
 
             int chainHead = _chainMembers[0];
             for (int m = 1; m < _chainMembers.Count; m++)

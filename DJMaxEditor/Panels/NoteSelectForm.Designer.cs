@@ -11,6 +11,7 @@
         /// <param name="disposing">true if managed resources should be disposed; otherwise, false.</param>
         protected override void Dispose(bool disposing) {
             if (disposing) {
+                UI.StudioLocale.LanguageChanged -= OnLocaleChanged;
                 DisposeNotePreviews();
                 if (components != null) {
                     components.Dispose();

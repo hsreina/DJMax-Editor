@@ -54,6 +54,14 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
         private float[] _keyColLeft = new float[9];
         private float[] _auxColLeft = new float[1];
+        private double[] _weightsScratch = new double[16];
+        private bool _layoutValid;
+        private Rectangle _lastCanvasRect;
+        private VsrgModeProfile _lastProfile;
+        private IReadOnlyList<VerticalAuxColumn> _lastAuxColumns;
+        private int _lastAuxCount;
+        private bool _lastShowAux;
+        private int _lastAuxScrollPx;
 
         public Rectangle CanvasRect { get; private set; }
         public float GridTop { get; private set; }
@@ -82,9 +90,22 @@ namespace DJMaxEditor.Controls.VerticalEditor
             VsrgModeProfile profile,
             IReadOnlyList<VerticalAuxColumn> auxColumns)
         {
+            IReadOnlyList<VerticalAuxColumn> resolvedAux = auxColumns ?? Array.Empty<VerticalAuxColumn>();
+            int resolvedAuxCount = resolvedAux.Count;
+            if (_layoutValid &&
+                canvasRect == _lastCanvasRect &&
+                ReferenceEquals(profile, _lastProfile) &&
+                ReferenceEquals(resolvedAux, _lastAuxColumns) &&
+                resolvedAuxCount == _lastAuxCount &&
+                ShowAuxColumns == _lastShowAux &&
+                HorizontalAuxScrollPx == _lastAuxScrollPx)
+            {
+                return;
+            }
+
             CanvasRect = canvasRect;
             Profile = profile;
-            AuxColumns = auxColumns ?? Array.Empty<VerticalAuxColumn>();
+            AuxColumns = resolvedAux;
 
             GridTop = canvasRect.Top + ColumnHeaderHeight;
             BaselineY = Math.Max(GridTop + 20f, canvasRect.Bottom - FooterHeight);
@@ -97,7 +118,11 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 _keyColLeft = new float[visualCols + 1];
             }
 
-            double[] weights = new double[visualCols];
+            if (_weightsScratch.Length < visualCols)
+            {
+                _weightsScratch = new double[visualCols];
+            }
+            double[] weights = _weightsScratch;
             for (int c = 0; c < visualCols; c++) weights[c] = 1.0;
             if (profile != null)
             {
@@ -162,6 +187,13 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 _auxColLeft[i] = ax + (i * DefaultAuxColumnWidth);
             }
             _auxColLeft[auxCount] = ax + (auxCount * DefaultAuxColumnWidth);
+            _lastCanvasRect = canvasRect;
+            _lastProfile = profile;
+            _lastAuxColumns = resolvedAux;
+            _lastAuxCount = resolvedAuxCount;
+            _lastShowAux = ShowAuxColumns;
+            _lastAuxScrollPx = HorizontalAuxScrollPx;
+            _layoutValid = true;
         }
 
         public float TickToY(double virtualTick)

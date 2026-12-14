@@ -103,6 +103,8 @@ namespace DJMaxEditor.Preview
         private readonly Label _bgaCaption;
 
         private readonly ToolTip _importTips;
+        private readonly List<Button> _importButtons = new List<Button>();
+        private Image _sharedImportIcon;
         private bool _skinsExpanded;
         private bool _effectorsExpanded;
         private bool _updatingBga;
@@ -513,7 +515,16 @@ namespace DJMaxEditor.Preview
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(ApplyLocale));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocale();
@@ -688,6 +699,19 @@ namespace DJMaxEditor.Preview
             {
                 StudioLocale.LanguageChanged -= OnLanguageChanged;
                 Interlocked.Increment(ref _spriteStyleLoadGeneration);
+                for (int i = 0; i < _importButtons.Count; i++)
+                {
+                    if (_importButtons[i] != null && !_importButtons[i].IsDisposed)
+                    {
+                        _importButtons[i].Image = null;
+                    }
+                }
+                _importButtons.Clear();
+                if (_sharedImportIcon != null)
+                {
+                    _sharedImportIcon.Dispose();
+                    _sharedImportIcon = null;
+                }
                 _importTips?.Dispose();
             }
             base.Dispose(disposing);
@@ -743,6 +767,14 @@ namespace DJMaxEditor.Preview
             _lastStatusUpdateMilliseconds = elapsed;
             _preview.RefreshPlayback(synchronousBga: true);
             UpdateStatus();
+        }
+
+        internal void FlushPendingPaint()
+        {
+            if (IsPlaybackVisible() && _preview != null && !_preview.IsDisposed && _preview.IsHandleCreated)
+            {
+                _preview.Update();
+            }
         }
 
         public void RefreshTopology()
@@ -1452,13 +1484,18 @@ namespace DJMaxEditor.Preview
             return combo;
         }
 
-        private static Button CreateImportButton()
+        private Button CreateImportButton()
         {
+            if (_sharedImportIcon == null)
+            {
+                _sharedImportIcon = Resources.preview_import;
+            }
             Button button = StudioDesignSystem.CreateDeckButton(string.Empty);
             button.Size = new Size(24, 21);
             button.Padding = Padding.Empty;
-            button.Image = Resources.preview_import;
+            button.Image = _sharedImportIcon;
             button.ImageAlign = ContentAlignment.MiddleCenter;
+            _importButtons.Add(button);
             return button;
         }
     }

@@ -66,6 +66,9 @@ namespace DJMaxEditor.Files.bms
                     if ((content.Length & 1) != 0)
                         throw Malformed(lineNumber, "object data must contain two characters per slot");
                     if (content.Length == 0) continue;
+                    if (content.Length / 2 > 65536)
+                        throw new ChartLoadException(ChartLoadError.InvalidCount,
+                            "BMS channel resolution is too large.");
 
                     if (channel != "01" && channel != "03" && channel != "08" && channel != "09" &&
                         CanonicalPlayableChannel(channel) == null)
@@ -199,7 +202,11 @@ namespace DJMaxEditor.Files.bms
         {
             if (player == null) throw new ArgumentNullException(nameof(player));
             var metadata = player.BmsMetadata ?? new BmsMetadata();
-            double initialBpm = player.Tempo > 0 ? player.Tempo : 120;
+            double initialBpm = (player.Tempo > 0 && !float.IsNaN(player.Tempo) && !float.IsInfinity(player.Tempo))
+                ? player.Tempo : 120;
+            double tickScale = (player.TickPerMinute > 0 && player.TickPerMinute != 192)
+                ? (192.0 / player.TickPerMinute)
+                : 1.0;
 
             var sb = new StringBuilder();
             sb.AppendLine("*---------------------- Exported by DJMax Editor");
@@ -233,6 +240,18 @@ namespace DJMaxEditor.Files.bms
             var stopIds = new Dictionary<double, int>();
             var entries = new List<OutputEntry>();
             var respectTrackChannels = InferRespectTrackChannels(player) ?? InferEzffTrackChannels(player);
+            var claimedChannels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string ch in metadata.TrackChannels.Values)
+            {
+                if (!string.IsNullOrWhiteSpace(ch)) claimedChannels.Add(ch.Trim().ToUpperInvariant());
+            }
+            if (respectTrackChannels != null)
+            {
+                foreach (string ch in respectTrackChannels.Values)
+                {
+                    if (!string.IsNullOrWhiteSpace(ch)) claimedChannels.Add(ch.Trim().ToUpperInvariant());
+                }
+            }
             int defaultLane = 0;
             int maxVirtual = 0;
 
@@ -248,17 +267,41 @@ namespace DJMaxEditor.Files.bms
                     }
                     else
                     {
-                        channel = defaultLane < DefaultPlayableChannels.Length
-                            ? DefaultPlayableChannels[defaultLane++]
-                            : "01";
+                        channel = "01";
+                        while (defaultLane < DefaultPlayableChannels.Length)
+                        {
+                            string candidate = DefaultPlayableChannels[defaultLane++];
+                            if (claimedChannels.Add(candidate))
+                            {
+                                channel = candidate;
+                                break;
+                            }
+                        }
                     }
                 }
                 channel = channel.ToUpperInvariant();
 
+                // Track per-channel emitted LN tails so adjacent/touching LNs never overwrite
+                // each other in EncodeLine and invert every subsequent LN pair on reload.
+                int lastLongEndEntryIndex = -1;
+                int lastLongStartTick = -1;
+                int lastLongEndTick = -1;
+
                 foreach (var ev in track.Events)
                 {
-                    maxVirtual = Math.Max(maxVirtual, ev.VirtualTick + ev.VirtualDuration);
-                    if (ev.EventType == EventType.Tempo && ev.Tempo > 0)
+                    if (ev == null) continue;
+                    int evStart = tickScale == 1.0
+                        ? Math.Max(0, ev.VirtualTick)
+                        : (int)Math.Min(int.MaxValue, Math.Max(0L, (long)Math.Round(Math.Max(0, ev.VirtualTick) * tickScale)));
+                    int evDur = tickScale == 1.0
+                        ? ev.VirtualDuration
+                        : (int)Math.Min(int.MaxValue, Math.Max(0L, (long)Math.Round(ev.VirtualDuration * tickScale)));
+                    long evEndLong = (long)evStart + evDur;
+                    int evEnd = evEndLong > int.MaxValue ? int.MaxValue : (int)evEndLong;
+                    maxVirtual = Math.Max(maxVirtual, evEnd);
+
+                    if (ev.EventType == EventType.Tempo && ev.Tempo > 0 &&
+                        !float.IsNaN(ev.Tempo) && !float.IsInfinity(ev.Tempo))
                     {
                         double bpm = ev.Tempo;
                         int id;
@@ -268,7 +311,7 @@ namespace DJMaxEditor.Files.bms
                             if (id >= 1296) throw new InvalidOperationException("BMS supports at most 1295 extended BPM definitions.");
                             tempoIds[bpm] = id;
                         }
-                        entries.Add(new OutputEntry(ev.VirtualTick, "08", id));
+                        entries.Add(new OutputEntry(evStart, "08", id));
                         continue;
                     }
                     if (ev.EventType != EventType.Note || ev.Instrument == null) continue;
@@ -287,12 +330,34 @@ namespace DJMaxEditor.Files.bms
                     if (isLong)
                     {
                         string longChannel = LongChannelFor(channel);
-                        entries.Add(new OutputEntry(ev.VirtualTick, longChannel, objectId));
-                        entries.Add(new OutputEntry(ev.VirtualTick + ev.VirtualDuration, longChannel, objectId));
+                        if (lastLongEndEntryIndex >= 0 && evStart <= lastLongEndTick)
+                        {
+                            int pulledTail = Math.Max(lastLongStartTick + 1, evStart - 1);
+                            if (pulledTail < evStart)
+                            {
+                                OutputEntry prevTail = entries[lastLongEndEntryIndex];
+                                entries[lastLongEndEntryIndex] = new OutputEntry(pulledTail, prevTail.Channel, prevTail.ObjectId);
+                                lastLongEndTick = pulledTail;
+                            }
+                            else
+                            {
+                                // Same-tick overlap: downgrade to tap rather than emitting an odd LN pair.
+                                entries.Add(new OutputEntry(evStart, channel, objectId));
+                                continue;
+                            }
+                        }
+
+                        int actualEnd = Math.Max(evStart + 1, evEnd);
+                        entries.Add(new OutputEntry(evStart, longChannel, objectId));
+                        entries.Add(new OutputEntry(actualEnd, longChannel, objectId));
+                        lastLongStartTick = evStart;
+                        lastLongEndTick = actualEnd;
+                        lastLongEndEntryIndex = entries.Count - 1;
+                        maxVirtual = Math.Max(maxVirtual, actualEnd);
                     }
                     else
                     {
-                        entries.Add(new OutputEntry(ev.VirtualTick, isPlayable ? channel : "01", objectId));
+                        entries.Add(new OutputEntry(evStart, isPlayable ? channel : "01", objectId));
                     }
                 }
             }
@@ -367,15 +432,14 @@ namespace DJMaxEditor.Files.bms
         public static string Decode(byte[] data)
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
-            if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
-                return new UTF8Encoding(false, true).GetString(data, 3, data.Length - 3);
+            int offset = (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
             try
             {
-                return new UTF8Encoding(false, true).GetString(data);
+                return new UTF8Encoding(false, true).GetString(data, offset, data.Length - offset);
             }
             catch (DecoderFallbackException)
             {
-                return Encoding.GetEncoding(932).GetString(data);
+                return Encoding.GetEncoding(932).GetString(data, offset, data.Length - offset);
             }
         }
 
@@ -536,7 +600,10 @@ namespace DJMaxEditor.Files.bms
                 start = nextStart > int.MaxValue ? int.MaxValue : (int)nextStart;
                 measure++;
             } while (start <= maxVirtual || measure <= maxRatioMeasure);
-            result.Add(new OutputMeasure(start, VirtualMeasure));
+            if (measure <= 999)
+            {
+                result.Add(new OutputMeasure(start, VirtualMeasure));
+            }
             return result;
         }
 
@@ -555,7 +622,7 @@ namespace DJMaxEditor.Files.bms
             var entries = source.ToArray();
             int gcd = measureLength;
             foreach (var entry in entries) gcd = Gcd(gcd, entry.Offset);
-            int divisions = Math.Max(1, measureLength / Math.Max(1, gcd));
+            int divisions = Math.Max(1, Math.Min(65536, measureLength / Math.Max(1, gcd)));
             var objects = Enumerable.Repeat("00", divisions).ToArray();
             foreach (var entry in entries)
             {

@@ -55,7 +55,7 @@ namespace DJMaxEditor.Files.bytes
 
             // Bounds-checked, UI-free parse. Typed ChartLoadExceptions propagate to the caller, which
             // turns them into specific diagnostics. Reading never mutates the source file.
-            byte[] data = File.ReadAllBytes(filename);
+            byte[] data = SafeChartPath.ReadFileBytesBounded(filename);
             TrailerReadResult stats;
             playerData = TrailerChartReader.Read(data, _renameInst, out stats);
             LastReadResult = stats;

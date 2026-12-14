@@ -752,9 +752,7 @@ namespace DJMaxEditor.UI
             if (disposing)
             {
                 StudioLocale.LanguageChanged -= OnLanguageChanged;
-                _shortcutCellFont?.Dispose();
-                _shortcutTextCellFont?.Dispose();
-                _statusCellFont?.Dispose();
+                // _shortcutCellFont, _shortcutTextCellFont, and _statusCellFont are cached by StudioDesignSystem.
             }
             base.Dispose(disposing);
         }

@@ -60,6 +60,11 @@ namespace DJMaxEditor.Files.bytes
             {
                 return false;
             }
+            if (playerData.Tracks.Count > 255)
+            {
+                Logs.Write("Cannot save Technika Q / Trailer format: track count ({0}) exceeds 255.", playerData.Tracks.Count);
+                return false;
+            }
 
             byte[] outputBytes;
             using (MemoryStream ofs = new MemoryStream(4096))
@@ -91,14 +96,19 @@ namespace DJMaxEditor.Files.bytes
                 }
 
                 // Write track
-                byte[] emptyName = new byte[0x3B];
                 byte[] zero4 = new byte[4];
                 foreach (TrackData td in playerData.Tracks)
                 {
-                    // Write track header and name
+                    // Write track header and actual track name (0x3B bytes ASCII)
                     track.WriteByte(0);
                     track.WriteByte(0);
-                    track.Write(emptyName, 0, 0x3B);
+                    byte[] nameBuf = new byte[0x3B];
+                    if (!string.IsNullOrEmpty(td.TrackName))
+                    {
+                        byte[] encoded = Encoding.ASCII.GetBytes(td.TrackName);
+                        Buffer.BlockCopy(encoded, 0, nameBuf, 0, Math.Min(encoded.Length, 0x3B));
+                    }
+                    track.Write(nameBuf, 0, 0x3B);
                     track.Write(zero4, 0, 4);
                     track.WriteByte(0);
 
@@ -157,6 +167,12 @@ namespace DJMaxEditor.Files.bytes
 
                 track.Seek(0, SeekOrigin.Begin);
                 track.CopyTo(ofs);
+
+                // TrailerChartReader and ChartFormatDetector require trailer offset >= 12.
+                while (ofs.Position < 12)
+                {
+                    ofs.WriteByte(0);
+                }
 
                 long infoOffset = ofs.Position;
                 if (infoOffset > uint.MaxValue)

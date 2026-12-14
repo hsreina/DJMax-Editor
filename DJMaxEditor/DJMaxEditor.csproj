@@ -11,6 +11,7 @@
     <RootNamespace>DJMaxEditor</RootNamespace>
     <AssemblyName>DJMaxEditor</AssemblyName>
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <TargetFrameworkProfile>
     </TargetFrameworkProfile>
     <FileAlignment>512</FileAlignment>
@@ -148,7 +149,6 @@
     <Compile Include="Editor\EditorSurfaceSelection.cs" />
     <Compile Include="Editor\IEditorSurface.cs" />
     <Compile Include="Editor\LegacyEditorSurfaceAdapter.cs" />
-    <Compile Include="Editor\PlaybackFrameScheduler.cs" />
     <Compile Include="FeatureFlags.cs" />
     <Compile Include="Preview\GameplayPreviewControl.cs">
       <SubType>Component</SubType>
@@ -235,6 +235,7 @@
     <Compile Include="Controls\Editor\Renderers\TracksRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\ZonesRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Cyclon\CyclonZoneRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Zones\Ez2On\Ez2OnZoneRenderers.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Null\NullZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Respect\Respect5kZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Respect\RespectZoneRenderers.cs" />
@@ -294,9 +295,6 @@
     <Compile Include="Files\SaveHandler.cs" />
     <Compile Include="Files\bytes\TQOpenFile.cs" />
     <Compile Include="Files\bytes\TrailerChartReader.cs" />
-    <Compile Include="libs\fmod\fmod\fmod.cs" />
-    <Compile Include="libs\fmod\fmod\fmod_dsp.cs" />
-    <Compile Include="libs\fmod\fmod\fmod_errors.cs" />
     <Compile Include="libs\WinFormsUI\Docking\AutoHideStripBase.cs">
       <SubType>Component</SubType>
     </Compile>
@@ -667,9 +665,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="arrow.ico" />
-    <Content Include="libs\fmod\fmod.dll">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
+    <Content Include="libs\WinFormsUI\Docking\DockPanel.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\DockIndicator_PaneDiamond.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\DockIndicator_PaneDiamond_Bottom.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\Dockindicator_PaneDiamond_Fill.bmp" />
@@ -773,29 +769,6 @@
     <Content Include="libs\fmod\fmodex.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="libs\WinFormsUI\Docking\DockPanel.bmp" />
-  </ItemGroup>
-  <ItemGroup>
-    <BootstrapperPackage Include=".NETFramework,Version=v4.0,Profile=Client">
-      <Visible>False</Visible>
-      <ProductName>Microsoft .NET Framework 4 Client Profile %28x86 and x64%29</ProductName>
-      <Install>true</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Client.3.5">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1 Client Profile</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Framework.3.5.SP1">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Windows.Installer.3.1">
-      <Visible>False</Visible>
-      <ProductName>Windows Installer 3.1</ProductName>
-      <Install>true</Install>
-    </BootstrapperPackage>
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DJMaxEditor.Core\DJMaxEditor.Core.csproj">

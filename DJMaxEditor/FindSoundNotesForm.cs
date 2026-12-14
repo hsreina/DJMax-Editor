@@ -32,6 +32,7 @@ namespace DJMaxEditor
         private List<EventData> _matches = new List<EventData>();
         private int _lastMatchIndex = -1;
         private bool _suppressSearchTextChanged;
+        private readonly Timer _searchDebounceTimer;
 
         public FindSoundNotesForm(
             Func<PlayerData> getModel,
@@ -158,11 +159,22 @@ namespace DJMaxEditor
             AcceptButton = _findNext;
             CancelButton = _closeButton;
 
+            _searchDebounceTimer = new Timer { Interval = 80 };
+            _searchDebounceTimer.Tick += delegate
+            {
+                _searchDebounceTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RefreshMatches(resetCursor: true);
+                }
+            };
+
             _search.TextChanged += delegate
             {
                 if (!_suppressSearchTextChanged)
                 {
-                    RefreshMatches(resetCursor: true);
+                    _searchDebounceTimer.Stop();
+                    _searchDebounceTimer.Start();
                 }
             };
             _findNext.Click += delegate { FindNext(); };
@@ -211,8 +223,16 @@ namespace DJMaxEditor
             }
             if (InvokeRequired)
             {
-                try { BeginInvoke(new Action(() => OnLanguageChanged(sender, e))); }
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) OnLanguageChanged(sender, e);
+                    }));
+                }
                 catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocalization();
@@ -239,6 +259,8 @@ namespace DJMaxEditor
             if (disposing)
             {
                 StudioLocale.LanguageChanged -= OnLanguageChanged;
+                _searchDebounceTimer?.Stop();
+                _searchDebounceTimer?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -283,12 +305,28 @@ namespace DJMaxEditor
                 : -1;
 
             var model = _getModel();
-            _results.Rows.Clear();
-            foreach (var ev in _matches)
+            _results.SuspendLayout();
+            try
             {
-                var track = model == null ? null : model.Tracks.GetTrackAtIndex(ev.TrackId);
-                string trackName = track == null ? ev.TrackId.ToString() : track.DisplayedTrackName;
-                _results.Rows.Add(ev.Tick.ToString(), trackName, ev.Instrument.Name);
+                _results.Rows.Clear();
+                if (_matches.Count > 0)
+                {
+                    var rows = new DataGridViewRow[_matches.Count];
+                    for (int i = 0; i < _matches.Count; i++)
+                    {
+                        var ev = _matches[i];
+                        var track = model == null ? null : model.Tracks.GetTrackAtIndex(ev.TrackId);
+                        string trackName = track == null ? ev.TrackId.ToString() : track.DisplayedTrackName;
+                        var row = new DataGridViewRow();
+                        row.CreateCells(_results, ev.Tick.ToString(), trackName, ev.Instrument?.Name ?? string.Empty);
+                        rows[i] = row;
+                    }
+                    _results.Rows.AddRange(rows);
+                }
+            }
+            finally
+            {
+                _results.ResumeLayout();
             }
 
             if (_matches.Count == 0)
@@ -305,8 +343,18 @@ namespace DJMaxEditor
             }
         }
 
+        private void FlushPendingSearch()
+        {
+            if (_searchDebounceTimer != null && _searchDebounceTimer.Enabled)
+            {
+                _searchDebounceTimer.Stop();
+                RefreshMatches(resetCursor: true);
+            }
+        }
+
         private void FindNext()
         {
+            FlushPendingSearch();
             if (_matches.Count == 0)
             {
                 _status.Text = StudioLocale.T("No matches.", "无匹配项。");
@@ -321,6 +369,7 @@ namespace DJMaxEditor
 
         private void FindPrevious()
         {
+            FlushPendingSearch();
             if (_matches.Count == 0)
             {
                 _status.Text = StudioLocale.T("No matches.", "无匹配项。");

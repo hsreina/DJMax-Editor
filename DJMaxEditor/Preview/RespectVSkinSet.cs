@@ -6,6 +6,71 @@ using Newtonsoft.Json.Linq;
 
 namespace DJMaxEditor.Preview
 {
+    internal enum RespectVSpriteBlendMode
+    {
+        Normal = 0,
+        Additive = 1,
+        Screen = 2
+    }
+
+    internal sealed class RespectVSpriteMask
+    {
+        public int Id;
+        public string Name;
+        public string File;
+        public Bitmap Bitmap;
+        public float X;
+        public float Y;
+        public float ScaleX = 1f;
+        public float ScaleY = 1f;
+        public float RotZ;
+        public float W;
+        public float H;
+        public float PivotX = 0.5f;
+        public float PivotY = 0.5f;
+        public bool CustomRange;
+        public int BackOrder;
+        public int FrontOrder;
+
+        public static RespectVSpriteMask Parse(
+            JObject obj,
+            string dir,
+            Dictionary<string, Bitmap> cache)
+        {
+            if (obj == null) return null;
+            string file = (string)obj["file"];
+            if (string.IsNullOrWhiteSpace(file)) return null;
+
+            Bitmap bmp = RespectVSpriteLayer.LoadCachedBitmap(dir, file, cache);
+            if (bmp == null) return null;
+
+            float w = RespectVSpriteLayer.ReadFloat(obj, "w", bmp.Width);
+            float h = RespectVSpriteLayer.ReadFloat(obj, "h", bmp.Height);
+            if (w <= 0.1f) w = bmp.Width;
+            if (h <= 0.1f) h = bmp.Height;
+
+            return new RespectVSpriteMask
+            {
+                Id = RespectVSpriteLayer.ReadInt(obj, "id", 0),
+                Name = (string)obj["name"] ?? string.Empty,
+                File = file,
+                Bitmap = bmp,
+                X = RespectVSpriteLayer.ReadFloat(obj, "x", 0f),
+                Y = RespectVSpriteLayer.ReadFloat(obj, "y", 0f),
+                ScaleX = RespectVSpriteLayer.ReadFloat(obj, "scaleX", 1f),
+                ScaleY = RespectVSpriteLayer.ReadFloat(obj, "scaleY", 1f),
+                RotZ = RespectVSpriteLayer.ReadFloat(obj, "rotZ", 0f),
+                W = w,
+                H = h,
+                PivotX = RespectVSpriteLayer.ReadFloat(obj, "pivotX", 0.5f),
+                PivotY = RespectVSpriteLayer.ReadFloat(obj, "pivotY", 0.5f),
+                CustomRange = RespectVSpriteLayer.ReadBool(obj, "customRange", false),
+                BackOrder = RespectVSpriteLayer.ReadInt(obj, "backOrder", 0),
+                FrontOrder = RespectVSpriteLayer.ReadInt(obj, "frontOrder", 0)
+            };
+        }
+    }
+
     internal sealed class RespectVSpriteLayer
     {
         public string Name;
@@ -15,13 +80,29 @@ namespace DJMaxEditor.Preview
         public float Y;
         public float ScaleX = 1f;
         public float ScaleY = 1f;
+        public float RotZ;
+        public bool FlipX;
+        public bool FlipY;
+        public int DrawMode; // 0 = Simple, 1 = Sliced (9-slice), 2 = Tiled
+        public float BorderLeft;
+        public float BorderBottom;
+        public float BorderRight;
+        public float BorderTop;
         public float W;
         public float H;
         public float PivotX = 0.5f;
         public float PivotY = 0.5f;
         public int Order;
+        public float ColorR = 1f;
+        public float ColorG = 1f;
+        public float ColorB = 1f;
         public float Alpha = 1f;
+        public RespectVSpriteBlendMode BlendMode = RespectVSpriteBlendMode.Normal;
+        public int MaskInteraction; // 0 = None, 1 = VisibleInsideMask, 2 = VisibleOutsideMask
+        public int[] MaskIds;
         public bool StretchFullHeight;
+
+        public bool HasRgbTint => ColorR < 0.995f || ColorG < 0.995f || ColorB < 0.995f;
 
         public static RespectVSpriteLayer Parse(
             JObject obj,
@@ -35,11 +116,46 @@ namespace DJMaxEditor.Preview
             Bitmap bmp = LoadCachedBitmap(dir, file, cache);
             if (bmp == null) return null;
 
-            float alpha = 1f;
+            float r = 1f, g = 1f, b = 1f, alpha = 1f;
             JArray colArr = obj["color"] as JArray;
             if (colArr != null && colArr.Count >= 4)
             {
-                alpha = Math.Max(0f, Math.Min(1f, (float)colArr[3]));
+                r = Clamp01((float)colArr[0]);
+                g = Clamp01((float)colArr[1]);
+                b = Clamp01((float)colArr[2]);
+                alpha = Clamp01((float)colArr[3]);
+            }
+
+            float bl = 0f, bb = 0f, br = 0f, bt = 0f;
+            JArray borderArr = obj["border"] as JArray;
+            if (borderArr != null && borderArr.Count >= 4)
+            {
+                bl = Math.Max(0f, (float)borderArr[0]);
+                bb = Math.Max(0f, (float)borderArr[1]);
+                br = Math.Max(0f, (float)borderArr[2]);
+                bt = Math.Max(0f, (float)borderArr[3]);
+            }
+
+            RespectVSpriteBlendMode blend = RespectVSpriteBlendMode.Normal;
+            string blendStr = (string)obj["blend"];
+            if (!string.IsNullOrEmpty(blendStr))
+            {
+                if (string.Equals(blendStr, "additive", StringComparison.OrdinalIgnoreCase))
+                    blend = RespectVSpriteBlendMode.Additive;
+                else if (string.Equals(blendStr, "screen", StringComparison.OrdinalIgnoreCase))
+                    blend = RespectVSpriteBlendMode.Screen;
+            }
+
+            int[] maskIds = null;
+            JArray maskArr = obj["maskIds"] as JArray;
+            if (maskArr != null && maskArr.Count > 0)
+            {
+                maskIds = new int[maskArr.Count];
+                for (int i = 0; i < maskArr.Count; i++)
+                {
+                    try { maskIds[i] = (int)maskArr[i]; }
+                    catch { maskIds[i] = -1; }
+                }
             }
 
             float w = ReadFloat(obj, "w", bmp.Width);
@@ -56,16 +172,37 @@ namespace DJMaxEditor.Preview
                 Y = ReadFloat(obj, "y", 0f),
                 ScaleX = ReadFloat(obj, "scaleX", 1f),
                 ScaleY = ReadFloat(obj, "scaleY", 1f),
+                RotZ = ReadFloat(obj, "rotZ", 0f),
+                FlipX = ReadBool(obj, "flipX", false),
+                FlipY = ReadBool(obj, "flipY", false),
+                DrawMode = ReadInt(obj, "drawMode", 0),
+                BorderLeft = bl,
+                BorderBottom = bb,
+                BorderRight = br,
+                BorderTop = bt,
                 W = w,
                 H = h,
                 PivotX = ReadFloat(obj, "pivotX", 0.5f),
                 PivotY = ReadFloat(obj, "pivotY", 0.5f),
                 Order = ReadInt(obj, "order", 0),
-                Alpha = alpha
+                ColorR = r,
+                ColorG = g,
+                ColorB = b,
+                Alpha = alpha,
+                BlendMode = blend,
+                MaskInteraction = ReadInt(obj, "maskInteraction", 0),
+                MaskIds = maskIds
             };
         }
 
-        private static Bitmap LoadCachedBitmap(
+        private static float Clamp01(float v)
+        {
+            if (float.IsNaN(v) || v < 0f) return 0f;
+            if (v > 1f) return 1f;
+            return v;
+        }
+
+        internal static Bitmap LoadCachedBitmap(
             string dir,
             string relFile,
             Dictionary<string, Bitmap> cache)
@@ -75,13 +212,18 @@ namespace DJMaxEditor.Preview
             {
                 return existing;
             }
-            string fullPath = Path.Combine(dir, relFile.Replace('/', Path.DirectorySeparatorChar));
+            string fullPath;
+            if (!Files.SafeChartPath.TryResolveContainedPath(dir, relFile, out fullPath))
+            {
+                cache[relFile] = null;
+                return null;
+            }
             Bitmap loaded = TechnikaStageTheme.LoadBitmapUnpinned(fullPath);
             cache[relFile] = loaded;
             return loaded;
         }
 
-        private static float ReadFloat(JObject obj, string key, float fallback)
+        internal static float ReadFloat(JObject obj, string key, float fallback)
         {
             JToken tok = obj[key];
             if (tok == null || tok.Type == JTokenType.Null) return fallback;
@@ -89,11 +231,19 @@ namespace DJMaxEditor.Preview
             catch { return fallback; }
         }
 
-        private static int ReadInt(JObject obj, string key, int fallback)
+        internal static int ReadInt(JObject obj, string key, int fallback)
         {
             JToken tok = obj[key];
             if (tok == null || tok.Type == JTokenType.Null) return fallback;
             try { return (int)tok; }
+            catch { return fallback; }
+        }
+
+        internal static bool ReadBool(JObject obj, string key, bool fallback)
+        {
+            JToken tok = obj[key];
+            if (tok == null || tok.Type == JTokenType.Null) return fallback;
+            try { return (bool)tok; }
             catch { return fallback; }
         }
     }
@@ -109,6 +259,7 @@ namespace DJMaxEditor.Preview
     internal sealed class RespectVGearModeLayout
     {
         public int ColumnCount;
+        public RespectVSpriteLayer JudgmentLine;
         public readonly Dictionary<int, RespectVGearButtonSlot> Buttons =
             new Dictionary<int, RespectVGearButtonSlot>();
         public readonly List<RespectVSpriteLayer> UnderNoteLayers = new List<RespectVSpriteLayer>();
@@ -144,6 +295,8 @@ namespace DJMaxEditor.Preview
         public RespectVSpriteLayer Bg { get; private set; }
         public RespectVSpriteLayer JudgmentLine { get; private set; }
         public RespectVSpriteLayer JudgmentShine { get; private set; }
+        public readonly Dictionary<int, RespectVSpriteMask> Masks =
+            new Dictionary<int, RespectVSpriteMask>();
         public float OuterMinX { get; private set; } = -260f;
         public float OuterMaxX { get; private set; } = 260f;
 
@@ -186,10 +339,11 @@ namespace DJMaxEditor.Preview
             string manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) return null;
 
+            RespectVGearSkin skin = null;
             try
             {
                 JObject root = JObject.Parse(File.ReadAllText(manifestPath));
-                var skin = new RespectVGearSkin(descriptor.Id, descriptor.DisplayName);
+                skin = new RespectVGearSkin(descriptor.Id, descriptor.DisplayName);
                 JToken lw = root["laneWidth"];
                 if (lw != null && lw.Type != JTokenType.Null)
                 {
@@ -207,10 +361,25 @@ namespace DJMaxEditor.Preview
                     (string)root["accentColor"], skin.AccentColor);
 
                 skin.Bg = RespectVSpriteLayer.Parse(root["bg"] as JObject, dir, skin._bitmaps);
-                if (skin.Bg != null && skin.Bg.H * Math.Abs(skin.Bg.ScaleY) < 200f)
+                if (skin.Bg != null && skin.Bg.DrawMode == 0 && skin.Bg.H * Math.Abs(skin.Bg.ScaleY) < 200f)
                 {
-                    // Gradient strip BGs (e.g. 502x10) are stretched vertically to the full gear height in Unity.
+                    // Legacy manifest fallback: gradient strip BGs (e.g. 502x10) without drawMode=1
+                    // are stretched vertically to the full gear height in Unity.
                     skin.Bg.StretchFullHeight = true;
+                }
+
+                JArray masksArr = root["masks"] as JArray;
+                if (masksArr != null)
+                {
+                    foreach (JToken mt in masksArr)
+                    {
+                        RespectVSpriteMask mask = RespectVSpriteMask.Parse(
+                            mt as JObject, dir, skin._bitmaps);
+                        if (mask != null)
+                        {
+                            skin.Masks[mask.Id] = mask;
+                        }
+                    }
                 }
 
                 skin.JudgmentLine = RespectVSpriteLayer.Parse(
@@ -260,7 +429,11 @@ namespace DJMaxEditor.Preview
                         {
                             colCount = 8;
                         }
-                        var layout = new RespectVGearModeLayout { ColumnCount = colCount };
+                        var layout = new RespectVGearModeLayout
+                        {
+                            ColumnCount = colCount,
+                            JudgmentLine = RespectVSpriteLayer.Parse(mObj["judgmentLine"] as JObject, dir, skin._bitmaps)
+                        };
                         layout.UnderNoteLayers.AddRange(sharedUnder);
                         layout.OverNoteLayers.AddRange(sharedOver);
 
@@ -345,6 +518,7 @@ namespace DJMaxEditor.Preview
             }
             catch (Exception)
             {
+                skin?.Dispose();
                 return null;
             }
         }
@@ -388,10 +562,36 @@ namespace DJMaxEditor.Preview
 
         private static void ExpandBounds(RespectVGearSkin skin, RespectVSpriteLayer layer)
         {
-            float sw = layer.W * Math.Abs(layer.ScaleX);
+            if (layer == null || layer.BlendMode != RespectVSpriteBlendMode.Normal) return;
+            float effSx = layer.ScaleX * (layer.FlipX ? -1f : 1f);
+            float effSy = layer.ScaleY * (layer.FlipY ? -1f : 1f);
+            float sw = layer.W * Math.Abs(effSx);
             if (sw > 900f) return;
-            float left = layer.X - layer.PivotX * sw;
-            float right = left + sw;
+
+            float lx0 = -layer.PivotX * layer.W * effSx;
+            float lx1 = (1f - layer.PivotX) * layer.W * effSx;
+            float ly0 = -layer.PivotY * layer.H * effSy;
+            float ly1 = (1f - layer.PivotY) * layer.H * effSy;
+
+            float left, right;
+            if (Math.Abs(layer.RotZ) > 0.05f)
+            {
+                double rad = layer.RotZ * (Math.PI / 180.0);
+                float cos = (float)Math.Cos(rad);
+                float sin = (float)Math.Sin(rad);
+                float x00 = layer.X + lx0 * cos - ly0 * sin;
+                float x10 = layer.X + lx1 * cos - ly0 * sin;
+                float x01 = layer.X + lx0 * cos - ly1 * sin;
+                float x11 = layer.X + lx1 * cos - ly1 * sin;
+                left = Math.Min(Math.Min(x00, x10), Math.Min(x01, x11));
+                right = Math.Max(Math.Max(x00, x10), Math.Max(x01, x11));
+            }
+            else
+            {
+                left = layer.X + Math.Min(lx0, lx1);
+                right = layer.X + Math.Max(lx0, lx1);
+            }
+
             if (left < skin.OuterMinX && left >= -440f) skin.OuterMinX = left;
             if (right > skin.OuterMaxX && right <= 440f) skin.OuterMaxX = right;
         }
@@ -499,10 +699,11 @@ namespace DJMaxEditor.Preview
             string manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) return null;
 
+            RespectVNoteSkin skin = null;
             try
             {
                 JObject root = JObject.Parse(File.ReadAllText(manifestPath));
-                var skin = new RespectVNoteSkin(descriptor.Id, descriptor.DisplayName);
+                skin = new RespectVNoteSkin(descriptor.Id, descriptor.DisplayName);
 
                 JObject modes = root["modes"] as JObject;
                 if (modes != null)
@@ -540,6 +741,7 @@ namespace DJMaxEditor.Preview
             }
             catch (Exception)
             {
+                skin?.Dispose();
                 return null;
             }
         }
@@ -579,7 +781,12 @@ namespace DJMaxEditor.Preview
             string file = (string)obj["file"];
             if (string.IsNullOrWhiteSpace(file)) return null;
 
-            Bitmap bmp = LoadCached(skin, Path.Combine(dir, file.Replace('/', Path.DirectorySeparatorChar)));
+            string fullPath;
+            if (!Files.SafeChartPath.TryResolveContainedPath(dir, file, out fullPath))
+            {
+                return null;
+            }
+            Bitmap bmp = LoadCached(skin, fullPath);
             if (bmp == null) return null;
 
             float bl = 0f, bb = 0f, br = 0f, bt = 0f;
@@ -682,12 +889,14 @@ namespace DJMaxEditor.Preview
             string manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) return null;
 
+            Bitmap[] maxFrames = null;
+            Bitmap[] normalFrames = null;
             try
             {
                 JObject root = JObject.Parse(File.ReadAllText(manifestPath));
                 double fps = root["fps"] != null ? (double)root["fps"] : 60.0;
-                Bitmap[] maxFrames = LoadFrameList(dir, root["maxFrames"] as JArray);
-                Bitmap[] normalFrames = maxFrames.Length > 0
+                maxFrames = LoadFrameList(dir, root["maxFrames"] as JArray);
+                normalFrames = maxFrames.Length > 0
                     ? new Bitmap[0] // Avoid loading duplicate sequence if maxFrames is present
                     : LoadFrameList(dir, root["normalFrames"] as JArray);
                 if (maxFrames.Length == 0 && normalFrames.Length == 0) return null;
@@ -695,6 +904,8 @@ namespace DJMaxEditor.Preview
             }
             catch (Exception)
             {
+                DisposeArray(maxFrames);
+                DisposeArray(normalFrames);
                 return null;
             }
         }
@@ -703,15 +914,27 @@ namespace DJMaxEditor.Preview
         {
             if (arr == null || arr.Count == 0) return new Bitmap[0];
             var list = new List<Bitmap>(arr.Count);
-            foreach (JToken tok in arr)
+            try
             {
-                string rel = (string)tok;
-                if (string.IsNullOrWhiteSpace(rel)) continue;
-                Bitmap bmp = TechnikaStageTheme.LoadBitmapUnpinned(
-                    Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar)));
-                if (bmp != null) list.Add(bmp);
+                foreach (JToken tok in arr)
+                {
+                    string rel = (string)tok;
+                    if (string.IsNullOrWhiteSpace(rel)) continue;
+                    string fullPath;
+                    if (!Files.SafeChartPath.TryResolveContainedPath(dir, rel, out fullPath)) continue;
+                    Bitmap bmp = TechnikaStageTheme.LoadBitmapUnpinned(fullPath);
+                    if (bmp != null) list.Add(bmp);
+                }
+                return list.ToArray();
             }
-            return list.ToArray();
+            catch
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    list[i]?.Dispose();
+                }
+                throw;
+            }
         }
 
         public void Dispose()
@@ -759,22 +982,26 @@ namespace DJMaxEditor.Preview
             string manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) return null;
 
+            RespectVJudgementSkin skin = null;
             try
             {
                 JObject root = JObject.Parse(File.ReadAllText(manifestPath));
                 JObject sprites = root["sprites"] as JObject;
                 if (sprites == null) return null;
 
-                var skin = new RespectVJudgementSkin(descriptor.Id, descriptor.DisplayName);
+                skin = new RespectVJudgementSkin(descriptor.Id, descriptor.DisplayName);
                 string maxRel = (string)sprites["MAX"];
                 string s100Rel = (string)sprites["100"];
-                if (!string.IsNullOrWhiteSpace(maxRel))
+                string resolvedPath;
+                if (!string.IsNullOrWhiteSpace(maxRel) &&
+                    Files.SafeChartPath.TryResolveContainedPath(dir, maxRel, out resolvedPath))
                 {
-                    skin.MaxSprite = TechnikaStageTheme.LoadBitmapUnpinned(Path.Combine(dir, maxRel));
+                    skin.MaxSprite = TechnikaStageTheme.LoadBitmapUnpinned(resolvedPath);
                 }
-                if (!string.IsNullOrWhiteSpace(s100Rel))
+                if (!string.IsNullOrWhiteSpace(s100Rel) &&
+                    Files.SafeChartPath.TryResolveContainedPath(dir, s100Rel, out resolvedPath))
                 {
-                    skin.Score100Sprite = TechnikaStageTheme.LoadBitmapUnpinned(Path.Combine(dir, s100Rel));
+                    skin.Score100Sprite = TechnikaStageTheme.LoadBitmapUnpinned(resolvedPath);
                 }
                 if (skin.ActiveHitSprite == null)
                 {
@@ -785,6 +1012,7 @@ namespace DJMaxEditor.Preview
             }
             catch (Exception)
             {
+                skin?.Dispose();
                 return null;
             }
         }
@@ -835,14 +1063,17 @@ namespace DJMaxEditor.Preview
             string manifestPath = Path.Combine(dir, "manifest.json");
             if (!File.Exists(manifestPath)) return null;
 
+            RespectVComboSkin skin = null;
             try
             {
                 JObject root = JObject.Parse(File.ReadAllText(manifestPath));
-                var skin = new RespectVComboSkin(descriptor.Id, descriptor.DisplayName);
+                skin = new RespectVComboSkin(descriptor.Id, descriptor.DisplayName);
                 string labelRel = (string)root["label"];
-                if (!string.IsNullOrWhiteSpace(labelRel))
+                string resolvedPath;
+                if (!string.IsNullOrWhiteSpace(labelRel) &&
+                    Files.SafeChartPath.TryResolveContainedPath(dir, labelRel, out resolvedPath))
                 {
-                    skin.Label = TechnikaStageTheme.LoadBitmapUnpinned(Path.Combine(dir, labelRel));
+                    skin.Label = TechnikaStageTheme.LoadBitmapUnpinned(resolvedPath);
                 }
                 JObject digits = root["digits"] as JObject;
                 if (digits != null)
@@ -850,9 +1081,10 @@ namespace DJMaxEditor.Preview
                     for (int d = 0; d < 10; d++)
                     {
                         string rel = (string)digits[d.ToString()];
-                        if (!string.IsNullOrWhiteSpace(rel))
+                        if (!string.IsNullOrWhiteSpace(rel) &&
+                            Files.SafeChartPath.TryResolveContainedPath(dir, rel, out resolvedPath))
                         {
-                            skin.Digits[d] = TechnikaStageTheme.LoadBitmapUnpinned(Path.Combine(dir, rel));
+                            skin.Digits[d] = TechnikaStageTheme.LoadBitmapUnpinned(resolvedPath);
                         }
                     }
                 }
@@ -865,6 +1097,7 @@ namespace DJMaxEditor.Preview
             }
             catch (Exception)
             {
+                skin?.Dispose();
                 return null;
             }
         }

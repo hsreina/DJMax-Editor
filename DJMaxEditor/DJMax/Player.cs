@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace DJMaxEditor.DJMax
 {
@@ -76,6 +77,7 @@ namespace DJMaxEditor.DJMax
         // fire - so seeking mid-chart does not dump every keysound up to that point.
         public void Play(int tick)
         {
+            List<PendingEvent> pending = null;
             lock (_sync)
             {
                 if (m_playerData == null)
@@ -94,11 +96,12 @@ namespace DJMaxEditor.DJMax
                 m_lastTriggeredStopTick = m_curTick - 1;
                 SetTempoLocked(SanitizeTempo(m_playerData?.Tempo ?? DefaultTempo));
                 // Integrates wall-clock ms across tempo changes and stops while skipping notes.
-                m_curMsTime = CatchUpToCurrentTick();
+                m_curMsTime = CatchUpToCurrentTick(ref pending);
 
                 m_isPaused = false;
                 m_isStopped = false;
             }
+            DispatchPendingEvents(pending);
             TriggerStatusChange();
         }
 
@@ -148,7 +151,8 @@ namespace DJMaxEditor.DJMax
         // Update player timer
         public void Update()
         {
-            bool notifyReset = false;
+            List<PendingEvent> pending = null;
+            bool reachedEnd = false;
             lock (_sync)
             {
                 if (m_playerData == null || m_isPaused || m_isStopped)
@@ -174,10 +178,10 @@ namespace DJMaxEditor.DJMax
                         double stopAtCurrentMs = ResolveStopMsAtTickLocked(m_curTick);
                         if (stopAtCurrentMs > 0.0)
                         {
-                            DrainEvents(playNotes: true, upToTick: Math.Min(m_curTick, maxTick));
+                            DrainEvents(playNotes: true, upToTick: Math.Min(m_curTick, maxTick), ref pending);
                             if (m_isStopped || m_isPaused)
                             {
-                                return;
+                                break;
                             }
                             // Re-resolve using the tempo active after events at m_curTick drained.
                             m_stopRemainingMs = ResolveStopMsAtTickLocked(m_curTick);
@@ -203,7 +207,14 @@ namespace DJMaxEditor.DJMax
                         break;
                     }
 
-                    long ticksAvailable = (long)(m_leftMsTime / m_period);
+                    double rawTicks = m_leftMsTime / m_period;
+                    if (double.IsNaN(rawTicks) || rawTicks <= 0.0)
+                    {
+                        break;
+                    }
+                    long ticksAvailable = (double.IsInfinity(rawTicks) || rawTicks >= int.MaxValue)
+                        ? int.MaxValue
+                        : (long)rawTicks;
                     if (ticksAvailable <= 0)
                     {
                         break;
@@ -234,10 +245,10 @@ namespace DJMaxEditor.DJMax
                         {
                             m_leftMsTime = 0.0;
                         }
-                        DrainEvents(playNotes: true, upToTick: m_curTick);
+                        DrainEvents(playNotes: true, upToTick: m_curTick, ref pending);
                         if (m_isStopped || m_isPaused)
                         {
-                            return;
+                            break;
                         }
                         if (nextStopTick == nextBoundaryTick && m_lastTriggeredStopTick < nextBoundaryTick)
                         {
@@ -264,23 +275,34 @@ namespace DJMaxEditor.DJMax
                 // Always drain events up to the chart end before transitioning to Stopped so
                 // notes sitting on tick 0 or exactly on MaxTick fire, and never drain after
                 // Reset() (which would re-trigger tick 0 notes at end-of-chart).
-                int drainLimit = Math.Min(m_curTick, maxTick);
-                DrainEvents(playNotes: true, upToTick: drainLimit);
-                if (m_isStopped || m_isPaused)
+                if (!m_isStopped && !m_isPaused)
                 {
-                    return;
-                }
-
-                if (m_curTick > maxTick)
-                {
-                    ResetLocked();
-                    notifyReset = true;
+                    int drainLimit = Math.Min(m_curTick, maxTick);
+                    DrainEvents(playNotes: true, upToTick: drainLimit, ref pending);
+                    if (!m_isStopped && !m_isPaused && m_curTick > maxTick)
+                    {
+                        reachedEnd = true;
+                    }
                 }
             }
 
-            if (notifyReset)
+            DispatchPendingEvents(pending);
+
+            if (reachedEnd)
             {
-                TriggerStatusChange();
+                bool notifyReset = false;
+                lock (_sync)
+                {
+                    if (!m_isStopped && !m_isPaused && m_playerData != null && m_curTick > m_playerData.MaxTick)
+                    {
+                        ResetLocked();
+                        notifyReset = true;
+                    }
+                }
+                if (notifyReset)
+                {
+                    TriggerStatusChange();
+                }
             }
         }
 
@@ -531,11 +553,43 @@ namespace DJMaxEditor.DJMax
             m_curEventIdx = low;
         }
 
+        private struct PendingEvent
+        {
+            public EventData Event;
+            public uint TrackIndex;
+            public EventType Type;
+            public byte Pan;
+        }
+
+        private void DispatchPendingEvents(List<PendingEvent> pending)
+        {
+            if (pending == null || pending.Count == 0)
+            {
+                return;
+            }
+
+            OnEventDelegate handler = OnEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < pending.Count; i++)
+            {
+                PendingEvent item = pending[i];
+                handler(item.Event, item.TrackIndex, item.Type, item.Pan);
+                if (IsStopped || IsPaused)
+                {
+                    return;
+                }
+            }
+        }
+
         /// <summary>
         /// Advances the event cursor up to <see cref="m_curTick"/> without firing notes.
         /// Returns the integrated song time in ms at the seek point (tempo-aware).
         /// </summary>
-        private long CatchUpToCurrentTick()
+        private long CatchUpToCurrentTick(ref List<PendingEvent> pending)
         {
             if (m_playerData == null || m_playerData.Tracks == null)
             {
@@ -584,7 +638,7 @@ namespace DJMaxEditor.DJMax
                         }
                         break;
                     case EventType.Volume:
-                        HandlePlayEvent(scoreEvent.TrackId, scoreEvent, 0);
+                        HandlePlayEvent(scoreEvent.TrackId, scoreEvent, 0, ref pending);
                         break;
                 }
 
@@ -627,7 +681,7 @@ namespace DJMaxEditor.DJMax
             return elapsedMs >= long.MaxValue ? long.MaxValue : (long)elapsedMs;
         }
 
-        private void DrainEvents(bool playNotes, int upToTick)
+        private void DrainEvents(bool playNotes, int upToTick, ref List<PendingEvent> pending)
         {
             if (m_playerData == null || m_playerData.Tracks == null || m_isStopped || m_isPaused)
             {
@@ -665,7 +719,7 @@ namespace DJMaxEditor.DJMax
                     scoreEvent.EventType == EventType.Tempo ||
                     scoreEvent.EventType == EventType.Volume)
                 {
-                    HandlePlayEvent(scoreEvent.TrackId, scoreEvent, upToTick - scoreEvent.Tick);
+                    HandlePlayEvent(scoreEvent.TrackId, scoreEvent, upToTick - scoreEvent.Tick, ref pending);
                 }
 
                 m_curEventIdx++;
@@ -677,12 +731,19 @@ namespace DJMaxEditor.DJMax
             }
         }
 
-        private void HandlePlayEvent(uint trackIndex, EventData eventData, int elapsedTick)
+        private void HandlePlayEvent(uint trackIndex, EventData eventData, int elapsedTick, ref List<PendingEvent> pending)
         {
             switch (eventData.EventType)
             {
                 case EventType.Note:
-                    OnEvent?.Invoke(eventData, trackIndex, EventType.Note, eventData.Pan);
+                    if (pending == null) pending = new List<PendingEvent>(8);
+                    pending.Add(new PendingEvent
+                    {
+                        Event = eventData,
+                        TrackIndex = trackIndex,
+                        Type = EventType.Note,
+                        Pan = eventData.Pan
+                    });
                     break;
                 case EventType.Tempo:
                     if (eventData.Tempo > 0.0f && !float.IsNaN(eventData.Tempo) && !float.IsInfinity(eventData.Tempo))
@@ -691,7 +752,14 @@ namespace DJMaxEditor.DJMax
                     }
                     break;
                 case EventType.Volume:
-                    OnEvent?.Invoke(eventData, trackIndex, EventType.Volume);
+                    if (pending == null) pending = new List<PendingEvent>(8);
+                    pending.Add(new PendingEvent
+                    {
+                        Event = eventData,
+                        TrackIndex = trackIndex,
+                        Type = EventType.Volume,
+                        Pan = 0
+                    });
                     break;
             }
         }

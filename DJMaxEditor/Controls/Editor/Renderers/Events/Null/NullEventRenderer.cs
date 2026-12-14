@@ -5,10 +5,11 @@ using System.Drawing;
 
 namespace DJMaxEditor.Controls.Editor.Renderers.Events
 {
-    internal class NullThemeRenderer : EventRenderer
+    internal class NullThemeRenderer : EventRenderer, IDisposable
     {
         private readonly Dictionary<int, SolidBrush> _brushCache = new Dictionary<int, SolidBrush>();
         private readonly Dictionary<int, Pen> _penCache = new Dictionary<int, Pen>();
+        private bool _disposed;
 
         internal HorizontalTrackRoleMap RoleMap { get; set; }
 
@@ -187,6 +188,25 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
                 _penCache[key] = pen;
             }
             return pen;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            foreach (var brush in _brushCache.Values)
+            {
+                brush?.Dispose();
+            }
+            _brushCache.Clear();
+            foreach (var pen in _penCache.Values)
+            {
+                pen?.Dispose();
+            }
+            _penCache.Clear();
         }
 
         private static Color Brighten(Color c, int delta)

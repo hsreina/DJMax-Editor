@@ -68,6 +68,8 @@ namespace DJMaxEditor.Preview
         private readonly RespectVSkinBundle _skins = new RespectVSkinBundle();
         private readonly ColorMatrix _opacityMatrix = new ColorMatrix();
         private readonly ImageAttributes _opacityAttributes = CreateTileFlipAttributes();
+        private readonly ColorMatrix _tintMatrix = new ColorMatrix();
+        private readonly ImageAttributes _tintAttributes = CreateTileFlipAttributes();
         private readonly ImageAttributes _tileFlipAttributes = CreateTileFlipAttributes();
         private readonly PointF[] _destPoints = new PointF[3];
         private bool _disposed;
@@ -135,16 +137,186 @@ namespace DJMaxEditor.Preview
         private Bitmap[] _vectorComboDigits;
         private Color _vectorComboDigitsColor;
 
+        private struct VectorNoteKey : IEquatable<VectorNoteKey>
+        {
+            public readonly int PrimaryArgb;
+            public readonly int HighlightArgb;
+            public readonly int Width;
+            public readonly int Height;
+
+            public VectorNoteKey(int primaryArgb, int highlightArgb, int width, int height)
+            {
+                PrimaryArgb = primaryArgb;
+                HighlightArgb = highlightArgb;
+                Width = width;
+                Height = height;
+            }
+
+            public bool Equals(VectorNoteKey other)
+            {
+                return PrimaryArgb == other.PrimaryArgb &&
+                    HighlightArgb == other.HighlightArgb &&
+                    Width == other.Width &&
+                    Height == other.Height;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is VectorNoteKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = PrimaryArgb;
+                    h = (h * 397) ^ HighlightArgb;
+                    h = (h * 397) ^ Width;
+                    h = (h * 397) ^ Height;
+                    return h;
+                }
+            }
+        }
+
+        private struct VectorBeamKey : IEquatable<VectorBeamKey>
+        {
+            public readonly int TintArgb;
+            public readonly int Width;
+            public readonly int Height;
+            public readonly int AlphaBucket;
+
+            public VectorBeamKey(int tintArgb, int width, int height, int alphaBucket)
+            {
+                TintArgb = tintArgb;
+                Width = width;
+                Height = height;
+                AlphaBucket = alphaBucket;
+            }
+
+            public bool Equals(VectorBeamKey other)
+            {
+                return TintArgb == other.TintArgb &&
+                    Width == other.Width &&
+                    Height == other.Height &&
+                    AlphaBucket == other.AlphaBucket;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is VectorBeamKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = TintArgb;
+                    h = (h * 397) ^ Width;
+                    h = (h * 397) ^ Height;
+                    h = (h * 397) ^ AlphaBucket;
+                    return h;
+                }
+            }
+        }
+
+        private struct VectorBurstKey : IEquatable<VectorBurstKey>
+        {
+            public readonly int TintArgb;
+            public readonly int ColWidth;
+            public readonly int Step;
+
+            public VectorBurstKey(int tintArgb, int colWidth, int step)
+            {
+                TintArgb = tintArgb;
+                ColWidth = colWidth;
+                Step = step;
+            }
+
+            public bool Equals(VectorBurstKey other)
+            {
+                return TintArgb == other.TintArgb &&
+                    ColWidth == other.ColWidth &&
+                    Step == other.Step;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is VectorBurstKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = TintArgb;
+                    h = (h * 397) ^ ColWidth;
+                    h = (h * 397) ^ Step;
+                    return h;
+                }
+            }
+        }
+
+        private struct NineSliceStripKey : IEquatable<NineSliceStripKey>
+        {
+            public readonly Bitmap Source;
+            public readonly int TargetWidth;
+
+            public NineSliceStripKey(Bitmap source, int targetWidth)
+            {
+                Source = source;
+                TargetWidth = targetWidth;
+            }
+
+            public bool Equals(NineSliceStripKey other)
+            {
+                return ReferenceEquals(Source, other.Source) && TargetWidth == other.TargetWidth;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is NineSliceStripKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    return (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Source) * 397) ^ TargetWidth;
+                }
+            }
+        }
+
+        private sealed class CachedNineSliceStrips : IDisposable
+        {
+            public Bitmap Top;
+            public Bitmap Mid;
+            public Bitmap Bottom;
+
+            public void Dispose()
+            {
+                Top?.Dispose();
+                Top = null;
+                Mid?.Dispose();
+                Mid = null;
+                Bottom?.Dispose();
+                Bottom = null;
+            }
+        }
+
         // Pre-baked vector notes, beams, hit bursts, measure labels, and reusable brushes/pens.
-        private readonly Dictionary<long, Bitmap> _vectorNoteCache = new Dictionary<long, Bitmap>(64);
-        private readonly Dictionary<long, Bitmap> _vectorBeamCache = new Dictionary<long, Bitmap>(64);
-        private readonly Dictionary<long, Bitmap> _vectorBurstCache = new Dictionary<long, Bitmap>(64);
+        private readonly Dictionary<VectorNoteKey, Bitmap> _vectorNoteCache = new Dictionary<VectorNoteKey, Bitmap>(64);
+        private readonly Dictionary<VectorBeamKey, Bitmap> _vectorBeamCache = new Dictionary<VectorBeamKey, Bitmap>(64);
+        private readonly Dictionary<VectorBurstKey, Bitmap> _vectorBurstCache = new Dictionary<VectorBurstKey, Bitmap>(64);
+        private readonly Dictionary<NineSliceStripKey, CachedNineSliceStrips> _nineSliceStripCache = new Dictionary<NineSliceStripKey, CachedNineSliceStrips>(32);
         private readonly Dictionary<int, Bitmap> _measureLabelCache = new Dictionary<int, Bitmap>(128);
         private readonly Dictionary<int, SolidBrush> _solidBrushCache = new Dictionary<int, SolidBrush>(64);
         private readonly Dictionary<long, Pen> _penCache = new Dictionary<long, Pen>(64);
+        private double[] _colWeightsScratch = new double[16];
+        private bool[] _colAssignedScratch = new bool[16];
         private const int MaxVectorNoteCacheEntries = 64;
         private const int MaxVectorBeamCacheEntries = 96;
         private const int MaxVectorBurstCacheEntries = 96;
+        private const int MaxNineSliceStripCacheEntries = 64;
         private const int MaxMeasureLabelCacheEntries = 256;
         private const int MaxBrushPenCacheEntries = 96;
 
@@ -499,7 +671,7 @@ namespace DJMaxEditor.Preview
 
                     if (gearSkin != null)
                     {
-                        DrawSkinnedJudgmentLine(g, vp, gear, judgeY, gearSkin, gearCenterX, gearCenterY, unityScale, palette);
+                        DrawSkinnedJudgmentLine(g, vp, gear, judgeY, gearSkin, gearMode, gearCenterX, gearCenterY, unityScale, palette);
                     }
 
                     // 4. Layered notes matching arcade depth order:
@@ -566,7 +738,11 @@ namespace DJMaxEditor.Preview
                 _colLeft = new float[cols + 1];
             }
 
-            double[] weights = new double[cols];
+            if (_colWeightsScratch.Length < cols)
+            {
+                _colWeightsScratch = new double[cols];
+            }
+            double[] weights = _colWeightsScratch;
             for (int c = 0; c < cols; c++) weights[c] = 1.0;
 
             for (int i = 0; i < profile.Lanes.Count; i++)
@@ -596,7 +772,12 @@ namespace DJMaxEditor.Preview
         {
             int cols = profile.VisualColumnCount;
             double total = 0.0;
-            bool[] assigned = new bool[cols];
+            if (_colAssignedScratch.Length < cols)
+            {
+                _colAssignedScratch = new bool[cols];
+            }
+            bool[] assigned = _colAssignedScratch;
+            Array.Clear(assigned, 0, cols);
             for (int i = 0; i < profile.Lanes.Count; i++)
             {
                 VsrgLaneSpec lane = profile.Lanes[i];
@@ -993,9 +1174,9 @@ namespace DJMaxEditor.Preview
 
         private Bitmap GetOrBakeVectorNoteHead(Color primary, Color highlight, int w, int h)
         {
-            long key = ((long)(uint)primary.ToArgb() << 32) ^ ((long)(uint)highlight.ToArgb() * 31L) ^ ((long)w << 12) ^ h;
+            var key = new VectorNoteKey(primary.ToArgb(), highlight.ToArgb(), w, h);
             Bitmap cached;
-            if (_vectorNoteCache.TryGetValue(key, out cached) && cached.Width == w && cached.Height == h)
+            if (_vectorNoteCache.TryGetValue(key, out cached))
             {
                 return cached;
             }
@@ -1025,9 +1206,9 @@ namespace DJMaxEditor.Preview
 
         private Bitmap GetOrBakeVectorBeam(Color tint, int w, int h, int alphaBucket)
         {
-            long key = ((long)(uint)tint.ToArgb() << 32) ^ ((long)w << 20) ^ ((long)h << 8) ^ (uint)alphaBucket;
+            var key = new VectorBeamKey(tint.ToArgb(), w, h, alphaBucket);
             Bitmap cached;
-            if (_vectorBeamCache.TryGetValue(key, out cached) && cached.Width == w && cached.Height == h)
+            if (_vectorBeamCache.TryGetValue(key, out cached))
             {
                 return cached;
             }
@@ -1054,7 +1235,7 @@ namespace DJMaxEditor.Preview
 
         private Bitmap GetOrBakeVectorBurst(Color tint, int colW, int step)
         {
-            long key = ((long)(uint)tint.ToArgb() << 24) ^ ((long)colW << 6) ^ (uint)step;
+            var key = new VectorBurstKey(tint.ToArgb(), colW, step);
             Bitmap cached;
             if (_vectorBurstCache.TryGetValue(key, out cached))
             {
@@ -1224,11 +1405,23 @@ namespace DJMaxEditor.Preview
             int w = overlay.Width;
             int h = overlay.Height;
             BitmapData data = overlay.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
-            byte[] pixels = new byte[Math.Abs(data.Stride) * h];
-            int stride = data.Stride;
+            int rawStride = data.Stride;
+            int stride = Math.Abs(rawStride);
+            byte[] pixels = new byte[stride * h];
             try
             {
-                Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                if (rawStride >= 0)
+                {
+                    Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                }
+                else
+                {
+                    long scan0 = data.Scan0.ToInt64();
+                    for (int y = 0; y < h; y++)
+                    {
+                        Marshal.Copy(new IntPtr(scan0 + (long)y * rawStride), pixels, y * stride, stride);
+                    }
+                }
             }
             finally
             {
@@ -1349,6 +1542,8 @@ namespace DJMaxEditor.Preview
             _vectorBeamCache.Clear();
             foreach (Bitmap b in _vectorBurstCache.Values) b.Dispose();
             _vectorBurstCache.Clear();
+            foreach (CachedNineSliceStrips s in _nineSliceStripCache.Values) s.Dispose();
+            _nineSliceStripCache.Clear();
             foreach (Bitmap b in _measureLabelCache.Values) b.Dispose();
             _measureLabelCache.Clear();
             foreach (SolidBrush br in _solidBrushCache.Values) br.Dispose();
@@ -1646,7 +1841,7 @@ namespace DJMaxEditor.Preview
             }
         }
 
-        private static void DrawSideTrackNote(
+        private void DrawSideTrackNote(
             Graphics g,
             float x0,
             float w,
@@ -1667,22 +1862,15 @@ namespace DJMaxEditor.Preview
             float h = Math.Max(baseNoteH * 0.75f, bottom - top);
 
             int bodyAlpha = activeHold ? 105 : 64;
-            using (var bodyBrush = new SolidBrush(Color.FromArgb(bodyAlpha, primary)))
-            using (var edgePen = new Pen(Color.FromArgb(activeHold ? 240 : 185, highlight), 1.6f))
-            {
-                g.FillRectangle(bodyBrush, rx, top, rw, h);
-                g.DrawRectangle(edgePen, rx, top, rw, h);
-            }
+            g.FillRectangle(GetCachedSolidBrush(Color.FromArgb(bodyAlpha, primary)), rx, top, rw, h);
+            g.DrawRectangle(GetCachedPen(Color.FromArgb(activeHold ? 240 : 185, highlight), 1.6f), rx, top, rw, h);
 
             // Bright leading bar at the head of the Side Track.
             float capH = Math.Max(4f, baseNoteH * 0.55f);
-            using (var capBrush = new SolidBrush(Color.FromArgb(225, highlight)))
-            {
-                g.FillRectangle(capBrush, rx, headY - capH * 0.5f, rw, capH);
-            }
+            g.FillRectangle(GetCachedSolidBrush(Color.FromArgb(225, highlight)), rx, headY - capH * 0.5f, rw, capH);
         }
 
-        private static void DrawFxTriggerNote(
+        private void DrawFxTriggerNote(
             Graphics g,
             float x0,
             float w,
@@ -1708,16 +1896,14 @@ namespace DJMaxEditor.Preview
                 float bodyH = headY - top;
                 if (bodyH > 1f)
                 {
-                    using (var bodyBrush = new SolidBrush(Color.FromArgb(activeHold ? 92 : 56, primary)))
-                    using (var sidePen = new Pen(Color.FromArgb(activeHold ? 225 : 175, highlight), 1.8f))
+                    SolidBrush bodyBrush = GetCachedSolidBrush(Color.FromArgb(activeHold ? 92 : 56, primary));
+                    Pen sidePen = GetCachedPen(Color.FromArgb(activeHold ? 225 : 175, highlight), 1.8f);
+                    g.FillRectangle(bodyBrush, rx + 3f, top, Math.Max(2f, rw - 6f), bodyH);
+                    g.DrawLine(sidePen, rx + 3f, top, rx + 3f, headY);
+                    g.DrawLine(sidePen, rx + rw - 3f, top, rx + rw - 3f, headY);
+                    if (tailY >= playTop - barH)
                     {
-                        g.FillRectangle(bodyBrush, rx + 3f, top, Math.Max(2f, rw - 6f), bodyH);
-                        g.DrawLine(sidePen, rx + 3f, top, rx + 3f, headY);
-                        g.DrawLine(sidePen, rx + rw - 3f, top, rx + rw - 3f, headY);
-                        if (tailY >= playTop - barH)
-                        {
-                            g.DrawLine(sidePen, rx + 3f, tailY, rx + rw - 3f, tailY);
-                        }
+                        g.DrawLine(sidePen, rx + 3f, tailY, rx + rw - 3f, tailY);
                     }
                 }
             }
@@ -1728,17 +1914,17 @@ namespace DJMaxEditor.Preview
             }
 
             float by = headY - barH * 0.5f;
-            RectangleF capRect = new RectangleF(rx, by, rw, barH);
-            using (var capBrush = new LinearGradientBrush(
-                capRect,
-                Color.FromArgb(218, highlight),
+            int bw = Math.Max(2, (int)Math.Round(rw));
+            int bh = Math.Max(2, (int)Math.Round(barH));
+            Bitmap capBmp = GetOrBakeVectorNoteHead(
                 Color.FromArgb(192, primary),
-                LinearGradientMode.Vertical))
-            using (var borderPen = new Pen(Color.FromArgb(245, 255, 235, 235), 1.25f))
-            {
-                g.FillRectangle(capBrush, capRect);
-                g.DrawRectangle(borderPen, capRect.X, capRect.Y, capRect.Width, capRect.Height);
-            }
+                Color.FromArgb(218, highlight),
+                bw,
+                bh);
+            InterpolationMode prev = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.DrawImageUnscaled(capBmp, (int)Math.Round(rx), (int)Math.Round(by));
+            g.InterpolationMode = prev;
         }
 
         private void DrawKeyNote(
@@ -2130,6 +2316,13 @@ namespace DJMaxEditor.Preview
             float localCx = cx - vp.Left;
             float localCy = cy - vp.Top;
             var localGear = new RectangleF(gear.X - vp.Left, gear.Y - vp.Top, gear.Width, gear.Height);
+            // Respect V / Trilogy / EZ2ON gears all use a 1080px vertical Unity orthographic camera
+            // (y in [-540, +540]). Clip baked gear caches vertically to [localGear.Top, localGear.Bottom]
+            // so off-screen parked animations (e.g. GearS13/GearS19/GearXmas Fever text at y < -540)
+            // and lower character art bleed never spill into letterboxed preview margins.
+            int clipY0 = Math.Max(0, Math.Min(vpH, (int)Math.Floor(localGear.Top)));
+            int clipY1 = Math.Max(clipY0, Math.Min(vpH, (int)Math.Ceiling(localGear.Bottom)));
+            var verticalClipRect = new Rectangle(0, clipY0, vpW, Math.Max(0, clipY1 - clipY0));
 
             // 1. Bake static underlay (BG + all UnderNoteLayers + lane dividers).
             _gearUnderlayCache = new Bitmap(vpW, vpH, PixelFormat.Format32bppPArgb);
@@ -2139,6 +2332,10 @@ namespace DJMaxEditor.Preview
                 ug.InterpolationMode = InterpolationMode.HighQualityBilinear;
                 ug.SmoothingMode = SmoothingMode.AntiAlias;
                 ug.Clear(opaqueBackdrop ? DJMaxEditor.UI.StudioDesignSystem.Void : Color.Transparent);
+                if (verticalClipRect.Height > 0)
+                {
+                    ug.SetClip(verticalClipRect);
+                }
 
                 if (skin.Bg != null)
                 {
@@ -2151,15 +2348,25 @@ namespace DJMaxEditor.Preview
                         ug.FillRectangle(bg, localGear);
                     }
                 }
+            }
 
-                if (modeLayout != null)
-                {
-                    for (int i = 0; i < modeLayout.UnderNoteLayers.Count; i++)
-                    {
-                        DrawUnitySprite(ug, modeLayout.UnderNoteLayers[i], localCx, localCy, scale, 1f);
-                    }
-                }
+            if (modeLayout != null && modeLayout.UnderNoteLayers.Count > 0)
+            {
+                RenderUnityLayersOntoBitmap(
+                    _gearUnderlayCache,
+                    modeLayout.UnderNoteLayers,
+                    skin.Masks,
+                    localCx,
+                    localCy,
+                    scale,
+                    1f,
+                    clipY0,
+                    clipY1);
+            }
 
+            using (Graphics ug = Graphics.FromImage(_gearUnderlayCache))
+            {
+                ug.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var dividerPen = new Pen(Color.FromArgb(42, 220, 235, 255), 1f))
                 using (var splitPen = new Pen(Color.FromArgb(95, skin.AccentColor), 1.25f))
                 {
@@ -2177,25 +2384,30 @@ namespace DJMaxEditor.Preview
             _gearOverlayCache = new Bitmap(vpW, vpH, PixelFormat.Format32bppPArgb);
             using (Graphics og = Graphics.FromImage(_gearOverlayCache))
             {
-                og.CompositingQuality = CompositingQuality.HighQuality;
-                og.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                og.SmoothingMode = SmoothingMode.AntiAlias;
                 og.Clear(Color.Transparent);
-
-                if (modeLayout != null)
-                {
-                    for (int i = 0; i < modeLayout.OverNoteLayers.Count; i++)
-                    {
-                        DrawUnitySprite(og, modeLayout.OverNoteLayers[i], localCx, localCy, scale, 1f);
-                    }
-                }
+            }
+            if (modeLayout != null && modeLayout.OverNoteLayers.Count > 0)
+            {
+                RenderUnityLayersOntoBitmap(
+                    _gearOverlayCache,
+                    modeLayout.OverNoteLayers,
+                    skin.Masks,
+                    localCx,
+                    localCy,
+                    scale,
+                    1f,
+                    clipY0,
+                    clipY1);
             }
             _gearOverlayStrips = ExtractNonEmptyOverlayStrips(_gearOverlayCache, localGear, localPlayTop, localJudgeY);
 
             // 3. Bake static cropped JudgmentLine & per-column KeyPressBar / Hit overlays.
-            if (skin.JudgmentLine != null)
+            RespectVSpriteLayer activeJudgeLine = (modeLayout != null && modeLayout.JudgmentLine != null)
+                ? modeLayout.JudgmentLine
+                : skin.JudgmentLine;
+            if (activeJudgeLine != null)
             {
-                _gearJudgeLineCache = BakeCroppedUnityLayers(new[] { skin.JudgmentLine }, localCx, localCy, scale, vpW, vpH);
+                _gearJudgeLineCache = BakeCroppedUnityLayers(new[] { activeJudgeLine }, skin.Masks, localCx, localCy, scale, vpW, vpH, clipY0, clipY1);
             }
 
             _gearKeyBeamCache = new CachedSpriteRect[cols];
@@ -2207,12 +2419,12 @@ namespace DJMaxEditor.Preview
                     RespectVGearButtonSlot slot;
                     if (modeLayout.Buttons.TryGetValue(c + 1, out slot) && slot.KeyPressBar != null)
                     {
-                        _gearKeyBeamCache[c] = BakeCroppedUnityLayers(new[] { slot.KeyPressBar }, localCx, localCy, scale, vpW, vpH);
+                        _gearKeyBeamCache[c] = BakeCroppedUnityLayers(new[] { slot.KeyPressBar }, skin.Masks, localCx, localCy, scale, vpW, vpH, clipY0, clipY1);
                     }
                     List<RespectVSpriteLayer> hits;
                     if (modeLayout.HitColumnOverlays.TryGetValue(c, out hits) && hits != null && hits.Count > 0)
                     {
-                        _gearHitOverlayCache[c] = BakeCroppedUnityLayers(hits, localCx, localCy, scale, vpW, vpH);
+                        _gearHitOverlayCache[c] = BakeCroppedUnityLayers(hits, skin.Masks, localCx, localCy, scale, vpW, vpH, clipY0, clipY1);
                     }
                 }
             }
@@ -2220,11 +2432,14 @@ namespace DJMaxEditor.Preview
 
         private CachedSpriteRect BakeCroppedUnityLayers(
             IList<RespectVSpriteLayer> layers,
+            Dictionary<int, RespectVSpriteMask> masks,
             float localCx,
             float localCy,
             float scale,
             int vpW,
-            int vpH)
+            int vpH,
+            int clipY0,
+            int clipY1)
         {
             if (layers == null || layers.Count == 0) return null;
 
@@ -2237,27 +2452,20 @@ namespace DJMaxEditor.Preview
             {
                 RespectVSpriteLayer layer = layers[i];
                 if (layer == null || layer.Bitmap == null || layer.Alpha <= 0.01f) continue;
-                float sw = layer.W * Math.Abs(layer.ScaleX);
-                float sh = layer.StretchFullHeight ? 1080f : (layer.H * Math.Abs(layer.ScaleY));
-                if (sw <= 0.1f || sh <= 0.1f) continue;
-                float uxLeft = layer.X - layer.PivotX * sw;
-                float uyTop = layer.StretchFullHeight ? 540f : (layer.Y + (1f - layer.PivotY) * sh);
-                float sx = localCx + uxLeft * scale;
-                float sy = localCy - uyTop * scale;
-                float rw = sw * scale;
-                float rh = sh * scale;
-                if (sx < minX) minX = sx;
-                if (sy < minY) minY = sy;
-                if (sx + rw > maxX) maxX = sx + rw;
-                if (sy + rh > maxY) maxY = sy + rh;
+                RectangleF bounds;
+                if (!TryComputeUnitySpriteBounds(layer, localCx, localCy, scale, out bounds)) continue;
+                if (bounds.Left < minX) minX = bounds.Left;
+                if (bounds.Top < minY) minY = bounds.Top;
+                if (bounds.Right > maxX) maxX = bounds.Right;
+                if (bounds.Bottom > maxY) maxY = bounds.Bottom;
             }
 
             if (minX >= maxX || minY >= maxY) return null;
 
             int x0 = Math.Max(0, (int)Math.Floor(minX) - 1);
-            int y0 = Math.Max(0, (int)Math.Floor(minY) - 1);
+            int y0 = Math.Max(clipY0, (int)Math.Floor(minY) - 1);
             int x1 = Math.Min(vpW, (int)Math.Ceiling(maxX) + 1);
-            int y1 = Math.Min(vpH, (int)Math.Ceiling(maxY) + 1);
+            int y1 = Math.Min(clipY1, (int)Math.Ceiling(maxY) + 1);
             int w = x1 - x0;
             int h = y1 - y0;
             if (w <= 0 || h <= 0) return null;
@@ -2265,15 +2473,9 @@ namespace DJMaxEditor.Preview
             var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                g.CompositingQuality = CompositingQuality.HighQuality;
-                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                for (int i = 0; i < layers.Count; i++)
-                {
-                    DrawUnitySprite(g, layers[i], localCx - x0, localCy - y0, scale, 1f);
-                }
             }
+            RenderUnityLayersOntoBitmap(bmp, layers, masks, localCx - x0, localCy - y0, scale, 1f, 0, h);
             return new CachedSpriteRect { Bitmap = bmp, LocalX = x0, LocalY = y0 };
         }
 
@@ -2606,27 +2808,27 @@ namespace DJMaxEditor.Preview
             RectangleF gear,
             float judgeY,
             RespectVGearSkin skin,
+            RespectVGearModeLayout modeLayout,
             float cx,
             float cy,
             float scale,
             VsrgVisualPalette palette)
         {
+            RespectVSpriteLayer judgeLine = (modeLayout != null && modeLayout.JudgmentLine != null)
+                ? modeLayout.JudgmentLine
+                : skin.JudgmentLine;
             if (_gearJudgeLineCache != null)
             {
                 BlitCachedSpriteRect(g, _gearJudgeLineCache, vp, 1f);
             }
-            else if (skin.JudgmentLine != null)
+            else if (judgeLine != null)
             {
-                DrawUnitySprite(g, skin.JudgmentLine, cx, cy, scale, 1f);
+                DrawUnitySprite(g, judgeLine, cx, cy, scale, 1f);
             }
             else
             {
-                using (var haloPen = new Pen(Color.FromArgb(80, skin.AccentColor), 5f))
-                using (var linePen = new Pen(skin.AccentColor, 2f))
-                {
-                    g.DrawLine(haloPen, gear.Left, judgeY, gear.Right, judgeY);
-                    g.DrawLine(linePen, gear.Left, judgeY, gear.Right, judgeY);
-                }
+                g.DrawLine(GetCachedPen(Color.FromArgb(80, skin.AccentColor), 5f), gear.Left, judgeY, gear.Right, judgeY);
+                g.DrawLine(GetCachedPen(skin.AccentColor, 2f), gear.Left, judgeY, gear.Right, judgeY);
             }
         }
 
@@ -2674,10 +2876,7 @@ namespace DJMaxEditor.Preview
                     else
                     {
                         float bodyPad = Math.Max(2f, drawW * 0.12f);
-                        using (var br = new SolidBrush(Color.FromArgb(activeHold ? 205 : 150, primary)))
-                        {
-                            g.FillRectangle(br, rx + bodyPad, top, Math.Max(2f, drawW - bodyPad * 2f), bodyH);
-                        }
+                        g.FillRectangle(GetCachedSolidBrush(Color.FromArgb(activeHold ? 205 : 150, primary)), rx + bodyPad, top, Math.Max(2f, drawW - bodyPad * 2f), bodyH);
                     }
                 }
             }
@@ -2750,15 +2949,76 @@ namespace DJMaxEditor.Preview
             float bottom = Math.Max(top + baseNoteH * 0.65f, headY);
             float h = Math.Max(baseNoteH * 0.65f, bottom - top);
 
-            using (var bodyBrush = new SolidBrush(Color.FromArgb(activeHold ? 95 : 58, primary)))
-            using (var edgePen = new Pen(Color.FromArgb(activeHold ? 235 : 175, highlight), 1.4f))
-            {
-                g.FillRectangle(bodyBrush, rx, top, rw, h);
-                g.DrawRectangle(edgePen, rx, top, rw, h);
-            }
+            g.FillRectangle(GetCachedSolidBrush(Color.FromArgb(activeHold ? 95 : 58, primary)), rx, top, rw, h);
+            g.DrawRectangle(GetCachedPen(Color.FromArgb(activeHold ? 235 : 175, highlight), 1.4f), rx, top, rw, h);
 
             float capH = Math.Max(baseNoteH * 0.7f, Math.Min(22f, rw * (sprite.Height / (float)Math.Max(1, sprite.Width))));
             BlitCachedHudSprite(g, sprite, rx, headY - capH * 0.5f, rw, capH, 0.95f);
+        }
+
+        private CachedNineSliceStrips GetOrBakeNineSliceStrips(
+            Bitmap bmp,
+            int targetW,
+            float bt,
+            float bb)
+        {
+            var key = new NineSliceStripKey(bmp, targetW);
+            CachedNineSliceStrips strips;
+            if (_nineSliceStripCache.TryGetValue(key, out strips))
+            {
+                return strips;
+            }
+            if (_nineSliceStripCache.Count >= MaxNineSliceStripCacheEntries)
+            {
+                foreach (CachedNineSliceStrips s in _nineSliceStripCache.Values) s.Dispose();
+                _nineSliceStripCache.Clear();
+            }
+
+            float srcW = bmp.Width;
+            float srcH = bmp.Height;
+            float scaleX = targetW / Math.Max(1f, srcW);
+            int topH = bt > 0.5f ? Math.Max(1, (int)Math.Round(bt * scaleX)) : 0;
+            int botH = bb > 0.5f ? Math.Max(1, (int)Math.Round(bb * scaleX)) : 0;
+            float srcMidH = Math.Max(1f, srcH - bt - bb);
+            int midH = Math.Max(1, Math.Min(64, (int)Math.Round(srcMidH)));
+
+            strips = new CachedNineSliceStrips();
+            if (topH > 0)
+            {
+                strips.Top = BakeNineSliceBand(bmp, targetW, topH, 0f, bt, _tileFlipAttributes);
+            }
+            strips.Mid = BakeNineSliceBand(bmp, targetW, midH, bt, srcMidH, _tileFlipAttributes);
+            if (botH > 0)
+            {
+                strips.Bottom = BakeNineSliceBand(bmp, targetW, botH, srcH - bb, bb, _tileFlipAttributes);
+            }
+            _nineSliceStripCache[key] = strips;
+            return strips;
+        }
+
+        private static Bitmap BakeNineSliceBand(
+            Bitmap bmp,
+            int targetW,
+            int targetH,
+            float srcY,
+            float srcH,
+            ImageAttributes tileAttrs)
+        {
+            var band = new Bitmap(targetW, targetH, PixelFormat.Format32bppPArgb);
+            using (Graphics bg = Graphics.FromImage(band))
+            {
+                bg.CompositingMode = CompositingMode.SourceCopy;
+                bg.InterpolationMode = InterpolationMode.Bilinear;
+                bg.PixelOffsetMode = PixelOffsetMode.Half;
+                var pts = new[] { new PointF(0f, 0f), new PointF(targetW, 0f), new PointF(0f, targetH) };
+                bg.DrawImage(
+                    bmp,
+                    pts,
+                    new RectangleF(0f, srcY, bmp.Width, srcH),
+                    GraphicsUnit.Pixel,
+                    tileAttrs);
+            }
+            return band;
         }
 
         private void DrawVerticalNineSlice(
@@ -2785,29 +3045,52 @@ namespace DJMaxEditor.Preview
             float scaleX = w / Math.Max(1f, srcW);
             float dstTop = Math.Min(h * 0.4f, bt * scaleX);
             float dstBot = Math.Min(h * 0.4f, bb * scaleX);
-            float dstMid = Math.Max(0f, h - dstTop - dstBot);
-            float srcMidH = Math.Max(1f, srcH - bt - bb);
+            int targetW = Math.Max(1, (int)Math.Round(w));
+            CachedNineSliceStrips strips = GetOrBakeNineSliceStrips(bmp, targetW, bt, bb);
 
-            if (dstTop > 0.5f && bt > 0.5f)
+            int ix = (int)Math.Round(x);
+            int iy0 = (int)Math.Round(y);
+            int iy3 = Math.Max(iy0 + 1, (int)Math.Round(y + h));
+            int totalH = iy3 - iy0;
+            int iTop = (strips.Top != null && dstTop > 0.5f) ? Math.Min(totalH, Math.Max(1, (int)Math.Round(dstTop))) : 0;
+            int iBot = (strips.Bottom != null && dstBot > 0.5f) ? Math.Min(totalH - iTop, Math.Max(1, (int)Math.Round(dstBot))) : 0;
+            int iMid = Math.Max(0, totalH - iTop - iBot);
+
+            PixelOffsetMode prevOffset = g.PixelOffsetMode;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            try
             {
-                g.DrawImage(bmp,
-                    new RectangleF(x, y, w, dstTop),
-                    new RectangleF(0f, 0f, srcW, bt),
-                    GraphicsUnit.Pixel);
+                if (iTop > 0 && strips.Top != null)
+                {
+                    g.DrawImage(
+                        strips.Top,
+                        new Rectangle(ix, iy0, targetW, iTop),
+                        0, 0, strips.Top.Width, strips.Top.Height,
+                        GraphicsUnit.Pixel,
+                        _tileFlipAttributes);
+                }
+                if (iMid > 0 && strips.Mid != null)
+                {
+                    g.DrawImage(
+                        strips.Mid,
+                        new Rectangle(ix, iy0 + iTop, targetW, iMid),
+                        0, 0, strips.Mid.Width, strips.Mid.Height,
+                        GraphicsUnit.Pixel,
+                        _tileFlipAttributes);
+                }
+                if (iBot > 0 && strips.Bottom != null)
+                {
+                    g.DrawImage(
+                        strips.Bottom,
+                        new Rectangle(ix, iy0 + iTop + iMid, targetW, iBot),
+                        0, 0, strips.Bottom.Width, strips.Bottom.Height,
+                        GraphicsUnit.Pixel,
+                        _tileFlipAttributes);
+                }
             }
-            if (dstMid > 0.5f)
+            finally
             {
-                g.DrawImage(bmp,
-                    new RectangleF(x, y + dstTop, w, dstMid),
-                    new RectangleF(0f, bt, srcW, srcMidH),
-                    GraphicsUnit.Pixel);
-            }
-            if (dstBot > 0.5f && bb > 0.5f)
-            {
-                g.DrawImage(bmp,
-                    new RectangleF(x, y + dstTop + dstMid, w, dstBot),
-                    new RectangleF(0f, srcH - bb, srcW, bb),
-                    GraphicsUnit.Pixel);
+                g.PixelOffsetMode = prevOffset;
             }
         }
 
@@ -2913,6 +3196,366 @@ namespace DJMaxEditor.Preview
                 alpha);
         }
 
+        private static bool TryComputeUnitySpriteBounds(
+            RespectVSpriteLayer layer,
+            float cx,
+            float cy,
+            float scale,
+            out RectangleF bounds)
+        {
+            bounds = RectangleF.Empty;
+            if (layer == null || layer.Bitmap == null) return false;
+            float effSx = layer.ScaleX * (layer.FlipX ? -1f : 1f);
+            float effSy = layer.ScaleY * (layer.FlipY ? -1f : 1f);
+            float drawW = layer.W;
+            float drawH = layer.StretchFullHeight
+                ? (1080f / Math.Max(0.001f, Math.Abs(effSy)))
+                : layer.H;
+            if (drawW * Math.Abs(effSx) <= 0.1f || drawH * Math.Abs(effSy) <= 0.1f) return false;
+
+            float lx0 = -layer.PivotX * drawW * effSx;
+            float lx1 = (1f - layer.PivotX) * drawW * effSx;
+            float lyBot, lyTop;
+            if (layer.StretchFullHeight)
+            {
+                lyTop = 540f - layer.Y;
+                lyBot = -540f - layer.Y;
+            }
+            else
+            {
+                lyBot = -layer.PivotY * drawH * effSy;
+                lyTop = (1f - layer.PivotY) * drawH * effSy;
+            }
+
+            float cos = 1f, sin = 0f;
+            if (Math.Abs(layer.RotZ) > 0.05f)
+            {
+                double rad = layer.RotZ * (Math.PI / 180.0);
+                cos = (float)Math.Cos(rad);
+                sin = (float)Math.Sin(rad);
+            }
+
+            float p0x = cx + (layer.X + lx0 * cos - lyTop * sin) * scale;
+            float p0y = cy - (layer.Y + lx0 * sin + lyTop * cos) * scale;
+            float p1x = cx + (layer.X + lx1 * cos - lyTop * sin) * scale;
+            float p1y = cy - (layer.Y + lx1 * sin + lyTop * cos) * scale;
+            float p2x = cx + (layer.X + lx0 * cos - lyBot * sin) * scale;
+            float p2y = cy - (layer.Y + lx0 * sin + lyBot * cos) * scale;
+            float p3x = cx + (layer.X + lx1 * cos - lyBot * sin) * scale;
+            float p3y = cy - (layer.Y + lx1 * sin + lyBot * cos) * scale;
+
+            float minX = Math.Min(Math.Min(p0x, p1x), Math.Min(p2x, p3x));
+            float maxX = Math.Max(Math.Max(p0x, p1x), Math.Max(p2x, p3x));
+            float minY = Math.Min(Math.Min(p0y, p1y), Math.Min(p2y, p3y));
+            float maxY = Math.Max(Math.Max(p0y, p1y), Math.Max(p2y, p3y));
+            if (maxX - minX < 0.5f || maxY - minY < 0.5f) return false;
+            bounds = new RectangleF(minX, minY, maxX - minX, maxY - minY);
+            return true;
+        }
+
+        private void RenderUnityLayersOntoBitmap(
+            Bitmap target,
+            IList<RespectVSpriteLayer> layers,
+            Dictionary<int, RespectVSpriteMask> masks,
+            float cx,
+            float cy,
+            float scale,
+            float extraAlpha,
+            int clipY0,
+            int clipY1)
+        {
+            if (target == null || layers == null || layers.Count == 0) return;
+            int yMin = Math.Max(0, Math.Min(target.Height, clipY0));
+            int yMax = Math.Max(yMin, Math.Min(target.Height, clipY1));
+            if (yMax <= yMin) return;
+
+            Graphics g = null;
+            try
+            {
+                for (int i = 0; i < layers.Count; i++)
+                {
+                    RespectVSpriteLayer layer = layers[i];
+                    if (layer == null || layer.Bitmap == null || layer.Alpha * extraAlpha <= 0.01f) continue;
+
+                    bool hasMask = layer.MaskInteraction != 0 &&
+                        layer.MaskIds != null &&
+                        layer.MaskIds.Length > 0 &&
+                        masks != null &&
+                        masks.Count > 0;
+                    bool needsPixelComposite = hasMask || layer.BlendMode != RespectVSpriteBlendMode.Normal;
+
+                    if (!needsPixelComposite)
+                    {
+                        if (g == null)
+                        {
+                            g = Graphics.FromImage(target);
+                            g.CompositingQuality = CompositingQuality.HighQuality;
+                            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            if (yMin > 0 || yMax < target.Height)
+                            {
+                                g.SetClip(new Rectangle(0, yMin, target.Width, yMax - yMin));
+                            }
+                        }
+                        DrawUnitySprite(g, layer, cx, cy, scale, extraAlpha);
+                    }
+                    else
+                    {
+                        if (g != null)
+                        {
+                            g.Dispose();
+                            g = null;
+                        }
+                        CompositeSpecialUnityLayer(target, layer, hasMask ? masks : null, cx, cy, scale, extraAlpha, yMin, yMax);
+                    }
+                }
+            }
+            finally
+            {
+                if (g != null) g.Dispose();
+            }
+        }
+
+        private void CompositeSpecialUnityLayer(
+            Bitmap target,
+            RespectVSpriteLayer layer,
+            Dictionary<int, RespectVSpriteMask> masks,
+            float cx,
+            float cy,
+            float scale,
+            float extraAlpha,
+            int clipY0,
+            int clipY1)
+        {
+            RectangleF bounds;
+            if (!TryComputeUnitySpriteBounds(layer, cx, cy, scale, out bounds)) return;
+
+            int x0 = Math.Max(0, (int)Math.Floor(bounds.Left) - 1);
+            int y0 = Math.Max(clipY0, (int)Math.Floor(bounds.Top) - 1);
+            int x1 = Math.Min(target.Width, (int)Math.Ceiling(bounds.Right) + 1);
+            int y1 = Math.Min(clipY1, (int)Math.Ceiling(bounds.Bottom) + 1);
+            int rw = x1 - x0;
+            int rh = y1 - y0;
+            if (rw <= 0 || rh <= 0) return;
+
+            using (var srcBmp = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics sg = Graphics.FromImage(srcBmp))
+                {
+                    sg.CompositingQuality = CompositingQuality.HighQuality;
+                    sg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    sg.SmoothingMode = SmoothingMode.AntiAlias;
+                    sg.Clear(Color.Transparent);
+                    DrawUnitySprite(sg, layer, cx - x0, cy - y0, scale, extraAlpha);
+                }
+
+                byte[] maskBytes = null;
+                int maskStride = 0;
+                if (masks != null && layer.MaskInteraction != 0 && layer.MaskIds != null)
+                {
+                    using (var maskBmp = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
+                    {
+                        bool anyMaskDrawn = false;
+                        using (Graphics mg = Graphics.FromImage(maskBmp))
+                        {
+                            mg.CompositingQuality = CompositingQuality.HighQuality;
+                            mg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                            mg.SmoothingMode = SmoothingMode.AntiAlias;
+                            mg.Clear(Color.Transparent);
+                            for (int m = 0; m < layer.MaskIds.Length; m++)
+                            {
+                                RespectVSpriteMask mask;
+                                if (masks.TryGetValue(layer.MaskIds[m], out mask) && mask != null && mask.Bitmap != null)
+                                {
+                                    DrawUnityMaskSprite(mg, mask, cx - x0, cy - y0, scale);
+                                    anyMaskDrawn = true;
+                                }
+                            }
+                        }
+                        if (anyMaskDrawn)
+                        {
+                            BitmapData mData = maskBmp.LockBits(
+                                new Rectangle(0, 0, rw, rh),
+                                ImageLockMode.ReadOnly,
+                                PixelFormat.Format32bppArgb);
+                            try
+                            {
+                                int rowBytes = rw * 4;
+                                maskStride = rowBytes;
+                                maskBytes = new byte[rowBytes * rh];
+                                for (int y = 0; y < rh; y++)
+                                {
+                                    Marshal.Copy(IntPtr.Add(mData.Scan0, y * mData.Stride), maskBytes, y * rowBytes, rowBytes);
+                                }
+                            }
+                            finally
+                            {
+                                maskBmp.UnlockBits(mData);
+                            }
+                        }
+                    }
+                }
+
+                var rect = new Rectangle(x0, y0, rw, rh);
+                BitmapData sData = srcBmp.LockBits(new Rectangle(0, 0, rw, rh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                BitmapData dData = target.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+                try
+                {
+                    int rowBytes = rw * 4;
+                    byte[] sRowBuf = new byte[rowBytes];
+                    byte[] dRowBuf = new byte[rowBytes];
+
+                    RespectVSpriteBlendMode blend = layer.BlendMode;
+                    int maskMode = (maskBytes != null) ? layer.MaskInteraction : 0;
+
+                    for (int y = 0; y < rh; y++)
+                    {
+                        IntPtr sPtr = IntPtr.Add(sData.Scan0, y * sData.Stride);
+                        IntPtr dPtr = IntPtr.Add(dData.Scan0, y * dData.Stride);
+                        Marshal.Copy(sPtr, sRowBuf, 0, rowBytes);
+                        Marshal.Copy(dPtr, dRowBuf, 0, rowBytes);
+
+                        int mRow = y * maskStride;
+                        bool rowDirty = false;
+                        for (int x = 0; x < rw; x++)
+                        {
+                            int si = x * 4;
+                            int sa = sRowBuf[si + 3];
+                            if (sa == 0) continue;
+
+                            if (maskMode != 0)
+                            {
+                                int ma = maskBytes[mRow + si + 3];
+                                if (maskMode == 2) ma = 255 - ma;
+                                if (ma == 0) continue;
+                                if (ma < 255) sa = (sa * ma + 127) / 255;
+                                if (sa == 0) continue;
+                            }
+
+                            int sb = sRowBuf[si];
+                            int sgv = sRowBuf[si + 1];
+                            int sr = sRowBuf[si + 2];
+
+                            // Premultiply source pixel
+                            int psr = (sr * sa + 127) / 255;
+                            int psg = (sgv * sa + 127) / 255;
+                            int psb = (sb * sa + 127) / 255;
+
+                            int db = dRowBuf[si];
+                            int dg = dRowBuf[si + 1];
+                            int dr = dRowBuf[si + 2];
+                            int da = dRowBuf[si + 3];
+
+                            int outR, outG, outB, outA;
+                            if (blend == RespectVSpriteBlendMode.Additive)
+                            {
+                                int lum = psr > psg ? (psr > psb ? psr : psb) : (psg > psb ? psg : psb);
+                                if (lum == 0) continue;
+                                outR = dr + psr; if (outR > 255) outR = 255;
+                                outG = dg + psg; if (outG > 255) outG = 255;
+                                outB = db + psb; if (outB > 255) outB = 255;
+                                outA = da + lum - (da * lum) / 255;
+                                int maxC = outR > outG ? (outR > outB ? outR : outB) : (outG > outB ? outG : outB);
+                                if (outA < maxC) outA = maxC;
+                                if (outA > 255) outA = 255;
+                            }
+                            else if (blend == RespectVSpriteBlendMode.Screen)
+                            {
+                                int lum = psr > psg ? (psr > psb ? psr : psb) : (psg > psb ? psg : psb);
+                                if (lum == 0) continue;
+                                outR = dr + psr - (dr * psr) / 255;
+                                outG = dg + psg - (dg * psg) / 255;
+                                outB = db + psb - (db * psb) / 255;
+                                if (outR > 255) outR = 255;
+                                if (outG > 255) outG = 255;
+                                if (outB > 255) outB = 255;
+                                outA = da + lum - (da * lum) / 255;
+                                int maxC = outR > outG ? (outR > outB ? outR : outB) : (outG > outB ? outG : outB);
+                                if (outA < maxC) outA = maxC;
+                                if (outA > 255) outA = 255;
+                            }
+                            else
+                            {
+                                // Standard premultiplied SourceOver (for masked normal layers)
+                                int invA = 255 - sa;
+                                outR = psr + (dr * invA + 127) / 255;
+                                outG = psg + (dg * invA + 127) / 255;
+                                outB = psb + (db * invA + 127) / 255;
+                                outA = sa + (da * invA + 127) / 255;
+                                if (outA > 255) outA = 255;
+                                if (outR > outA) outR = outA;
+                                if (outG > outA) outG = outA;
+                                if (outB > outA) outB = outA;
+                            }
+
+                            dRowBuf[si] = (byte)outB;
+                            dRowBuf[si + 1] = (byte)outG;
+                            dRowBuf[si + 2] = (byte)outR;
+                            dRowBuf[si + 3] = (byte)outA;
+                            rowDirty = true;
+                        }
+
+                        if (rowDirty)
+                        {
+                            Marshal.Copy(dRowBuf, 0, dPtr, rowBytes);
+                        }
+                    }
+                }
+                finally
+                {
+                    target.UnlockBits(dData);
+                    srcBmp.UnlockBits(sData);
+                }
+            }
+        }
+
+        private void DrawUnityMaskSprite(
+            Graphics g,
+            RespectVSpriteMask mask,
+            float cx,
+            float cy,
+            float scale)
+        {
+            if (mask == null || mask.Bitmap == null) return;
+            float effSx = mask.ScaleX;
+            float effSy = mask.ScaleY;
+            if (mask.W * Math.Abs(effSx) <= 0.1f || mask.H * Math.Abs(effSy) <= 0.1f) return;
+
+            float lx0 = -mask.PivotX * mask.W * effSx;
+            float lx1 = (1f - mask.PivotX) * mask.W * effSx;
+            float lyBot = -mask.PivotY * mask.H * effSy;
+            float lyTop = (1f - mask.PivotY) * mask.H * effSy;
+
+            float cos = 1f, sin = 0f;
+            if (Math.Abs(mask.RotZ) > 0.05f)
+            {
+                double rad = mask.RotZ * (Math.PI / 180.0);
+                cos = (float)Math.Cos(rad);
+                sin = (float)Math.Sin(rad);
+            }
+
+            _destPoints[0] = new PointF(cx + (mask.X + lx0 * cos - lyTop * sin) * scale, cy - (mask.Y + lx0 * sin + lyTop * cos) * scale);
+            _destPoints[1] = new PointF(cx + (mask.X + lx1 * cos - lyTop * sin) * scale, cy - (mask.Y + lx1 * sin + lyTop * cos) * scale);
+            _destPoints[2] = new PointF(cx + (mask.X + lx0 * cos - lyBot * sin) * scale, cy - (mask.Y + lx0 * sin + lyBot * cos) * scale);
+
+            var src = new RectangleF(0f, 0f, mask.Bitmap.Width, mask.Bitmap.Height);
+            g.DrawImage(mask.Bitmap, _destPoints, src, GraphicsUnit.Pixel, _tileFlipAttributes);
+        }
+
+        private ImageAttributes PrepareUnitySpriteAttributes(RespectVSpriteLayer layer, float alpha)
+        {
+            if (alpha >= 0.995f && !layer.HasRgbTint)
+            {
+                return _tileFlipAttributes;
+            }
+            _tintMatrix.Matrix00 = layer.ColorR;
+            _tintMatrix.Matrix11 = layer.ColorG;
+            _tintMatrix.Matrix22 = layer.ColorB;
+            _tintMatrix.Matrix33 = alpha;
+            _tintAttributes.SetColorMatrix(_tintMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+            return _tintAttributes;
+        }
+
         private void DrawUnitySprite(
             Graphics g,
             RespectVSpriteLayer layer,
@@ -2925,37 +3568,173 @@ namespace DJMaxEditor.Preview
             float alpha = layer.Alpha * extraAlpha;
             if (alpha <= 0.01f) return;
 
-            float sw = layer.W * Math.Abs(layer.ScaleX);
-            float sh = layer.StretchFullHeight ? 1080f : (layer.H * Math.Abs(layer.ScaleY));
-            if (sw <= 0.1f || sh <= 0.1f) return;
+            float effSx = layer.ScaleX * (layer.FlipX ? -1f : 1f);
+            float effSy = layer.ScaleY * (layer.FlipY ? -1f : 1f);
+            float drawW = layer.W;
+            float drawH = layer.StretchFullHeight
+                ? (1080f / Math.Max(0.001f, Math.Abs(effSy)))
+                : layer.H;
+            if (drawW * Math.Abs(effSx) <= 0.1f || drawH * Math.Abs(effSy) <= 0.1f) return;
+            if (drawW * Math.Abs(effSx) * scale < 0.5f || drawH * Math.Abs(effSy) * scale < 0.5f) return;
 
-            float uxLeft = layer.X - layer.PivotX * sw;
-            float uyTop = layer.StretchFullHeight
-                ? 540f
-                : (layer.Y + (1f - layer.PivotY) * sh);
+            ImageAttributes attrs = PrepareUnitySpriteAttributes(layer, alpha);
 
-            float sx = cx + uxLeft * scale;
-            float sy = cy - uyTop * scale;
-            float rw = sw * scale;
-            float rh = sh * scale;
-            if (rw < 0.5f || rh < 0.5f) return;
-
-            bool flipX = layer.ScaleX < 0f;
-            bool flipY = layer.ScaleY < 0f;
-            _destPoints[0] = new PointF(flipX ? sx + rw : sx, flipY ? sy + rh : sy);
-            _destPoints[1] = new PointF(flipX ? sx : sx + rw, flipY ? sy + rh : sy);
-            _destPoints[2] = new PointF(flipX ? sx + rw : sx, flipY ? sy : sy + rh);
-
-            var src = new RectangleF(0f, 0f, layer.Bitmap.Width, layer.Bitmap.Height);
-            if (alpha >= 0.995f)
+            if (layer.DrawMode == 1 || layer.DrawMode == 2)
             {
-                g.DrawImage(layer.Bitmap, _destPoints, src, GraphicsUnit.Pixel, _tileFlipAttributes);
+                GraphicsState saved = g.Save();
+                try
+                {
+                    float originY = layer.StretchFullHeight ? 0f : layer.Y;
+                    float pivY = layer.StretchFullHeight ? 0.5f : layer.PivotY;
+                    g.TranslateTransform(cx + layer.X * scale, cy - originY * scale);
+                    if (Math.Abs(layer.RotZ) > 0.05f)
+                    {
+                        g.RotateTransform(-layer.RotZ);
+                    }
+                    g.ScaleTransform(effSx * scale, effSy * scale);
+                    g.TranslateTransform(-layer.PivotX * drawW, -(1f - pivY) * drawH);
+
+                    if (layer.DrawMode == 1)
+                    {
+                        DrawUnityNineSliceLocal(g, layer.Bitmap, drawW, drawH, layer.BorderLeft, layer.BorderTop, layer.BorderRight, layer.BorderBottom, attrs);
+                    }
+                    else
+                    {
+                        DrawUnityTiledLocal(g, layer.Bitmap, drawW, drawH, attrs);
+                    }
+                }
+                finally
+                {
+                    g.Restore(saved);
+                }
+                return;
+            }
+
+            float lx0 = -layer.PivotX * drawW * effSx;
+            float lx1 = (1f - layer.PivotX) * drawW * effSx;
+            float lyBot, lyTop;
+            if (layer.StretchFullHeight)
+            {
+                lyTop = 540f - layer.Y;
+                lyBot = -540f - layer.Y;
             }
             else
             {
-                _opacityMatrix.Matrix33 = alpha;
-                _opacityAttributes.SetColorMatrix(_opacityMatrix, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                g.DrawImage(layer.Bitmap, _destPoints, src, GraphicsUnit.Pixel, _opacityAttributes);
+                lyBot = -layer.PivotY * drawH * effSy;
+                lyTop = (1f - layer.PivotY) * drawH * effSy;
+            }
+
+            float cos = 1f, sin = 0f;
+            if (Math.Abs(layer.RotZ) > 0.05f)
+            {
+                double rad = layer.RotZ * (Math.PI / 180.0);
+                cos = (float)Math.Cos(rad);
+                sin = (float)Math.Sin(rad);
+            }
+
+            _destPoints[0] = new PointF(cx + (layer.X + lx0 * cos - lyTop * sin) * scale, cy - (layer.Y + lx0 * sin + lyTop * cos) * scale);
+            _destPoints[1] = new PointF(cx + (layer.X + lx1 * cos - lyTop * sin) * scale, cy - (layer.Y + lx1 * sin + lyTop * cos) * scale);
+            _destPoints[2] = new PointF(cx + (layer.X + lx0 * cos - lyBot * sin) * scale, cy - (layer.Y + lx0 * sin + lyBot * cos) * scale);
+
+            var src = new RectangleF(0f, 0f, layer.Bitmap.Width, layer.Bitmap.Height);
+            g.DrawImage(layer.Bitmap, _destPoints, src, GraphicsUnit.Pixel, attrs);
+        }
+
+        private static void DrawUnityNineSliceLocal(
+            Graphics g,
+            Bitmap bmp,
+            float dstW,
+            float dstH,
+            float borderL,
+            float borderT,
+            float borderR,
+            float borderB,
+            ImageAttributes attrs)
+        {
+            float srcW = bmp.Width;
+            float srcH = bmp.Height;
+            float sl = Math.Max(0f, Math.Min(srcW, borderL));
+            float sr = Math.Max(0f, Math.Min(srcW - sl, borderR));
+            float st = Math.Max(0f, Math.Min(srcH, borderT));
+            float sb = Math.Max(0f, Math.Min(srcH - st, borderB));
+
+            if (sl <= 0.1f && sr <= 0.1f && st <= 0.1f && sb <= 0.1f)
+            {
+                var pts = new[]
+                {
+                    new PointF(0f, 0f),
+                    new PointF(dstW, 0f),
+                    new PointF(0f, dstH)
+                };
+                g.DrawImage(bmp, pts, new RectangleF(0f, 0f, srcW, srcH), GraphicsUnit.Pixel, attrs);
+                return;
+            }
+
+            float dl = sl, dr = sr, dt = st, db = sb;
+            if (dl + dr > dstW && dl + dr > 0.1f)
+            {
+                float k = dstW / (dl + dr);
+                dl *= k;
+                dr *= k;
+            }
+            if (dt + db > dstH && dt + db > 0.1f)
+            {
+                float k = dstH / (dt + db);
+                dt *= k;
+                db *= k;
+            }
+
+            float[] sx = { 0f, sl, srcW - sr, srcW };
+            float[] sy = { 0f, st, srcH - sb, srcH };
+            float[] dx = { 0f, dl, dstW - dr, dstW };
+            float[] dy = { 0f, dt, dstH - db, dstH };
+
+            var pts3 = new PointF[3];
+            for (int r = 0; r < 3; r++)
+            {
+                float sh = sy[r + 1] - sy[r];
+                float dh = dy[r + 1] - dy[r];
+                if (sh <= 0.05f || dh <= 0.05f) continue;
+                for (int c = 0; c < 3; c++)
+                {
+                    float sw = sx[c + 1] - sx[c];
+                    float dw = dx[c + 1] - dx[c];
+                    if (sw <= 0.05f || dw <= 0.05f) continue;
+                    pts3[0] = new PointF(dx[c], dy[r]);
+                    pts3[1] = new PointF(dx[c + 1], dy[r]);
+                    pts3[2] = new PointF(dx[c], dy[r + 1]);
+                    g.DrawImage(bmp, pts3, new RectangleF(sx[c], sy[r], sw, sh), GraphicsUnit.Pixel, attrs);
+                }
+            }
+        }
+
+        private static void DrawUnityTiledLocal(
+            Graphics g,
+            Bitmap bmp,
+            float dstW,
+            float dstH,
+            ImageAttributes attrs)
+        {
+            float tw = Math.Max(1f, bmp.Width);
+            float th = Math.Max(1f, bmp.Height);
+            int maxCols = Math.Min(64, (int)Math.Ceiling(dstW / tw));
+            int maxRows = Math.Min(64, (int)Math.Ceiling(dstH / th));
+            var pts3 = new PointF[3];
+            for (int r = 0; r < maxRows; r++)
+            {
+                float y0 = r * th;
+                float ch = Math.Min(th, dstH - y0);
+                if (ch <= 0.05f) break;
+                for (int c = 0; c < maxCols; c++)
+                {
+                    float x0 = c * tw;
+                    float cw = Math.Min(tw, dstW - x0);
+                    if (cw <= 0.05f) break;
+                    pts3[0] = new PointF(x0, y0);
+                    pts3[1] = new PointF(x0 + cw, y0);
+                    pts3[2] = new PointF(x0, y0 + ch);
+                    g.DrawImage(bmp, pts3, new RectangleF(0f, 0f, cw, ch), GraphicsUnit.Pixel, attrs);
+                }
             }
         }
 
@@ -3192,6 +3971,7 @@ namespace DJMaxEditor.Preview
             _bgaDimBrush = null;
             _bgaDimBrushAlpha = -1;
             _opacityAttributes.Dispose();
+            _tintAttributes.Dispose();
             _tileFlipAttributes.Dispose();
             _skins.Dispose();
         }

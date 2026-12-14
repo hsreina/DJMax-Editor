@@ -483,8 +483,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
             _implicitChainNodes.Clear();
             _pressHeadAngles.Clear();
 
-            var chainCandidates = new List<PressChainMember>(64);
-
+            var trackRepeatSpans = new List<TechnikaRepeatTopology.RepeatSpan>(16);
             foreach (TrackData track in tracks)
             {
                 if (track == null || track.Events == null)
@@ -495,197 +494,50 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
                 int centerY = (int)track.Idx * EventsRenderer.VirtualTrackheight +
                     EventsRenderer.VirtualTrackheight / 2;
 
-                CollectRepeatSpans(track, centerY, _cachedRepeatSpans, _intermediateRepeatNotes);
-
-                if (track.Idx <= 3)
+                trackRepeatSpans.Clear();
+                TechnikaRepeatTopology.CollectTrackRepeatSpans(track, trackRepeatSpans, _intermediateRepeatNotes);
+                for (int i = 0; i < trackRepeatSpans.Count; i++)
                 {
-                    foreach (EventData evt in track.Events)
-                    {
-                        if (evt == null || evt.EventType != EventType.Note)
-                        {
-                            continue;
-                        }
-                        byte attr = evt.Attribute;
-                        if (attr == (byte)EventAttribute.PressNote ||
-                            attr == (byte)EventAttribute.PressNoteEnd ||
-                            (attr == (byte)EventAttribute.BasicNote && evt.Duration <= 6))
-                        {
-                            chainCandidates.Add(new PressChainMember(evt, centerY));
-                        }
-                    }
+                    _cachedRepeatSpans.Add(new RepeatSeriesSpan(
+                        trackRepeatSpans[i].HeadVirtualTick,
+                        trackRepeatSpans[i].EndVirtualTick,
+                        centerY));
                 }
             }
 
-            BuildPressChains(chainCandidates);
-        }
-
-        private void BuildPressChains(List<PressChainMember> candidates)
-        {
-            if (candidates.Count < 2)
+            var chainSpans = new List<TechnikaChainTopology.ChainSpan>(16);
+            TechnikaChainTopology.AnalyzeChains(tracks, chainSpans, _implicitChainNodes);
+            for (int s = 0; s < chainSpans.Count; s++)
             {
-                return;
-            }
-
-            candidates.Sort(ComparePressChainMembers);
-
-            // Pass 1: find explicit PressNote (5) .. last PressNoteEnd (6) spans.
-            var headIndices = new List<int>();
-            var spanEndTicks = new List<int>();
-            var spanExplicitNodeTicks = new List<HashSet<int>>();
-            int openSpan = -1;
-
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                byte attr = candidates[i].Event.Attribute;
-                if (attr == (byte)EventAttribute.PressNote)
-                {
-                    headIndices.Add(i);
-                    spanEndTicks.Add(candidates[i].Event.VirtualTick);
-                    spanExplicitNodeTicks.Add(new HashSet<int>());
-                    openSpan = headIndices.Count - 1;
-                }
-                else if (attr == (byte)EventAttribute.PressNoteEnd && openSpan >= 0)
-                {
-                    int tick = candidates[i].Event.VirtualTick;
-                    if (tick > spanEndTicks[openSpan])
-                    {
-                        spanEndTicks[openSpan] = tick;
-                    }
-                    spanExplicitNodeTicks[openSpan].Add(tick);
-                }
-            }
-
-            if (headIndices.Count == 0)
-            {
-                return;
-            }
-
-            // Pass 2: assemble ordered members per span, absorbing legacy Attribute 0 waypoints
-            // strictly inside (headTick, spanEndTick] that do not share an explicit node's tick.
-            var spanMembers = new List<PressChainMember>(16);
-            for (int s = 0; s < headIndices.Count; s++)
-            {
-                int startIdx = headIndices[s];
-                int limitIdx = s + 1 < headIndices.Count ? headIndices[s + 1] : candidates.Count;
-                int headTick = candidates[startIdx].Event.VirtualTick;
-                int endTick = spanEndTicks[s];
-                if (endTick <= headTick)
+                List<TechnikaChainTopology.ChainMember> members = chainSpans[s].Members;
+                if (members.Count < 2)
                 {
                     continue;
                 }
 
-                spanMembers.Clear();
-                spanMembers.Add(candidates[startIdx]);
-                HashSet<int> explicitTicks = spanExplicitNodeTicks[s];
-
-                for (int i = startIdx + 1; i < limitIdx; i++)
+                for (int m = 1; m < members.Count; m++)
                 {
-                    PressChainMember m = candidates[i];
-                    byte attr = m.Event.Attribute;
-                    if (attr == (byte)EventAttribute.PressNoteEnd)
-                    {
-                        spanMembers.Add(m);
-                    }
-                    else if (attr == (byte)EventAttribute.BasicNote &&
-                        m.Event.VirtualTick > headTick &&
-                        m.Event.VirtualTick <= endTick &&
-                        !explicitTicks.Contains(m.Event.VirtualTick))
-                    {
-                        _implicitChainNodes.Add(m.Event);
-                        spanMembers.Add(m);
-                    }
-                }
-
-                if (spanMembers.Count < 2)
-                {
-                    continue;
-                }
-
-                for (int m = 1; m < spanMembers.Count; m++)
-                {
-                    PressChainMember a = spanMembers[m - 1];
-                    PressChainMember b = spanMembers[m];
+                    TechnikaChainTopology.ChainMember a = members[m - 1];
+                    TechnikaChainTopology.ChainMember b = members[m];
+                    int ay = a.Lane * EventsRenderer.VirtualTrackheight + (EventsRenderer.VirtualTrackheight / 2);
+                    int by = b.Lane * EventsRenderer.VirtualTrackheight + (EventsRenderer.VirtualTrackheight / 2);
                     _cachedPressSegments.Add(new PressChainSegment(
-                        a.Event.VirtualTick, a.CenterY,
-                        b.Event.VirtualTick, b.CenterY));
+                        a.Event.VirtualTick, ay,
+                        b.Event.VirtualTick, by));
                 }
 
                 // Aim the chain head arrow directly at its first connected waypoint.
-                PressChainMember head = spanMembers[0];
-                PressChainMember firstNext = spanMembers[1];
+                TechnikaChainTopology.ChainMember head = members[0];
+                TechnikaChainTopology.ChainMember firstNext = members[1];
+                int headY = head.Lane * EventsRenderer.VirtualTrackheight + (EventsRenderer.VirtualTrackheight / 2);
+                int nextY = firstNext.Lane * EventsRenderer.VirtualTrackheight + (EventsRenderer.VirtualTrackheight / 2);
                 double dx = firstNext.Event.VirtualTick - head.Event.VirtualTick;
-                double dy = firstNext.CenterY - head.CenterY;
+                double dy = nextY - headY;
                 if (Math.Abs(dx) > 0.001 || Math.Abs(dy) > 0.001)
                 {
                     float degrees = (float)((Math.Atan2(dy, dx) * (180.0 / Math.PI)) - PressHeadArtDegrees);
                     _pressHeadAngles[head.Event] = degrees;
                 }
-            }
-        }
-
-        private static void CollectRepeatSpans(
-            TrackData track,
-            int centerY,
-            List<RepeatSeriesSpan> output,
-            HashSet<EventData> intermediateRepeats)
-        {
-            const byte headAttr = (byte)EventAttribute.RepeatNote;
-            const byte endAttr = (byte)EventAttribute.RepeatNoteEnd;
-            bool open = false;
-            bool endSeen = false;
-            int headX = 0;
-            int lastMemberX = 0;
-
-            foreach (EventData evt in track.Events)
-            {
-                if (evt == null || evt.EventType != EventType.Note)
-                {
-                    continue;
-                }
-
-                byte attr = evt.Attribute;
-                if (attr == headAttr)
-                {
-                    if (open && !endSeen)
-                    {
-                        // Intermediate repeat hit in a legacy .pt series: renders as RepeatTail diamond.
-                        intermediateRepeats.Add(evt);
-                        lastMemberX = Math.Max(lastMemberX, evt.VirtualTick);
-                    }
-                    else
-                    {
-                        if (open && lastMemberX > headX)
-                        {
-                            output.Add(new RepeatSeriesSpan(headX, lastMemberX, centerY));
-                        }
-                        open = true;
-                        endSeen = false;
-                        headX = evt.VirtualTick;
-                        lastMemberX = evt.VirtualTick;
-                    }
-                }
-                else if (attr == endAttr)
-                {
-                    if (open)
-                    {
-                        endSeen = true;
-                        lastMemberX = Math.Max(lastMemberX, evt.VirtualTick);
-                    }
-                }
-                else if (open)
-                {
-                    if (lastMemberX > headX)
-                    {
-                        output.Add(new RepeatSeriesSpan(headX, lastMemberX, centerY));
-                    }
-                    open = false;
-                    endSeen = false;
-                }
-            }
-
-            if (open && lastMemberX > headX)
-            {
-                output.Add(new RepeatSeriesSpan(headX, lastMemberX, centerY));
             }
         }
 
@@ -737,28 +589,6 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Events
                     g.DrawLine(PressTrailFallbackPen, seg.Ax, seg.Ay, seg.Bx, seg.By);
                 }
             }
-        }
-
-        private static int ComparePressChainMembers(PressChainMember a, PressChainMember b)
-        {
-            int tick = a.Event.VirtualTick.CompareTo(b.Event.VirtualTick);
-            if (tick != 0)
-            {
-                return tick;
-            }
-            return a.CenterY.CompareTo(b.CenterY);
-        }
-
-        private struct PressChainMember
-        {
-            public PressChainMember(EventData evt, int centerY)
-            {
-                Event = evt;
-                CenterY = centerY;
-            }
-
-            public readonly EventData Event;
-            public readonly int CenterY;
         }
     }
 

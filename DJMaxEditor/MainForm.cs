@@ -36,6 +36,14 @@ namespace DJMaxEditor
         {
             if (!IsTextEntryFocused())
             {
+                if (keyData == (Keys.Control | Keys.NumPad0))
+                {
+                    if (m_editorForm != null && !m_editorForm.IsDisposed)
+                    {
+                        m_editorForm.ResetActiveZoom();
+                        return true;
+                    }
+                }
                 string disabledExplanation;
                 if (m_commands.TryExecuteShortcut(
                     keyData, GetActiveCommandContext(), out disabledExplanation))
@@ -81,13 +89,17 @@ namespace DJMaxEditor
 
             return focused is TextBoxBase ||
                 focused is ComboBox ||
-                focused is StudioDropdown ||
+                (focused is StudioDropdown dropdown && (dropdown.Editable || dropdown.DroppedDown)) ||
                 focused is NumericUpDown ||
                 focused is DataGridView;
         }
 
         private void UpdateAttributesBinding(EventData eventData)
         {
+            if (m_propertiesForm == null || m_propertiesForm.IsDisposed)
+            {
+                return;
+            }
             if (eventData == null)
             {
                 m_propertiesForm.PropertyObject = null;
@@ -125,11 +137,14 @@ namespace DJMaxEditor
 
         public void Editor_OnSelectItem(object sender, EventData[] selectedItems)
         {
+            bool hasProps = m_propertiesForm != null && !m_propertiesForm.IsDisposed;
+            bool hasAudio = m_audioList != null && !m_audioList.IsDisposed && m_audioList.List != null;
+
             if (null == selectedItems || selectedItems.Length < 1)
             {
                 m_selectedEvent = null;
-                m_propertiesForm.PropertyObject = null;
-                m_audioList.List.ClearSelection();
+                if (hasProps) m_propertiesForm.PropertyObject = null;
+                if (hasAudio) m_audioList.List.ClearSelection();
                 return;
             }
 
@@ -140,16 +155,19 @@ namespace DJMaxEditor
                 if (_documentContext != null &&
                     selectedItems.All(item => item.EventType == EventType.Note))
                 {
-                    m_propertiesForm.PropertyObject = new MultiNotePropertiesLayer(
-                        selectedItems,
-                        _documentContext.Edits);
+                    if (hasProps)
+                    {
+                        m_propertiesForm.PropertyObject = new MultiNotePropertiesLayer(
+                            selectedItems,
+                            _documentContext.Edits);
+                    }
 
                     InstrumentData sharedInstrument = selectedItems[0].Instrument;
                     if (selectedItems.All(item => object.ReferenceEquals(item.Instrument, sharedInstrument)))
                     {
                         SelectInstrumentRow(sharedInstrument);
                     }
-                    else
+                    else if (hasAudio)
                     {
                         m_audioList.List.ClearSelection();
                     }
@@ -158,31 +176,40 @@ namespace DJMaxEditor
                 else if (_documentContext != null &&
                     selectedItems.All(item => item.EventType == EventType.Volume))
                 {
-                    m_propertiesForm.PropertyObject = new MultiVolumePropertiesLayer(
-                        selectedItems,
-                        _documentContext.Edits);
-                    m_audioList.List.ClearSelection();
+                    if (hasProps)
+                    {
+                        m_propertiesForm.PropertyObject = new MultiVolumePropertiesLayer(
+                            selectedItems,
+                            _documentContext.Edits);
+                    }
+                    if (hasAudio) m_audioList.List.ClearSelection();
                 }
                 else if (_documentContext != null &&
                     selectedItems.All(item => item.EventType == EventType.Tempo))
                 {
-                    m_propertiesForm.PropertyObject = new MultiTempoPropertiesLayer(
-                        selectedItems,
-                        _documentContext.Edits);
-                    m_audioList.List.ClearSelection();
+                    if (hasProps)
+                    {
+                        m_propertiesForm.PropertyObject = new MultiTempoPropertiesLayer(
+                            selectedItems,
+                            _documentContext.Edits);
+                    }
+                    if (hasAudio) m_audioList.List.ClearSelection();
                 }
                 else if (_documentContext != null &&
                     selectedItems.All(item => item.EventType == EventType.Beat))
                 {
-                    m_propertiesForm.PropertyObject = new MultiBeatPropertiesLayer(
-                        selectedItems,
-                        _documentContext.Edits);
-                    m_audioList.List.ClearSelection();
+                    if (hasProps)
+                    {
+                        m_propertiesForm.PropertyObject = new MultiBeatPropertiesLayer(
+                            selectedItems,
+                            _documentContext.Edits);
+                    }
+                    if (hasAudio) m_audioList.List.ClearSelection();
                 }
                 else
                 {
-                    m_propertiesForm.PropertyObject = null;
-                    m_audioList.List.ClearSelection();
+                    if (hasProps) m_propertiesForm.PropertyObject = null;
+                    if (hasAudio) m_audioList.List.ClearSelection();
                 }
                 return;
             }
@@ -229,6 +256,10 @@ namespace DJMaxEditor
 
         private void SelectInstrumentRow(InstrumentData instrumentData)
         {
+            if (m_audioList == null || m_audioList.IsDisposed || m_audioList.List == null)
+            {
+                return;
+            }
             // Highlighting the Sounds row for a note selection must not be treated as the
             // user picking a new instrument (SelectionChanged would rewrite the note).
             _suppressAudioListInstrumentApply = true;
@@ -236,9 +267,9 @@ namespace DJMaxEditor
             {
                 if (instrumentData != null)
                 {
-                    var row = m_audioList.List.Rows.Cast<DataGridViewRow>().SingleOrDefault(r => r.DataBoundItem == instrumentData);
+                    var row = m_audioList.List.Rows.Cast<DataGridViewRow>().FirstOrDefault(r => r.DataBoundItem == instrumentData);
                     // If we got something, select and move to this track
-                    if (row != null)
+                    if (row != null && row.Visible)
                     {
                         row.Selected = true;
                         m_audioList.List.FirstDisplayedScrollingRowIndex = row.Index;
@@ -306,11 +337,9 @@ namespace DJMaxEditor
             }
             else
             {
-                m_editorForm
-                    .Editor.UndoManager
-                    .ExecAction(
-                        new RenameInstrumentEventAction(instrumentData, Path.GetFileName(filename))
-                    );
+                m_undoManager.ExecAction(
+                    new RenameInstrumentEventAction(instrumentData, Path.GetFileName(filename))
+                );
 
                 ApplyLoadedAudioTail(_documentContext?.Model, _activeDocument);
                 //instrumentData.Name = Path.GetFileName(filename);
@@ -343,6 +372,10 @@ namespace DJMaxEditor
             _loadHandler.Register(new DJMaxEditor.Files.Tech.TechOpenFile());
             _loadHandler.Register(new DJMaxEditor.Files.Ez2On.EzffOpenFile());
 
+            if (m_editorForm == null || m_editorForm.IsDisposed)
+            {
+                return;
+            }
             var editor = m_editorForm.Editor;
 
             var audioList = this.m_audioList = new AudioListForm();
@@ -356,6 +389,8 @@ namespace DJMaxEditor
             
             m_notes = new NoteSelectForm(editor.EventsRenderer);
 
+            m_homeForm.CloseButton = false;
+            m_homeForm.CloseButtonVisible = false;
             WireEditorForm(m_homeForm);
 
             m_notes.OnSelectDataEvent += NoteSelect_OnSelectData;
@@ -393,7 +428,8 @@ namespace DJMaxEditor
                 AutoSize = true,
                 BackColor = StudioDesignSystem.Border,
                 Padding = new Padding(1),
-                Margin = Padding.Empty
+                Margin = Padding.Empty,
+                DropShadowEnabled = false
             };
             noteSkinDropDown.Items.Add(noteSkinHost);
             ThemeDropDownButton.DropDown = noteSkinDropDown;
@@ -617,12 +653,14 @@ namespace DJMaxEditor
             optionsToolStripMenuItem.DropDownItems.Add(new ToolStripSeparator());
             optionsToolStripMenuItem.DropDownItems.Add(m_languageMenuItem);
             ApplyUnifiedStudioIcons();
-            StudioTheme.ApplyToolStrip(menuStrip1, false);
 
             StudioLocale.LanguageChanged += OnMainFormLocaleChanged;
             ApplyMainFormLocale();
 
-            SetFollowPlayback(m_editorForm.Editor.FollowTracksProgressWhilePlaying);
+            if (m_editorForm != null && !m_editorForm.IsDisposed)
+            {
+                SetFollowPlayback(m_editorForm.Editor.FollowTracksProgressWhilePlaying);
+            }
             SetSplitView(_splitViewEnabled);
             SyncSelectFilterUi();
             UpdateStudioRails();
@@ -687,6 +725,7 @@ namespace DJMaxEditor
         }
 
         private readonly List<System.Drawing.Image> m_ownedMenuIcons = new List<System.Drawing.Image>();
+        private readonly List<ToolStripItem> m_ownedMenuIconItems = new List<ToolStripItem>();
         private System.Drawing.Image m_toolbarPlayIcon;
         private System.Drawing.Image m_toolbarPauseIcon;
         private System.Drawing.Image m_menuPlayIcon;
@@ -709,6 +748,7 @@ namespace DJMaxEditor
             }
             StudioTheme.BindMenuIcon(item, icon);
             item.Image = CreateOwnedIcon(icon, size);
+            m_ownedMenuIconItems.Add(item);
         }
 
         private void ApplyUnifiedStudioIcons()
@@ -867,7 +907,9 @@ namespace DJMaxEditor
                 "重置缩放", "视图"));
             m_commands.Register(new StudioCommand(
                 "view.split-panes", "Toggle split editor panes", "View", Keys.S,
-                StudioCommandContext.Global, () => true, () => string.Empty,
+                StudioCommandContext.Global,
+                () => m_editorForm == null || m_editorForm.IsHorizontalSurfaceActive,
+                () => StudioLocale.T("Split chart panes is only available in Horizontal view.", "上下分屏轨道仅在水平视图下可用。"),
                 () => SetSplitView(!_splitViewEnabled),
                 "切换上下分屏编辑视图", "视图"));
             m_commands.Register(new StudioCommand(
@@ -1059,7 +1101,10 @@ namespace DJMaxEditor
             try
             {
                 HideStudioToolWindows();
-                m_editorForm.Show(dockPanel, DockState.Document);
+                if (m_editorForm != null && !m_editorForm.IsDisposed)
+                {
+                    m_editorForm.Show(dockPanel, DockState.Document);
+                }
 
                 switch (preset)
                 {
@@ -1151,6 +1196,7 @@ namespace DJMaxEditor
                 return;
             }
             m_fmod = new FModForm();
+            m_fmod.TabText = StudioLocale.T("Audio Engine", "音频引擎");
             StudioTheme.ApplyToForm(m_fmod);
         }
 
@@ -1158,6 +1204,9 @@ namespace DJMaxEditor
         {
             return _documentContext != null &&
                 _documentContext.Capabilities.CanEdit &&
+                m_editorForm != null &&
+                !m_editorForm.IsDisposed &&
+                m_editorForm.ActiveSurface != null &&
                 m_editorForm.ActiveSurface.SupportsEditing;
         }
 
@@ -1620,9 +1669,9 @@ namespace DJMaxEditor
         {
             this.m_audioPlayer.StopSound(ReservedChannel);
 
-            // DataSource rebinds (tab switch) and programmatic row highlights also fire
-            // SelectionChanged; those must not rewrite note instruments.
-            if (_suppressAudioListInstrumentApply)
+            // DataSource rebinds (tab switch), search filter updates, and programmatic row
+            // highlights also fire SelectionChanged; those must not rewrite note instruments.
+            if (_suppressAudioListInstrumentApply || (m_audioList != null && m_audioList.IsFiltering))
             {
                 return;
             }
@@ -1644,14 +1693,14 @@ namespace DJMaxEditor
 
             if (selectedRow == null) { return; }
 
-            EventData eventData = m_editorForm.Editor.TemplateEvent;
-
-            if (eventData == null) { return; }
-
             InstrumentData instrumentData = selectedRow.DataBoundItem as InstrumentData;
 
-            // then try to update the current instrument
-            eventData.Instrument = instrumentData;
+            // Update the active template event when available
+            EventData eventData = m_editorForm?.Editor?.TemplateEvent;
+            if (eventData != null)
+            {
+                eventData.Instrument = instrumentData;
+            }
 
             // update the instrument on every selected event (single or multi selection)
             if (_documentContext != null && _documentContext.Selection.Count > 0)
@@ -1758,10 +1807,10 @@ namespace DJMaxEditor
             }
             else
             {
+                bool wasPlaying = m_playbackPumpWasPlaying;
                 StopPlaybackLoops();
-                if (m_player.IsStopped && m_playbackPumpWasPlaying)
+                if (m_player.IsStopped && wasPlaying)
                 {
-                    m_playbackPumpWasPlaying = false;
                     // Natural end (or Stop): align editor playhead, transport readout, and
                     // Gameplay Preview together at tick 0 instead of leaving Preview stranded.
                     ResetPlayheadToStart();
@@ -1781,14 +1830,16 @@ namespace DJMaxEditor
 
         private void Player_OnEvent(EventData eventData, uint trackIndex, EventType eventType, byte pan)
         {
-            if (m_playerData == null)
+            PlayerData data = m_playerData;
+            IAudioPlayer audio = m_audioPlayer;
+            if (data == null || data.Tracks == null || audio == null || eventData == null)
             {
                 return;
             }
 
             ushort soundIndex = (ushort)((eventData.Instrument != null) ? eventData.Instrument.InsNum : 0);
 
-            TrackData track = m_playerData.Tracks.GetTrackAtIndex(trackIndex);
+            TrackData track = data.Tracks.GetTrackAtIndex(trackIndex);
             if (track == null)
             {
                 return;
@@ -1799,27 +1850,20 @@ namespace DJMaxEditor
                 case EventType.Note:
 
                     if (soundIndex > 0 &&
-                        (m_playerData.TrackMixer == null || m_playerData.TrackMixer.IsAudible(trackIndex)))
+                        (data.TrackMixer == null || data.TrackMixer.IsAudible(trackIndex)))
                     {
                         var evTick = eventData.Tick;
                         var currentTick = m_player.GetCurrentTick();
                         if (evTick < currentTick - 50)
                         {
-                            // TODO: seek to the current position somehow
-                            //var tps = m_playerData.TickPerMinute;
-                            //int offset = (currentTick - evTick) * 1000 / tps;
-                            //if (!m_audioPlayer.PlaySound(trackIndex, soundIndex, track.Volume, pan, (uint)offset))
-                            //{
-                            //    Logs.Write("Failed to play sound on track : {0}, soundIndex : {1}", trackIndex, soundIndex);
-                            //};
-                        } else
+                        }
+                        else
                         {
-                            if (!m_audioPlayer.PlaySound(trackIndex, soundIndex, track.Volume, pan))
+                            if (!audio.PlaySound(trackIndex, soundIndex, track.Volume, pan))
                             {
                                 Logs.Write("Failed to play sound on track : {0}, soundIndex : {1}", trackIndex, soundIndex);
-                            };
+                            }
                         }
-
                     }
 
                     break;
@@ -1827,8 +1871,9 @@ namespace DJMaxEditor
 
                     ushort volume = eventData.Volume;
 
-                    track.Volume = ((float)volume / (float)sbyte.MaxValue);
-                    m_audioPlayer.SetVolume(trackIndex, track.Volume);
+                    float newVolume = ((float)volume / (float)sbyte.MaxValue);
+                    track.Volume = newVolume;
+                    audio.SetVolume(trackIndex, newVolume);
 
                     break;
             }
@@ -1839,7 +1884,12 @@ namespace DJMaxEditor
         {
             if (false == success) 
             {
-                MessageBox.Show(this, "Failed to load the file", "Load file error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(
+                    this,
+                    StudioLocale.T("Failed to load the file.", "文件加载失败。"),
+                    StudioLocale.T("Load file error", "加载文件错误"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
                 return;
             }
 
@@ -1875,6 +1925,8 @@ namespace DJMaxEditor
             {
                 form = m_homeForm;
                 m_homeForm = null;
+                form.CloseButton = true;
+                form.CloseButtonVisible = true;
             }
             else
             {
@@ -1885,6 +1937,7 @@ namespace DJMaxEditor
 
             context.Selection.SelectionChanged += DocumentSelectionChanged;
             context.Interaction.ToolChanged += DocumentToolChanged;
+            context.UndoManager.OnUndoRedo += UndoManager_OnUndoRedo;
 
             form.Bind(context);
             UpdateDocumentTabTitle(document);
@@ -1921,8 +1974,8 @@ namespace DJMaxEditor
             var editor = form.Editor;
             editor.OnSelectItem += Editor_OnSelectItem;
             editor.OnRequestEvent += Editor_OnRequestEvent;
-            editor.OnUndoRedo += UndoManager_OnUndoRedo;
             editor.PlayheadSeekRequested += Editor_PlayheadSeekRequested;
+            editor.StatusFeedbackRequested += Editor_StatusFeedbackRequested;
             editor.SplitViewEnabled = _splitViewEnabled;
             var vertical = form.VerticalSurface;
             if (vertical != null)
@@ -1953,8 +2006,8 @@ namespace DJMaxEditor
             {
                 editor.OnSelectItem -= Editor_OnSelectItem;
                 editor.OnRequestEvent -= Editor_OnRequestEvent;
-                editor.OnUndoRedo -= UndoManager_OnUndoRedo;
                 editor.PlayheadSeekRequested -= Editor_PlayheadSeekRequested;
+                editor.StatusFeedbackRequested -= Editor_StatusFeedbackRequested;
             }
             var vertical = form.VerticalSurface;
             if (vertical != null)
@@ -2004,6 +2057,14 @@ namespace DJMaxEditor
             SeekPlayheadAndMaybePlay(virtualTick, forcePlay: false);
         }
 
+        private void Editor_StatusFeedbackRequested(object sender, string message)
+        {
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                SetStudioStatus(message);
+            }
+        }
+
         private EditorForm CreateDocumentForm()
         {
             var form = new EditorForm();
@@ -2022,6 +2083,10 @@ namespace DJMaxEditor
             }
             form.Editor.FollowTracksProgressWhilePlaying =
                 follwTrackPrgressToolStripMenuItem.Checked;
+            if (m_editorForm != null && !m_editorForm.IsDisposed)
+            {
+                form.SwitchSurface(m_editorForm.ActiveSurfaceKind);
+            }
             return form;
         }
 
@@ -2085,6 +2150,12 @@ namespace DJMaxEditor
                 {
                     m_bgaPreview.Bind(null, null);
                 }
+                undoToolStripMenuItem.Enabled = false;
+                redoToolStripMenuItem.Enabled = false;
+                if (m_notes != null && !m_notes.IsDisposed && m_homeForm != null && !m_homeForm.IsDisposed)
+                {
+                    m_notes.SetEventsRenderer(m_homeForm.Editor.EventsRenderer);
+                }
                 UpdateStudioRails();
                 return;
             }
@@ -2092,6 +2163,7 @@ namespace DJMaxEditor
             PlayerData model = document.Context.Model;
             _subscribedMixerModel = model;
             model.TrackMixer.Changed += ActiveTrackMixer_Changed;
+            SyncTrackMixerMuteStates(model);
             m_player.LoadPlayerData(model);
             string soundKey = document.SoundContextKey ?? document.Context.SourcePath ?? string.Empty;
             document.SoundContextKey = soundKey;
@@ -2142,7 +2214,14 @@ namespace DJMaxEditor
             {
                 NoteSelect_OnSelectData(m_currentTemplateEvent);
             }
+            if (m_notes != null && !m_notes.IsDisposed && document.Form != null && !document.Form.IsDisposed)
+            {
+                m_notes.SetEventsRenderer(document.Form.Editor.EventsRenderer);
+            }
             ApplyThemesForChart(model);
+
+            undoToolStripMenuItem.Enabled = document.Context.UndoManager.CanUndo;
+            redoToolStripMenuItem.Enabled = document.Context.UndoManager.CanRedo;
 
             string displayName = Path.GetFileName(document.Context.SourcePath);
             bool readOnly = model.IsReadOnly;
@@ -2321,6 +2400,28 @@ namespace DJMaxEditor
             }
         }
 
+        private readonly HashSet<uint> _mutedMixerTracks = new HashSet<uint>();
+
+        private void SyncTrackMixerMuteStates(PlayerData model)
+        {
+            _mutedMixerTracks.Clear();
+            if (model == null || model.Tracks == null || m_audioPlayer == null)
+            {
+                return;
+            }
+            TrackAudioMixer mixer = model.TrackMixer;
+            foreach (TrackData track in model.Tracks)
+            {
+                if (track == null) continue;
+                bool muted = mixer != null && !mixer.IsAudible(track.Idx);
+                if (muted)
+                {
+                    _mutedMixerTracks.Add(track.Idx);
+                }
+                m_audioPlayer.SetTrackMuted(track.Idx, muted);
+            }
+        }
+
         private void ActiveTrackMixer_Changed(object sender, EventArgs e)
         {
             if (IsDisposed) return;
@@ -2331,15 +2432,51 @@ namespace DJMaxEditor
             }
 
             PlayerData model = _documentContext?.Model;
-            if (model != null && m_player != null && m_player.IsPlaying)
+            if (model != null && model.Tracks != null && m_audioPlayer != null)
             {
                 TrackAudioMixer mixer = model.TrackMixer;
+                HashSet<uint> newlyAudibleTracks = null;
                 foreach (TrackData track in model.Tracks)
                 {
-                    if (!mixer.IsAudible(track.Idx))
+                    if (track == null) continue;
+                    bool audible = mixer == null || mixer.IsAudible(track.Idx);
+                    bool wasMuted = _mutedMixerTracks.Contains(track.Idx);
+                    if (audible)
                     {
-                        m_audioPlayer.StopSound(track.Idx);
+                        _mutedMixerTracks.Remove(track.Idx);
+                        if (wasMuted)
+                        {
+                            if (newlyAudibleTracks == null)
+                            {
+                                newlyAudibleTracks = new HashSet<uint>();
+                            }
+                            newlyAudibleTracks.Add(track.Idx);
+                        }
                     }
+                    else
+                    {
+                        _mutedMixerTracks.Add(track.Idx);
+                    }
+
+                    // Mute/unmute live FMOD voices in place rather than stopping them so long
+                    // BGM tracks keep advancing silently and resume immediately when unmuted.
+                    m_audioPlayer.SetTrackMuted(track.Idx, !audible);
+                }
+
+                if (newlyAudibleTracks != null &&
+                    newlyAudibleTracks.Count > 0 &&
+                    m_player != null &&
+                    m_player.IsPlaying)
+                {
+                    // If a track was muted before a BGM/pad note started, the sequencer skipped
+                    // striking it; restore any still-ringing voices at the exact mid-sample offset
+                    // while skipping voices that are already running and were just unmuted.
+                    RestoreSoundingVoices(
+                        m_player.GetCurrentTick(),
+                        exactNativeTick: m_player.GetCurrentTickExact(),
+                        includeCurrentTick: true,
+                        trackFilter: newlyAudibleTracks,
+                        skipAlreadyPlaying: true);
                 }
             }
             UpdateStudioRails();
@@ -2358,9 +2495,13 @@ namespace DJMaxEditor
                 return;
             }
 
+            string fileNameOnly = Path.GetFileName(document.Context.SourcePath);
             DialogResult result = MessageBox.Show(this,
-                "Save changes to " + Path.GetFileName(document.Context.SourcePath) + "?",
-                "Close chart", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                StudioLocale.T(
+                    "Save changes to " + fileNameOnly + "?",
+                    "是否保存对 " + fileNameOnly + " 的修改？"),
+                StudioLocale.T("Close chart", "关闭谱面"),
+                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             if (result == DialogResult.Cancel)
             {
                 e.Cancel = true;
@@ -2387,8 +2528,11 @@ namespace DJMaxEditor
                 }
 
                 document.Form.Activate();
+                string fileNameOnly = Path.GetFileName(document.Context.SourcePath);
                 DialogResult result = MessageBox.Show(this,
-                    "Save changes to " + Path.GetFileName(document.Context.SourcePath) + "?",
+                    StudioLocale.T(
+                        "Save changes to " + fileNameOnly + "?",
+                        "是否保存对 " + fileNameOnly + " 的修改？"),
                     "DJMax Editor", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
                 if (result == DialogResult.Cancel)
                 {
@@ -2436,6 +2580,14 @@ namespace DJMaxEditor
             if (object.ReferenceEquals(form, m_homeForm))
             {
                 m_homeForm = null;
+                if (_documents.Count == 0 && !IsDisposed && !Disposing && !_closingAll)
+                {
+                    m_homeForm = new EditorForm();
+                    m_homeForm.CloseButton = false;
+                    m_homeForm.CloseButtonVisible = false;
+                    WireEditorForm(m_homeForm);
+                    m_homeForm.Show(dockPanel, DockState.Document);
+                }
                 return;
             }
 
@@ -2447,6 +2599,7 @@ namespace DJMaxEditor
 
             document.Context.Selection.SelectionChanged -= DocumentSelectionChanged;
             document.Context.Interaction.ToolChanged -= DocumentToolChanged;
+            document.Context.UndoManager.OnUndoRedo -= UndoManager_OnUndoRedo;
             _documents.Remove(document);
             m_audioPlayer.ReleaseSoundContext(document.SoundContextKey ?? document.Context.SourcePath ?? string.Empty);
 
@@ -2472,6 +2625,8 @@ namespace DJMaxEditor
             if (m_homeForm == null || m_homeForm.IsDisposed)
             {
                 m_homeForm = new EditorForm();
+                m_homeForm.CloseButton = false;
+                m_homeForm.CloseButtonVisible = false;
                 WireEditorForm(m_homeForm);
             }
             m_homeForm.Show(dockPanel, DockState.Document);
@@ -2525,15 +2680,36 @@ namespace DJMaxEditor
                 return false;
             }
 
+            if (model != null && model.IsReadOnly)
+            {
+                string formatSuffix = model.SourceFormat.HasValue ? " (" + model.SourceFormat + ")" : "";
+                MessageBox.Show(this,
+                    StudioLocale.T(
+                        "This chart was opened read-only" + formatSuffix +
+                        ".\n\nSaving it back is disabled because lossless round-trip and in-game compatibility " +
+                        "have not been verified for this format.",
+                        "此谱面以只读模式打开" + formatSuffix +
+                        "。\n\n该格式的无损回写与游戏内兼容性尚未验证，因此已禁用保存功能。"),
+                    StudioLocale.T("Read-only chart", "只读谱面"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+            }
+
             if (handler is BMESaveFile &&
                 BmsonChartSerializer.ShouldUseForClassicBmsOverflow(model))
             {
+                int requiredKeysounds = BmsChartSerializer.CountRequiredKeysounds(model);
                 MessageBox.Show(this,
-                    "This chart needs " + BmsChartSerializer.CountRequiredKeysounds(model) +
-                    " unique keysounds, but classic BMS only has 1,295 usable IDs.\n\n" +
-                    "DJMax Editor will save it as BMSON instead. BMSON keeps every keysound and " +
-                    "is supported by Pulsus and BmsONE.",
-                    "Using BMSON for this chart", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    StudioLocale.T(
+                        "This chart needs " + requiredKeysounds +
+                        " unique keysounds, but classic BMS only has 1,295 usable IDs.\n\n" +
+                        "DJMax Editor will save it as BMSON instead. BMSON keeps every keysound and " +
+                        "is supported by Pulsus and BmsONE.",
+                        "此谱面需要 " + requiredKeysounds +
+                        " 个独立音频键音，但经典 BMS 格式仅支持 1,295 个有效 ID。\n\n" +
+                        "DJMax Editor 将改为保存为 BMSON 格式，以保留全部音频键音（支持 Pulsus 和 BmsONE）。"),
+                    StudioLocale.T("Using BMSON for this chart", "将改用 BMSON 格式保存"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
 
                 using (var bmsonDialog = new SaveFileDialog())
                 {
@@ -2549,17 +2725,6 @@ namespace DJMaxEditor
                 handler = new BmsonSaveFile();
             }
 
-            if (model != null && model.IsReadOnly)
-            {
-                MessageBox.Show(this,
-                    "This chart was opened read-only" +
-                    (model.SourceFormat.HasValue ? " (" + model.SourceFormat + ")" : "") +
-                    ".\n\nSaving it back is disabled because lossless round-trip and in-game compatibility " +
-                    "have not been verified for this format.",
-                    "Read-only chart", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return false;
-            }
-
             using (var settingsForm = handler.GetSettingsForm())
             {
                 if (settingsForm != null)
@@ -2567,7 +2732,7 @@ namespace DJMaxEditor
                     settingsForm.Icon = this.Icon;
                     settingsForm.StartPosition = FormStartPosition.CenterParent;
                     settingsForm.FormBorderStyle = FormBorderStyle.FixedToolWindow;
-                    settingsForm.Text = "Save as...";
+                    settingsForm.Text = StudioLocale.T("Save as...", "另存为...");
                     if (settingsForm.ShowDialog(this) != DialogResult.OK)
                     {
                         return false;
@@ -2608,9 +2773,13 @@ namespace DJMaxEditor
             if (!ok)
             {
                 MessageBox.Show(this,
-                    "The file could not be saved. The target may be unchanged or incomplete; " +
-                    "see the local diagnostics log.\n\nLog: " + DJMaxEditor.Diagnostics.DiagnosticLog.LogPath,
-                    "Save failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    StudioLocale.T(
+                        "The file could not be saved. The target may be unchanged or incomplete; " +
+                        "see the local diagnostics log.\n\nLog: ",
+                        "无法保存文件，目标文件可能未更改或不完整，请查看本地诊断日志。\n\n日志：") +
+                    DJMaxEditor.Diagnostics.DiagnosticLog.LogPath,
+                    StudioLocale.T("Save failed", "保存失败"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
@@ -2618,24 +2787,27 @@ namespace DJMaxEditor
                 SetStudioStatus("SAVED  " + Path.GetFileName(filename).ToUpperInvariant());
 
                 ChartDocument saved = _documents.Find(doc =>
-                    string.Equals(doc.Context.SourcePath, filename, StringComparison.OrdinalIgnoreCase));
+                    object.ReferenceEquals(doc.Context.Model, model));
                 if (saved != null)
                 {
+                    if (!string.Equals(saved.Context.SourcePath, filename, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Save As to a new path: migrate the FMOD sound context only if no other
+                        // open document owns the destination key.
+                        bool destOwnedByOther = _documents.Any(doc =>
+                            !object.ReferenceEquals(doc, saved) &&
+                            string.Equals(doc.SoundContextKey, filename, StringComparison.OrdinalIgnoreCase));
+                        if (!destOwnedByOther)
+                        {
+                            string oldKey = saved.SoundContextKey ?? saved.Context.SourcePath ?? string.Empty;
+                            m_audioPlayer.RenameSoundContext(oldKey, filename);
+                            saved.SoundContextKey = filename;
+                        }
+                        saved.Context.SetSourcePath(filename);
+                        UpdateStudioRails();
+                    }
                     saved.IsDirty = false;
                     UpdateDocumentTabTitle(saved);
-                }
-                else if (_activeDocument != null &&
-                    object.ReferenceEquals(model, _activeDocument.Context.Model))
-                {
-                    // Save As to a new path: keep the existing FMOD sound context migrated
-                    // under the new path so loaded samples neither leak nor reload from the wrong folder.
-                    string oldKey = _activeDocument.SoundContextKey ?? _activeDocument.Context.SourcePath ?? string.Empty;
-                    m_audioPlayer.RenameSoundContext(oldKey, filename);
-                    _activeDocument.SoundContextKey = filename;
-                    _activeDocument.Context.SetSourcePath(filename);
-                    _activeDocument.IsDirty = false;
-                    UpdateDocumentTabTitle(_activeDocument);
-                    UpdateStudioRails();
                 }
             }
 
@@ -2647,6 +2819,8 @@ namespace DJMaxEditor
         {
             TResult result = default(TResult);
             Exception captured = null;
+            int started = 0;
+            using (var done = new ManualResetEventSlim(false))
             using (var loading = new LoadingForm { DisplayedMessage = message })
             {
                 var worker = new Thread(() =>
@@ -2661,6 +2835,7 @@ namespace DJMaxEditor
                     }
                     finally
                     {
+                        done.Set();
                         try
                         {
                             SpinWait.SpinUntil(() => loading.IsHandleCreated || loading.IsDisposed, 2000);
@@ -2675,8 +2850,9 @@ namespace DJMaxEditor
                                 }));
                             }
                         }
-                        catch
+                        catch (Exception ex)
                         {
+                            DJMaxEditor.Diagnostics.DiagnosticLog.Exception("loading.close", ex);
                         }
                     }
                 })
@@ -2684,9 +2860,29 @@ namespace DJMaxEditor
                     IsBackground = true
                 };
 
-                loading.Shown += (s, e) => worker.Start();
+                loading.FormClosing += (s, e) =>
+                {
+                    if (e.CloseReason == CloseReason.UserClosing && !done.IsSet)
+                    {
+                        e.Cancel = true;
+                    }
+                };
+                loading.Shown += (s, e) =>
+                {
+                    if (Interlocked.Exchange(ref started, 1) == 0)
+                    {
+                        worker.Start();
+                    }
+                };
                 loading.ShowDialog(this);
-                worker.Join();
+                if (Volatile.Read(ref started) == 0)
+                {
+                    result = work();
+                }
+                else
+                {
+                    worker.Join();
+                }
             }
 
             if (captured != null)
@@ -3062,13 +3258,21 @@ namespace DJMaxEditor
             byte[] data;
             try
             {
-                data = File.ReadAllBytes(filename);
+                data = DJMaxEditor.Files.SafeChartPath.ReadFileBytesBounded(filename);
+            }
+            catch (DJMaxEditor.Files.ChartLoadException ex)
+            {
+                DJMaxEditor.Diagnostics.DiagnosticLog.Write("open.oversized", Path.GetFileName(filename) + ": " + ex.Message);
+                ShowChartLoadError(Path.GetFileName(filename), ex);
+                return;
             }
             catch (Exception ex)
             {
                 DJMaxEditor.Diagnostics.DiagnosticLog.Exception("open.read", ex);
-                MessageBox.Show(this, "The file could not be read.\n\n" + ex.Message,
-                    "Load file error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(this,
+                    StudioLocale.T("The file could not be read.\n\n", "无法读取该文件。\n\n") + ex.Message,
+                    StudioLocale.T("Load file error", "加载文件错误"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -3092,7 +3296,7 @@ namespace DJMaxEditor
             {
                 try
                 {
-                    byte[] ezBytes = File.ReadAllBytes(companionEz);
+                    byte[] ezBytes = DJMaxEditor.Files.SafeChartPath.ReadFileBytesBounded(companionEz);
                     var ezDetection = DJMaxEditor.Files.FormatDetection.ChartFormatDetector.Detect(ezBytes, ".ez");
                     if (ezDetection.Format == DJMaxEditor.Files.FormatDetection.ChartFormat.Ez2OnEzff &&
                         ezDetection.IsOpenable &&
@@ -3147,7 +3351,7 @@ namespace DJMaxEditor
                     settingsForm.Icon = this.Icon;
                     settingsForm.StartPosition = FormStartPosition.CenterParent;
                     settingsForm.FormBorderStyle = FormBorderStyle.FixedToolWindow;
-                    settingsForm.Text = "Loading file...";
+                    settingsForm.Text = StudioLocale.T("Loading file...", "正在加载文件...");
                     if (settingsForm.ShowDialog(this) != DialogResult.OK)
                     {
                         return;
@@ -3157,7 +3361,7 @@ namespace DJMaxEditor
 
             var det = detection;
             ExecuteLoadWithDialog(
-                "Loading pattern...",
+                StudioLocale.T("Loading pattern...", "正在加载谱面..."),
                 filename,
                 det.IsReadOnly,
                 det.Format,
@@ -3173,12 +3377,18 @@ namespace DJMaxEditor
             string name = Path.GetFileName(filename);
 
             var choice = MessageBox.Show(this,
-                "This is an encrypted Technika/Trilogy chart.\n\n" +
-                "Decrypt it offline and open it? Decryption runs entirely on this machine " +
-                "(no upload, no network request). The original file is not modified.\n\n" +
-                "File: " + name +
-                (string.IsNullOrEmpty(detection.Evidence) ? "" : "\nEvidence: " + detection.Evidence),
-                "Decrypt encrypted chart?", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                StudioLocale.T(
+                    "This is an encrypted Technika/Trilogy chart.\n\n" +
+                    "Decrypt it offline and open it? Decryption runs entirely on this machine " +
+                    "(no upload, no network request). The original file is not modified.\n\n" +
+                    "File: " + name +
+                    (string.IsNullOrEmpty(detection.Evidence) ? "" : "\nEvidence: " + detection.Evidence),
+                    "这是一个加密的 Technika/Trilogy 谱面。\n\n" +
+                    "是否离线解密并打开？解密完全在本地执行（不上传、无网络请求），原文件不会被修改。\n\n" +
+                    "文件：" + name +
+                    (string.IsNullOrEmpty(detection.Evidence) ? "" : "\n特征：" + detection.Evidence)),
+                StudioLocale.T("Decrypt encrypted chart?", "是否解密加密谱面？"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
 
             if (choice != DialogResult.Yes)
             {
@@ -3195,9 +3405,13 @@ namespace DJMaxEditor
             {
                 DJMaxEditor.Diagnostics.DiagnosticLog.Exception("open.decrypt", ex);
                 MessageBox.Show(this,
-                    "The chart could not be decrypted.\n\n" + ex.Message +
-                    "\n\nFile: " + name + "\nThe file was not modified.",
-                    "Decryption failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    StudioLocale.T(
+                        "The chart could not be decrypted.\n\n" + ex.Message +
+                        "\n\nFile: " + name + "\nThe file was not modified.",
+                        "无法解密该谱面。\n\n" + ex.Message +
+                        "\n\n文件：" + name + "\n原文件未被修改。"),
+                    StudioLocale.T("Decryption failed", "解密失败"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -3209,11 +3423,16 @@ namespace DJMaxEditor
             if (reDetect.Format != DJMaxEditor.Files.FormatDetection.ChartFormat.PtffDecrypted)
             {
                 MessageBox.Show(this,
-                    "Decryption did not produce a valid chart (no PTFF/EZTR structure was found). " +
-                    "This file may use a different key or format.\n\n" +
-                    "File: " + name +
-                    (string.IsNullOrEmpty(reDetect.Evidence) ? "" : "\nDecrypted evidence: " + reDetect.Evidence),
-                    "Decryption produced invalid data", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    StudioLocale.T(
+                        "Decryption did not produce a valid chart (no PTFF/EZTR structure was found). " +
+                        "This file may use a different key or format.\n\n" +
+                        "File: " + name +
+                        (string.IsNullOrEmpty(reDetect.Evidence) ? "" : "\nDecrypted evidence: " + reDetect.Evidence),
+                        "解密结果不是有效的谱面结构（未发现 PTFF/EZTR）。该文件可能使用了其他密钥或格式。\n\n" +
+                        "文件：" + name +
+                        (string.IsNullOrEmpty(reDetect.Evidence) ? "" : "\n解密特征：" + reDetect.Evidence)),
+                    StudioLocale.T("Decryption produced invalid data", "解密结果无效"),
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -3226,7 +3445,7 @@ namespace DJMaxEditor
             }
 
             ExecuteLoadWithDialog(
-                "Decrypting and loading pattern...",
+                StudioLocale.T("Decrypting and loading pattern...", "正在解密并加载谱面..."),
                 filename,
                 false,
                 DJMaxEditor.Files.FormatDetection.ChartFormat.PtffEncryptedTechnika,
@@ -3240,51 +3459,65 @@ namespace DJMaxEditor
             switch (detection.Format)
             {
                 case DJMaxEditor.Files.FormatDetection.ChartFormat.PtffEncryptedTechnika:
-                    title = "Encrypted DJMax chart";
-                    message =
+                    title = StudioLocale.T("Encrypted DJMax chart", "加密的 DJMax 谱面");
+                    message = StudioLocale.T(
                         "This file appears to be an encrypted Technika or Trilogy chart.\n\n" +
                         "Offline decryption is available (no network is used), but it could not be " +
-                        "started for this file. No data was uploaded and the file was not modified.";
+                        "started for this file. No data was uploaded and the file was not modified.",
+                        "该文件疑似为加密的 Technika 或 Trilogy 谱面。\n\n" +
+                        "离线解密（无网络请求）无法对此文件启动，未上传任何数据，原文件未被修改。");
                     break;
                 case DJMaxEditor.Files.FormatDetection.ChartFormat.Malformed:
-                    title = "Chart file is malformed";
-                    message =
+                    title = StudioLocale.T("Chart file is malformed", "谱面文件格式损坏");
+                    message = StudioLocale.T(
                         "The chart contains an invalid offset, count, or truncated data block. " +
-                        "The file was not modified.";
+                        "The file was not modified.",
+                        "该谱面包含无效偏移、数量或被截断的数据块，原文件未被修改。");
                     break;
                 default:
-                    title = "Unsupported chart format";
-                    message =
+                    title = StudioLocale.T("Unsupported chart format", "不支持的谱面格式");
+                    message = StudioLocale.T(
                         "The file does not match PTFF, encrypted Technika, Respect V / Technika Q trailer, " +
                         "EZ2ON EZFF (.ez/.ezi), classic BMS, TECHMANIA (.tech), or Cyclon XML format. " +
-                        "No decryption or network request was attempted.";
+                        "No decryption or network request was attempted.",
+                        "该文件不匹配 PTFF、加密 Technika、Respect V / Technika Q、EZ2ON EZFF (.ez/.ezi)、" +
+                        "经典 BMS、TECHMANIA (.tech) 或 Cyclon XML 格式，未执行解密或网络请求。");
                     break;
             }
 
-            message += "\n\nFile: " + filename;
-            if (!string.IsNullOrEmpty(detection.Evidence)) message += "\nEvidence: " + detection.Evidence;
-            if (detection.FailureReason != null) message += "\nReason: " + detection.FailureReason;
-            if (detection.Offset.HasValue) message += "\nOffset: 0x" + detection.Offset.Value.ToString("X");
+            message += StudioLocale.T("\n\nFile: ", "\n\n文件：") + filename;
+            if (!string.IsNullOrEmpty(detection.Evidence)) message += StudioLocale.T("\nEvidence: ", "\n特征：") + detection.Evidence;
+            if (detection.FailureReason != null) message += StudioLocale.T("\nReason: ", "\n原因：") + detection.FailureReason;
+            if (detection.Offset.HasValue) message += StudioLocale.T("\nOffset: 0x", "\n偏移：0x") + detection.Offset.Value.ToString("X");
 
             MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void ShowChartLoadError(string filename, DJMaxEditor.Files.ChartLoadException ex)
         {
-            string offset = ex.Offset.HasValue ? "\nOffset: 0x" + ex.Offset.Value.ToString("X") : "";
+            string offset = ex.Offset.HasValue ? StudioLocale.T("\nOffset: 0x", "\n偏移：0x") + ex.Offset.Value.ToString("X") : "";
             MessageBox.Show(this,
-                "The chart could not be read: " + ex.Message +
-                "\n\nFile: " + filename + "\nError type: " + ex.Kind + offset +
-                "\n\nThe file was not modified.",
-                "Chart could not be read", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                StudioLocale.T(
+                    "The chart could not be read: " + ex.Message +
+                    "\n\nFile: " + filename + "\nError type: " + ex.Kind + offset +
+                    "\n\nThe file was not modified.",
+                    "无法读取该谱面：" + ex.Message +
+                    "\n\n文件：" + filename + "\n错误类型：" + ex.Kind + offset +
+                    "\n\n原文件未被修改。"),
+                StudioLocale.T("Chart could not be read", "无法读取谱面"),
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void ShowUnexpectedLoadError(string filename, Exception ex)
         {
             MessageBox.Show(this,
-                "An unexpected error occurred while loading the chart. It was logged locally.\n\n" +
-                ex.Message + "\n\nFile: " + filename + "\nLog: " + DJMaxEditor.Diagnostics.DiagnosticLog.LogPath,
-                "Load file error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                StudioLocale.T(
+                    "An unexpected error occurred while loading the chart. It was logged locally.\n\n" +
+                    ex.Message + "\n\nFile: " + filename + "\nLog: " + DJMaxEditor.Diagnostics.DiagnosticLog.LogPath,
+                    "加载谱面时发生意外错误，详细信息已写入本地诊断日志。\n\n" +
+                    ex.Message + "\n\n文件：" + filename + "\n日志：" + DJMaxEditor.Diagnostics.DiagnosticLog.LogPath),
+                StudioLocale.T("Load file error", "加载文件错误"),
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         private void TryOpenFromCommandLine()
@@ -3337,16 +3570,26 @@ namespace DJMaxEditor
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             StudioLocale.LanguageChanged -= OnMainFormLocaleChanged;
+            if (_subscribedMixerModel != null)
+            {
+                _subscribedMixerModel.TrackMixer.Changed -= ActiveTrackMixer_Changed;
+                _subscribedMixerModel = null;
+            }
             Logs.OnLogWrite -= this.Logs_OnWrite;
             DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.AssetsChanged -= TechnikaAssets_Changed;
             StopPlaybackLoops();
-            RenderTimer?.Stop();
-            UpdateTimer?.Stop();
             LongIntervaleTimer?.Stop();
-            PlayerTimer?.Stop();
 
             if (toolStripButton1 != null) toolStripButton1.Image = null;
             if (playPauseToolStripMenuItem != null) playPauseToolStripMenuItem.Image = null;
+            for (int i = 0; i < m_ownedMenuIconItems.Count; i++)
+            {
+                if (m_ownedMenuIconItems[i] != null && !m_ownedMenuIconItems[i].IsDisposed)
+                {
+                    m_ownedMenuIconItems[i].Image = null;
+                }
+            }
+            m_ownedMenuIconItems.Clear();
             m_toolbarPlayIcon = null;
             m_toolbarPauseIcon = null;
             m_menuPlayIcon = null;
@@ -3361,6 +3604,21 @@ namespace DJMaxEditor
             {
                 _singleInstanceServer.Dispose();
                 _singleInstanceServer = null;
+            }
+            if (m_fmod != null && !m_fmod.IsDisposed)
+            {
+                m_fmod.Dispose();
+                m_fmod = null;
+            }
+            if (m_bgaPreview != null && !m_bgaPreview.IsDisposed)
+            {
+                m_bgaPreview.Dispose();
+                m_bgaPreview = null;
+            }
+            if (m_preview != null && !m_preview.IsDisposed)
+            {
+                m_preview.Dispose();
+                m_preview = null;
             }
             if (m_findNotesForm != null && !m_findNotesForm.IsDisposed)
             {
@@ -3467,23 +3725,9 @@ namespace DJMaxEditor
 
         private void LongIntervaleTimer_Tick(object sender, EventArgs e)
         {
-            if (m_fmod != null && !m_fmod.IsDisposed && m_audioPlayer != null)
+            if (m_fmod != null && !m_fmod.IsDisposed && m_fmod.Visible && m_audioPlayer != null)
             {
                 m_fmod.UpdateDebugInfo(m_audioPlayer.GetDebugInfo());
-            }
-        }
-
-        private void UpdateTimer_Tick(object sender, EventArgs e)
-        {
-            m_player.Update();
-            UpdateZoomDisplay();
-        }
-
-        private void timer1_Tick(object sender, EventArgs e)
-        {
-            if (m_player.IsReady && m_player.IsPlaying)
-            {
-                m_editorForm.ActiveSurface.InvalidateView();
             }
         }
 
@@ -3542,8 +3786,15 @@ namespace DJMaxEditor
                 GetPlayheadNativeTick() == m_pausedNativeTick)
             {
                 m_pausedNativeTick = -1;
+                SyncTrackMixerMuteStates(m_playerData);
                 m_player.Resume();
                 m_audioPlayer.PauseAllSounds();
+                RestoreSoundingVoices(
+                    m_player.GetCurrentTick(),
+                    exactNativeTick: m_player.GetCurrentTickExact(),
+                    includeCurrentTick: true,
+                    trackFilter: null,
+                    skipAlreadyPlaying: true);
                 EnsureGameplayPreviewVisibleForPlayback();
                 return;
             }
@@ -3562,6 +3813,7 @@ namespace DJMaxEditor
                     SeekPlayheadAndMaybePlay(0, forcePlay: false);
                 }
                 m_audioPlayer.StopAllSounds();
+                SyncTrackMixerMuteStates(m_playerData);
                 m_player.Play(tick);
                 RestoreSoundingVoices(tick);
                 SyncPreviewToPlayhead();
@@ -3689,7 +3941,10 @@ namespace DJMaxEditor
 
         private void follwTrackPrgressToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            SetFollowPlayback(!m_editorForm.Editor.FollowTracksProgressWhilePlaying);
+            if (m_editorForm != null && !m_editorForm.IsDisposed)
+            {
+                SetFollowPlayback(!m_editorForm.Editor.FollowTracksProgressWhilePlaying);
+            }
         }
 
         private void propertiesToolStripMenuItem_Click(object sender, EventArgs e)
@@ -3715,13 +3970,6 @@ namespace DJMaxEditor
                 return;
             }
 
-            StudioLocale.LanguageChanged -= OnMainFormLocaleChanged;
-            if (_subscribedMixerModel != null)
-            {
-                _subscribedMixerModel.TrackMixer.Changed -= ActiveTrackMixer_Changed;
-                _subscribedMixerModel = null;
-            }
-
             try
             {
                 string configFile = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "layout.config");
@@ -3736,22 +3984,22 @@ namespace DJMaxEditor
         private IDockContent GetContentFromPersistString(string persistString)
         {
             if (persistString == typeof(PropertiesForm).ToString())
-                return m_propertiesForm;
+                return m_propertiesForm != null && !m_propertiesForm.IsDisposed ? m_propertiesForm : null;
 
             else if (persistString == typeof(EditorForm).ToString())
-                return m_editorForm;
+                return m_editorForm != null && !m_editorForm.IsDisposed ? m_editorForm : null;
 
             else if (persistString == typeof(DebugOutput).ToString())
-                return m_debugOutput;
+                return m_debugOutput != null && !m_debugOutput.IsDisposed ? m_debugOutput : null;
 
             else if (persistString == typeof(AudioListForm).ToString())
-                return m_audioList;
+                return m_audioList != null && !m_audioList.IsDisposed ? m_audioList : null;
 
             else if (persistString == typeof(Panels.FModForm).ToString())
-                return m_fmod;
+                return m_fmod != null && !m_fmod.IsDisposed ? m_fmod : null;
 
             else if (persistString == typeof(Panels.NoteSelectForm).ToString())
-                return m_notes;
+                return m_notes != null && !m_notes.IsDisposed ? m_notes : null;
 
             else if (persistString == typeof(BgaPreviewForm).ToString())
             {
@@ -3766,7 +4014,10 @@ namespace DJMaxEditor
 
         private void resetZoomToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            m_editorForm.ResetActiveZoom();
+            if (m_editorForm != null && !m_editorForm.IsDisposed)
+            {
+                m_editorForm.ResetActiveZoom();
+            }
         }
 
         private void saveToolStripMenuItem_Click(object sender, EventArgs e)
@@ -3820,11 +4071,7 @@ namespace DJMaxEditor
 
         private void fMODInformationsToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            if (m_fmod == null || m_fmod.IsDisposed)
-            {
-                m_fmod = new Panels.FModForm();
-                StudioTheme.ApplyToForm(m_fmod);
-            }
+            EnsureAudioEngineForm();
             if (!m_fmod.Visible)
             {
                 m_fmod.Show(dockPanel);
@@ -3945,7 +4192,7 @@ namespace DJMaxEditor
         {
             if (CanMutateThroughActiveSurface())
             {
-                m_editorForm.Editor.UndoManager.Undo();
+                m_undoManager.Undo();
             }
         }
 
@@ -3953,7 +4200,7 @@ namespace DJMaxEditor
         {
             if (CanMutateThroughActiveSurface())
             {
-                m_editorForm.Editor.UndoManager.Redo();
+                m_undoManager.Redo();
             }
         }
 
@@ -3999,7 +4246,7 @@ namespace DJMaxEditor
             }
         }
 
-        private void UndoManager_OnUndoRedo(object sender, EventArgs e)
+        private void UndoManager_OnUndoRedo(object sender, UndoManager.Action action)
         {
 
             UndoManager manager = sender as UndoManager;
@@ -4025,7 +4272,10 @@ namespace DJMaxEditor
                     _documentContext != null && manager.CanUndo,
                     _documentContext != null && manager.CanRedo);
             }
-            m_editorForm.ActiveSurface.InvalidateView();
+            if (m_editorForm != null && !m_editorForm.IsDisposed && m_editorForm.ActiveSurface != null)
+            {
+                m_editorForm.ActiveSurface.InvalidateView();
+            }
         }
 
         private void AudioList_onPlayPressed(object sender)
@@ -4072,7 +4322,7 @@ namespace DJMaxEditor
 
         private void trackLengthTextBox_TextChanged(object sender, EventArgs e)
         {
-            if (!m_editorForm.IsLegacySurfaceActive)
+            if (m_editorForm == null || m_editorForm.IsDisposed || !m_editorForm.IsLegacySurfaceActive)
             {
                 return;
             }
@@ -4094,6 +4344,10 @@ namespace DJMaxEditor
                 return;
             }
 
+            if (m_editorForm == null || m_editorForm.IsDisposed)
+            {
+                return;
+            }
             var editor = m_editorForm.Editor;
             var themes = editor.EventsThemeList;
             foreach (var theme in themes)
@@ -4329,6 +4583,7 @@ namespace DJMaxEditor
             }
 
             m_currentEventsTheme = theme;
+            EditorForm active = m_editorForm;
             foreach (EditorForm form in AllEditorForms())
             {
                 form.Editor.CurrentEventsTheme = theme;
@@ -4341,7 +4596,14 @@ namespace DJMaxEditor
                     (tag, target) => tag is IEventRenderer r &&
                         string.Equals(r.GetName(), target as string, StringComparison.OrdinalIgnoreCase));
             }
-            m_notes.ApplyTheme(theme);
+            if (m_notes != null && !m_notes.IsDisposed)
+            {
+                if (active != null && !active.IsDisposed)
+                {
+                    m_notes.SetEventsRenderer(active.Editor.EventsRenderer);
+                }
+                m_notes.ApplyTheme(theme);
+            }
         }
 
         // Apply appropriate Note Skin & Lane Guide when opening or activating a chart tab:
@@ -4643,7 +4905,10 @@ namespace DJMaxEditor
             }
             foreach (ChartDocument document in _documents)
             {
-                yield return document.Form;
+                if (document.Form != null && !document.Form.IsDisposed)
+                {
+                    yield return document.Form;
+                }
             }
         }
 
@@ -4680,7 +4945,10 @@ namespace DJMaxEditor
                     it.Checked = false;
                 }
 
-                m_editorForm.Editor.EventDisplayMode = selectedMode;
+                if (m_editorForm != null && !m_editorForm.IsDisposed)
+                {
+                    m_editorForm.Editor.EventDisplayMode = selectedMode;
+                }
                 toolStripMenuItem.Checked = true;
                 toolStripDropDownButton.Text = FormatEventDisplayModeLabel(selectedMode);
             }
@@ -4688,17 +4956,17 @@ namespace DJMaxEditor
 
         private void allToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            m_editorForm.SelectAll();
+            if (m_editorForm != null && !m_editorForm.IsDisposed) m_editorForm.SelectAll();
         }
 
         private void deselectToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            m_editorForm.Deselect();
+            if (m_editorForm != null && !m_editorForm.IsDisposed) m_editorForm.Deselect();
         }
 
         private void inverseToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            m_editorForm.InverseSelection();
+            if (m_editorForm != null && !m_editorForm.IsDisposed) m_editorForm.InverseSelection();
         }
 
         private void boxSelectFilterToolStripMenuItem_CheckedChanged(object sender, EventArgs e)
@@ -4772,6 +5040,10 @@ namespace DJMaxEditor
                 return;
             }
 
+            if (m_editorForm == null || m_editorForm.IsDisposed)
+            {
+                return;
+            }
             var editor = m_editorForm.Editor;
             var themes = editor.ZonesThemeList;
             foreach (var theme in themes)
@@ -4808,6 +5080,12 @@ namespace DJMaxEditor
         private int m_playbackLoopsRunning;
 
         private int m_awaitingIdlePaint;
+
+        private int m_pumpExecuting;
+
+        private int m_starvedIdleFallback;
+
+        private long m_pumpFinishedTicks;
 
         private bool m_idleHooked;
 
@@ -4854,6 +5132,9 @@ namespace DJMaxEditor
                 m_idleHooked = true;
             }
             Interlocked.Exchange(ref m_awaitingIdlePaint, 0);
+            Interlocked.Exchange(ref m_pumpExecuting, 0);
+            Interlocked.Exchange(ref m_starvedIdleFallback, 0);
+            Interlocked.Exchange(ref m_pumpFinishedTicks, 0);
 
             m_renderFrameDone?.Dispose();
             m_renderFrameDone = new ManualResetEventSlim(true);
@@ -4865,12 +5146,19 @@ namespace DJMaxEditor
                 double lastFmodUpdateMs = 0.0;
                 while (Volatile.Read(ref m_playbackLoopsRunning) != 0 && m_player.IsPlaying)
                 {
-                    m_player.Update();
-                    double now = sw.Elapsed.TotalMilliseconds;
-                    if (fmodAudio != null && now - lastFmodUpdateMs >= 8.0)
+                    try
                     {
-                        fmodAudio.UpdateSystem();
-                        lastFmodUpdateMs = now;
+                        m_player.Update();
+                        double now = sw.Elapsed.TotalMilliseconds;
+                        if (fmodAudio != null && now - lastFmodUpdateMs >= 8.0)
+                        {
+                            fmodAudio.UpdateSystem();
+                            lastFmodUpdateMs = now;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        DJMaxEditor.Diagnostics.DiagnosticLog.Exception("playback.sequencer", ex);
                     }
                     Thread.Sleep(1);
                 }
@@ -4888,11 +5176,21 @@ namespace DJMaxEditor
             Action pumpUiAction = () =>
             {
                 bool deferUntilIdle = false;
+                bool flushStarvedPaints = Interlocked.Exchange(ref m_starvedIdleFallback, 0) != 0;
                 try
                 {
                     if (!IsDisposed && !Disposing && Visible && WindowState != FormWindowState.Minimized)
                     {
                         PumpPlaybackUiFrame();
+                        if (flushStarvedPaints && m_player.IsPlaying)
+                        {
+                            // Continuous high-rate WM_MOUSEMOVE (e.g. 1000 Hz scrollbar dragging)
+                            // sits at higher Win32 priority than WM_PAINT and keeps Application.Idle
+                            // from firing. Flushing dirty playback surfaces synchronously here keeps
+                            // timeline & Gameplay Preview smooth and holds m_pumpExecuting=1 so the
+                            // pacer never floods BeginInvoke or starves WM_TIMER.
+                            FlushStarvedPlaybackPaints();
+                        }
                         deferUntilIdle = m_player.IsPlaying;
                     }
                 }
@@ -4900,14 +5198,17 @@ namespace DJMaxEditor
                 {
                     if (deferUntilIdle)
                     {
-                        // Release frameDone only on Application.Idle (after Win32 has dispatched
-                        // WM_PAINT to EVERY dirty control in the window). Without this true
-                        // backpressure, a 240 Hz BeginInvoke loop starves sibling controls'
-                        // WM_PAINT after Alt+Tab whenever a frame takes longer than 1/refreshHz.
+                        // Prefer releasing frameDone on Application.Idle (right after Win32
+                        // drains WM_PAINT for every dirty control). Record completion time
+                        // before clearing m_pumpExecuting so the pacer can apply a bounded
+                        // fallback when high-rate WM_MOUSEMOVE drags keep the queue non-idle.
+                        Interlocked.Exchange(ref m_pumpFinishedTicks, Stopwatch.GetTimestamp());
                         Interlocked.Exchange(ref m_awaitingIdlePaint, 1);
+                        Interlocked.Exchange(ref m_pumpExecuting, 0);
                     }
                     else
                     {
+                        Interlocked.Exchange(ref m_pumpExecuting, 0);
                         try { frameDone.Set(); } catch (ObjectDisposedException) { }
                     }
                 }
@@ -4917,52 +5218,89 @@ namespace DJMaxEditor
             {
                 var sw = Stopwatch.StartNew();
                 double nextSlotAt = 0.0;
-                while (Volatile.Read(ref m_playbackLoopsRunning) != 0 && m_player.IsPlaying)
+                double idleFallbackMs = Math.Max(6.0, Math.Min(16.0, slotIntervalMs * 1.5));
+                try
                 {
-                    double now = sw.Elapsed.TotalMilliseconds;
-                    double wait = nextSlotAt - now;
-                    if (wait > 2.0)
+                    while (Volatile.Read(ref m_playbackLoopsRunning) != 0 && m_player.IsPlaying)
                     {
-                        Thread.Sleep((int)(wait - 1.5));
-                        continue;
-                    }
-                    if (wait > 0.0)
-                    {
-                        Thread.SpinWait(60);
-                        continue;
-                    }
-
-                    if (!frameDone.Wait(0))
-                    {
-                        // Wait cleanly until Application.Idle signals that Win32 has drained
-                        // WM_PAINT for all dirty controls, instead of skipping an entire
-                        // display slot (which halves 240 fps -> 120 fps on a 0.1ms overrun).
-                        frameDone.Wait(12);
-                        continue;
-                    }
-
-                    frameDone.Reset();
-                    try
-                    {
-                        if (IsDisposed || Disposing || !IsHandleCreated)
+                        double now = sw.Elapsed.TotalMilliseconds;
+                        double wait = nextSlotAt - now;
+                        if (wait > 2.0)
                         {
-                            frameDone.Set();
+                            Thread.Sleep((int)(wait - 1.5));
+                            continue;
+                        }
+                        if (wait > 0.0)
+                        {
+                            Thread.SpinWait(60);
+                            continue;
+                        }
+
+                        if (!frameDone.Wait(0))
+                        {
+                            // If pumpUiAction has already returned and the UI message queue
+                            // stayed busy (e.g. continuous scrollbar dragging sending high-rate
+                            // WM_MOUSEMOVE so Application.Idle never fires), break the idle wait
+                            // after a bounded interval and request an explicit WM_PAINT flush.
+                            if (Volatile.Read(ref m_pumpExecuting) == 0 &&
+                                Volatile.Read(ref m_awaitingIdlePaint) != 0)
+                            {
+                                long finishedTicks = Volatile.Read(ref m_pumpFinishedTicks);
+                                double elapsedSincePumpMs =
+                                    (Stopwatch.GetTimestamp() - finishedTicks) * 1000.0 / Stopwatch.Frequency;
+                                if (elapsedSincePumpMs >= idleFallbackMs &&
+                                    Interlocked.Exchange(ref m_awaitingIdlePaint, 0) != 0)
+                                {
+                                    Interlocked.Exchange(ref m_starvedIdleFallback, 1);
+                                    try { frameDone.Set(); } catch (ObjectDisposedException) { }
+                                    continue;
+                                }
+                            }
+                            frameDone.Wait(4);
+                            continue;
+                        }
+
+                        frameDone.Reset();
+                        Interlocked.Exchange(ref m_pumpExecuting, 1);
+                        try
+                        {
+                            if (IsDisposed || Disposing || !IsHandleCreated)
+                            {
+                                Interlocked.Exchange(ref m_pumpExecuting, 0);
+                                frameDone.Set();
+                                break;
+                            }
+                            BeginInvoke(pumpUiAction);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            Interlocked.Exchange(ref m_pumpExecuting, 0);
+                            try { frameDone.Set(); } catch (ObjectDisposedException) { }
                             break;
                         }
-                        BeginInvoke(pumpUiAction);
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        frameDone.Set();
-                        break;
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        frameDone.Set();
-                        break;
-                    }
+                        catch (InvalidOperationException)
+                        {
+                            Interlocked.Exchange(ref m_pumpExecuting, 0);
+                            try { frameDone.Set(); } catch (ObjectDisposedException) { }
+                            break;
+                        }
 
-                    nextSlotAt = sw.Elapsed.TotalMilliseconds + slotIntervalMs;
+                        nextSlotAt = sw.Elapsed.TotalMilliseconds + slotIntervalMs;
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    DJMaxEditor.Diagnostics.DiagnosticLog.Exception("playback.pacer", ex);
+                }
+                finally
+                {
+                    if (!ReferenceEquals(m_renderFrameDone, frameDone))
+                    {
+                        try { frameDone.Dispose(); } catch { }
+                    }
                 }
             })
             {
@@ -4988,15 +5326,18 @@ namespace DJMaxEditor
         {
             Interlocked.Exchange(ref m_playbackLoopsRunning, 0);
             Interlocked.Exchange(ref m_awaitingIdlePaint, 0);
+            Interlocked.Exchange(ref m_pumpExecuting, 0);
+            Interlocked.Exchange(ref m_starvedIdleFallback, 0);
             m_playbackPumpWasPlaying = false;
             if (m_idleHooked)
             {
                 Application.Idle -= OnApplicationIdle;
                 m_idleHooked = false;
             }
-            if (m_renderFrameDone != null)
+            ManualResetEventSlim frameDone = m_renderFrameDone;
+            if (frameDone != null)
             {
-                try { m_renderFrameDone.Set(); } catch (ObjectDisposedException) { }
+                try { frameDone.Set(); } catch (ObjectDisposedException) { }
             }
 
             Thread seq = m_sequencerThread;
@@ -5008,21 +5349,46 @@ namespace DJMaxEditor
 
             Thread pacer = m_renderPacerThread;
             m_renderPacerThread = null;
+            bool pacerExited = true;
             if (pacer != null && !ReferenceEquals(pacer, Thread.CurrentThread))
             {
-                pacer.Join(250);
+                pacerExited = pacer.Join(250);
             }
 
-            if (m_renderFrameDone != null)
+            m_renderFrameDone = null;
+            if (frameDone != null && pacerExited)
             {
-                m_renderFrameDone.Dispose();
-                m_renderFrameDone = null;
+                try { frameDone.Dispose(); } catch { }
             }
 
             if (m_timerPeriodRequested)
             {
                 NativeMethods.timeEndPeriod(1);
                 m_timerPeriodRequested = false;
+            }
+        }
+
+        private void FlushStarvedPlaybackPaints()
+        {
+            EditorForm editorForm = m_editorForm;
+            if (editorForm != null && !editorForm.IsDisposed)
+            {
+                if (editorForm.IsLegacySurfaceActive)
+                {
+                    editorForm.Editor?.FlushPendingPaint();
+                }
+                else
+                {
+                    editorForm.VerticalSurface?.FlushPendingPaint();
+                }
+            }
+            if (m_preview != null && !m_preview.IsDisposed && m_preview.Visible)
+            {
+                m_preview.FlushPendingPaint();
+            }
+            if (m_bgaPreview != null && !m_bgaPreview.IsDisposed && m_bgaPreview.Visible)
+            {
+                m_bgaPreview.Update();
             }
         }
 
@@ -5152,11 +5518,6 @@ namespace DJMaxEditor
             m_lastPlaybackFrameMilliseconds = now;
         }
 
-        private void PlayerTimer_Tick(object sender, EventArgs e)
-        {
-            PumpPlaybackUiFrame();
-        }
-
         private void currentProgress_Click(object sender, EventArgs e)
         {
             PlayPositionFocus initialFocus = PlayPositionFocus.Tick;
@@ -5226,6 +5587,7 @@ namespace DJMaxEditor
                 if (restart)
                 {
                     m_audioPlayer.StopAllSounds();
+                    SyncTrackMixerMuteStates(m_playerData);
                     m_player.Play(nativeTick);
                     RestoreSoundingVoices(nativeTick);
                 }
@@ -5278,18 +5640,46 @@ namespace DJMaxEditor
             int nativeTick,
             Func<uint, uint> getSoundLengthMilliseconds)
         {
+            return CollectSoundingVoices(
+                model,
+                nativeTick,
+                getSoundLengthMilliseconds,
+                exactNativeTick: null,
+                includeCurrentTick: false,
+                trackFilter: null);
+        }
+
+        internal static List<RestoredVoice> CollectSoundingVoices(
+            PlayerData model,
+            int nativeTick,
+            Func<uint, uint> getSoundLengthMilliseconds,
+            double? exactNativeTick,
+            bool includeCurrentTick,
+            ICollection<uint> trackFilter)
+        {
             var voices = new List<RestoredVoice>();
-            if (nativeTick <= 0 || model == null || model.Tracks == null || getSoundLengthMilliseconds == null)
+            if ((!includeCurrentTick && nativeTick <= 0) ||
+                nativeTick < 0 ||
+                model == null ||
+                model.Tracks == null ||
+                getSoundLengthMilliseconds == null)
             {
                 return voices;
             }
 
-            List<EventData> tempoEvents = ExtractTempoEvents(model);
-            double targetMs = TickToMilliseconds(nativeTick, model.Tempo, tempoEvents);
+            DJMaxEditor.Modes.TempoTimeMap timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(model);
+            double targetMs = exactNativeTick.HasValue
+                ? timeMap.TickToMs(exactNativeTick.Value)
+                : timeMap.TickToMs(nativeTick);
+            var soundLengths = new Dictionary<uint, uint>(128);
 
             foreach (TrackData track in model.Tracks)
             {
                 if (track == null)
+                {
+                    continue;
+                }
+                if (trackFilter != null && !trackFilter.Contains(track.Idx))
                 {
                     continue;
                 }
@@ -5300,7 +5690,7 @@ namespace DJMaxEditor
                     {
                         continue;
                     }
-                    if (ev.Tick >= nativeTick)
+                    if (includeCurrentTick ? ev.Tick > nativeTick : ev.Tick >= nativeTick)
                     {
                         break;
                     }
@@ -5310,13 +5700,18 @@ namespace DJMaxEditor
                     }
 
                     uint soundIndex = ev.Instrument.InsNum;
-                    uint lengthMs = getSoundLengthMilliseconds(soundIndex);
+                    uint lengthMs;
+                    if (!soundLengths.TryGetValue(soundIndex, out lengthMs))
+                    {
+                        lengthMs = getSoundLengthMilliseconds(soundIndex);
+                        soundLengths[soundIndex] = lengthMs;
+                    }
                     if (lengthMs == 0)
                     {
                         continue;
                     }
 
-                    double startMs = TickToMilliseconds(ev.Tick, model.Tempo, tempoEvents);
+                    double startMs = timeMap.TickToMs(ev.Tick);
                     double elapsedMs = targetMs - startMs;
                     if (elapsedMs < 0.0 || elapsedMs >= lengthMs)
                     {
@@ -5344,9 +5739,17 @@ namespace DJMaxEditor
         /// note carrying a long ogg on the same BMS BGM track as shorter keysounds)
         /// restarts silent or from 0:00.
         /// </summary>
-        private void RestoreSoundingVoices(int nativeTick)
+        private void RestoreSoundingVoices(
+            int nativeTick,
+            double? exactNativeTick = null,
+            bool includeCurrentTick = false,
+            ICollection<uint> trackFilter = null,
+            bool skipAlreadyPlaying = false)
         {
-            if (nativeTick <= 0 || m_playerData == null || m_audioPlayer == null)
+            if ((!includeCurrentTick && nativeTick <= 0) ||
+                nativeTick < 0 ||
+                m_playerData == null ||
+                m_audioPlayer == null)
             {
                 return;
             }
@@ -5354,12 +5757,19 @@ namespace DJMaxEditor
             List<RestoredVoice> voices = CollectSoundingVoices(
                 m_playerData,
                 nativeTick,
-                m_audioPlayer.GetSoundLengthMilliseconds);
+                m_audioPlayer.GetSoundLengthMilliseconds,
+                exactNativeTick,
+                includeCurrentTick,
+                trackFilter);
 
             for (int i = 0; i < voices.Count; i++)
             {
                 RestoredVoice voice = voices[i];
                 if (m_playerData.TrackMixer != null && !m_playerData.TrackMixer.IsAudible(voice.TrackIndex))
+                {
+                    continue;
+                }
+                if (skipAlreadyPlaying && m_audioPlayer.IsSoundPlayingOnTrack(voice.TrackIndex, voice.SoundIndex))
                 {
                     continue;
                 }

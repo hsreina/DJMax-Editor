@@ -74,13 +74,13 @@ namespace DJMaxEditor.Files.pt
         /// <summary>Encrypt a decrypted chart back to the on-disk encrypted form.</summary>
         public static byte[] Encrypt(byte[] decrypted)
         {
-            var r = Convert(decrypted);
-            if (r.Mode != ModeEncode)
-                throw new InvalidOperationException("Input was not a decrypted PT (first body word > 10).");
-            return r.Data;
+            if (decrypted == null) throw new ArgumentNullException(nameof(decrypted));
+            if (decrypted.Length < HeaderSize + 4)
+                throw new ArgumentException("File is too short to contain a PT header and body.", nameof(decrypted));
+            return new PtCodec().Run(decrypted, ModeEncode).Data;
         }
 
-        private Result Run(byte[] pt)
+        private Result Run(byte[] pt, byte? forcedMode = null)
         {
             var outData = (byte[])pt.Clone();
             Buffer.BlockCopy(outData, 0, _header, 0, HeaderSize);
@@ -89,8 +89,15 @@ namespace DJMaxEditor.Files.pt
             _body = new byte[bodyLen];
             Buffer.BlockCopy(outData, HeaderSize, _body, 0, bodyLen);
 
-            uint decFlag = U32(_body, 0);
-            _mode = decFlag <= 10 ? ModeEncode : ModeDecode;
+            if (forcedMode.HasValue)
+            {
+                _mode = forcedMode.Value;
+            }
+            else
+            {
+                uint decFlag = U32(_body, 0);
+                _mode = decFlag <= 10 ? ModeEncode : ModeDecode;
+            }
 
             FillData();
 

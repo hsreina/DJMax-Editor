@@ -320,11 +320,9 @@ namespace DJMaxEditor.Tests
 
         private static FMODEX.Channel GetActiveChannel(AudioPlayerFmodEx audio, int index)
         {
-            var field = typeof(AudioPlayerFmodEx).GetField("_channels",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            var channels = (FMODEX.Channel[])field.GetValue(audio);
+            FMODEX.Channel active = audio.GetLatestChannel((uint)index);
             var snapshot = new FMODEX.Channel();
-            snapshot.setRaw(channels[index].getRaw());
+            snapshot.setRaw(active.getRaw());
             return snapshot;
         }
 

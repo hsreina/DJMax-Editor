@@ -37,6 +37,8 @@ namespace DJMaxEditor.Video
         private readonly Stopwatch _syncClock = Stopwatch.StartNew();
         private long _lastPlaybackPushMs = -1000;
         private int _lastSyncedVirtualTick = int.MinValue;
+        private long _lastClockSignature;
+        private bool _hasClockSignature;
 
         public BgaPreviewForm()
         {
@@ -216,11 +218,14 @@ namespace DJMaxEditor.Video
             if (model == null)
             {
                 _clock.Clear();
+                _hasClockSignature = false;
                 return;
             }
 
             _clock.Load(model);
             _clock.Offset = BgaAttachmentHelper.ResolveBgaOffset(model, _clock);
+            _lastClockSignature = ComputeBgaClockSignature(model);
+            _hasClockSignature = true;
         }
 
         private void ReloadClockAndResync()
@@ -229,9 +234,75 @@ namespace DJMaxEditor.Video
             {
                 return;
             }
-            ReloadClockFromDocument();
+            PlayerData model = _document?.Model;
+            if (model == null)
+            {
+                _clock.Clear();
+                _hasClockSignature = false;
+                return;
+            }
+            long sig = ComputeBgaClockSignature(model);
+            if (_hasClockSignature && sig == _lastClockSignature)
+            {
+                return;
+            }
+            _clock.Load(model);
+            _clock.Offset = BgaAttachmentHelper.ResolveBgaOffset(model, _clock);
+            _lastClockSignature = sig;
+            _hasClockSignature = true;
             _lastSyncedVirtualTick = int.MinValue;
-            SyncNow();
+            if (Visible && _preview.Source != null && _preview.Source.IsOpen)
+            {
+                int virtualTick = ReadPlayhead();
+                _lastSyncedVirtualTick = virtualTick;
+                _preview.SeekAsync(_clock.TimeForVirtualTick(virtualTick));
+            }
+        }
+
+        private static long ComputeBgaClockSignature(PlayerData model)
+        {
+            unchecked
+            {
+                long hash = 17L;
+                hash = hash * 31L + BitConverter.DoubleToInt64Bits(model.Tempo);
+                hash = hash * 31L + model.TickPerMinute;
+                hash = hash * 31L + BitConverter.DoubleToInt64Bits(model.TechMetadata != null ? model.TechMetadata.BgaOffset : 0.0);
+
+                var stops = model.Stops;
+                if (stops != null)
+                {
+                    hash = hash * 31L + stops.Count;
+                    for (int i = 0; i < stops.Count; i++)
+                    {
+                        hash = hash * 31L + stops[i].VirtualTick;
+                        hash = hash * 31L + BitConverter.DoubleToInt64Bits(stops[i].DurationNativeTicks);
+                        hash = hash * 31L + BitConverter.DoubleToInt64Bits(stops[i].DurationSecondsOverride);
+                    }
+                }
+
+                EventData[] events = model.Tracks?.Events;
+                if (events != null)
+                {
+                    for (int i = 0; i < events.Length; i++)
+                    {
+                        EventData ev = events[i];
+                        if (ev == null) continue;
+                        if (ev.EventType == EventType.Tempo)
+                        {
+                            hash = hash * 31L + 1L;
+                            hash = hash * 31L + ev.VirtualTick;
+                            hash = hash * 31L + BitConverter.DoubleToInt64Bits(ev.Tempo);
+                        }
+                        else if (ev.EventType == EventType.Note &&
+                            ev.Attribute == (byte)EventAttribute.VideoStart)
+                        {
+                            hash = hash * 31L + 2L;
+                            hash = hash * 31L + ev.VirtualTick;
+                        }
+                    }
+                }
+                return hash;
+            }
         }
 
         public void SyncNow()
@@ -359,11 +430,11 @@ namespace DJMaxEditor.Video
         private void CancelPendingAttach()
         {
             _attachGeneration++;
-            if (_attachCts != null)
+            CancellationTokenSource cts = _attachCts;
+            _attachCts = null;
+            if (cts != null)
             {
-                try { _attachCts.Cancel(); } catch { }
-                _attachCts.Dispose();
-                _attachCts = null;
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
             }
         }
 
@@ -393,67 +464,87 @@ namespace DJMaxEditor.Video
             _attachCts = cts;
             CancellationToken token = cts.Token;
 
-            string playable = path;
-            bool converted = false;
-
-            if (BgaSourceResolver.RequiresTranscode(path))
+            try
             {
-                _status.Text = StudioLocale.T(
-                    "Converting " + Path.GetFileName(path) + "...",
-                    "正在转码 " + Path.GetFileName(path) + "...");
-                _status.ForeColor = StudioDesignSystem.Muted;
+                string playable = path;
+                bool converted = false;
 
-                string resolved = null;
-                string failure = null;
-                Stopwatch clock = Stopwatch.StartNew();
-                await Task.Run(() =>
+                if (BgaSourceResolver.RequiresTranscode(path))
                 {
-                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
+                    _status.Text = StudioLocale.T(
+                        "Converting " + Path.GetFileName(path) + "...",
+                        "正在转码 " + Path.GetFileName(path) + "...");
+                    _status.ForeColor = StudioDesignSystem.Muted;
+
+                    string resolved = null;
+                    string failure = null;
+                    Stopwatch clock = Stopwatch.StartNew();
+                    await Task.Run(() =>
                     {
-                        resolved = null;
+                        if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
+                        {
+                            resolved = null;
+                        }
+                    }).ConfigureAwait(true);
+
+                    if (IsDisposed || generation != _attachGeneration)
+                    {
+                        return;
                     }
-                }).ConfigureAwait(true);
+
+                    if (resolved == null)
+                    {
+                        _status.Text = failure ?? StudioLocale.T("conversion failed", "转码失败");
+                        _status.ForeColor = Color.Salmon;
+                        Logs.Write("BGA: transcode failed: {0} for {1}", failure, path);
+                        return;
+                    }
+
+                    converted = !string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase);
+                    Logs.Write(
+                        "BGA: transcoded {0} -> {1} in {2}ms",
+                        Path.GetFileName(path), resolved, clock.ElapsedMilliseconds);
+                    playable = resolved;
+                }
 
                 if (IsDisposed || generation != _attachGeneration)
                 {
                     return;
                 }
 
-                if (resolved == null)
+                string error;
+                if (!_preview.TryOpen(playable, out error))
                 {
-                    _status.Text = failure ?? StudioLocale.T("conversion failed", "转码失败");
+                    _status.Text = error;
                     _status.ForeColor = Color.Salmon;
-                    Logs.Write("BGA: transcode failed: {0} for {1}", failure, path);
+                    Logs.Write("BGA: open failed: {0} for {1}", error, playable);
                     return;
                 }
 
-                converted = !string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase);
-                Logs.Write(
-                    "BGA: transcoded {0} -> {1} in {2}ms",
-                    Path.GetFileName(path), resolved, clock.ElapsedMilliseconds);
-                playable = resolved;
+                _hasLoadedVideo = true;
+                _status.Text = converted
+                    ? _preview.StatusText + StudioLocale.T(" - converted", " - 已转码")
+                    : _preview.StatusText;
+                _status.ForeColor = StudioDesignSystem.Frost;
+                SyncNow();
             }
-
-            if (IsDisposed || generation != _attachGeneration)
+            catch (Exception ex)
             {
-                return;
+                Diagnostics.DiagnosticLog.Exception("bga.attach", ex);
+                if (!IsDisposed && generation == _attachGeneration)
+                {
+                    _status.Text = StudioLocale.T("load failed", "加载失败");
+                    _status.ForeColor = Color.Salmon;
+                }
             }
-
-            string error;
-            if (!_preview.TryOpen(playable, out error))
+            finally
             {
-                _status.Text = error;
-                _status.ForeColor = Color.Salmon;
-                Logs.Write("BGA: open failed: {0} for {1}", error, playable);
-                return;
+                if (ReferenceEquals(_attachCts, cts))
+                {
+                    _attachCts = null;
+                }
+                cts.Dispose();
             }
-
-            _hasLoadedVideo = true;
-            _status.Text = converted
-                ? _preview.StatusText + StudioLocale.T(" - converted", " - 已转码")
-                : _preview.StatusText;
-            _status.ForeColor = StudioDesignSystem.Frost;
-            SyncNow();
         }
 
         private void OnLanguageChanged(object sender, EventArgs e)
@@ -464,8 +555,16 @@ namespace DJMaxEditor.Video
             }
             if (InvokeRequired)
             {
-                try { BeginInvoke(new Action(() => OnLanguageChanged(sender, e))); }
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) OnLanguageChanged(sender, e);
+                    }));
+                }
                 catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             TabText = StudioLocale.T("BGA Preview", "BGA 预览");
@@ -488,8 +587,7 @@ namespace DJMaxEditor.Video
                 UnbindDocumentEvents();
                 _syncTimer.Stop();
                 _syncTimer.Dispose();
-                _titleFont.Dispose();
-                _utilityFont.Dispose();
+                // _titleFont and _utilityFont are owned by StudioDesignSystem's shared font cache.
             }
             base.Dispose(disposing);
         }

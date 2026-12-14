@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -23,6 +24,81 @@ namespace DJMaxEditor.UI
         private sealed class BoundIconBox
         {
             public StudioMenuIcon Icon;
+        }
+
+        private struct MenuIconCacheKey : IEquatable<MenuIconCacheKey>
+        {
+            public readonly StudioMenuIcon Icon;
+            public readonly int Width;
+            public readonly int Height;
+            public readonly bool Enabled;
+
+            public MenuIconCacheKey(StudioMenuIcon icon, int width, int height, bool enabled)
+            {
+                Icon = icon;
+                Width = width;
+                Height = height;
+                Enabled = enabled;
+            }
+
+            public bool Equals(MenuIconCacheKey other)
+            {
+                return Icon == other.Icon &&
+                    Width == other.Width &&
+                    Height == other.Height &&
+                    Enabled == other.Enabled;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is MenuIconCacheKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int hash = (int)Icon;
+                    hash = (hash * 397) ^ Width;
+                    hash = (hash * 397) ^ Height;
+                    hash = (hash * 397) ^ (Enabled ? 1 : 0);
+                    return hash;
+                }
+            }
+        }
+
+        private static readonly object MenuIconCacheLock = new object();
+        private static readonly Dictionary<MenuIconCacheKey, Bitmap> MenuIconBitmapCache =
+            new Dictionary<MenuIconCacheKey, Bitmap>();
+        private const int MaxCachedMenuIconBitmaps = 256;
+
+        internal static Bitmap GetCachedMenuIconBitmap(StudioMenuIcon icon, int width, int height, bool enabled)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                return null;
+            }
+            var key = new MenuIconCacheKey(icon, width, height, enabled);
+            lock (MenuIconCacheLock)
+            {
+                Bitmap cached;
+                if (MenuIconBitmapCache.TryGetValue(key, out cached))
+                {
+                    return cached;
+                }
+                if (MenuIconBitmapCache.Count >= MaxCachedMenuIconBitmaps)
+                {
+                    return null;
+                }
+                var bitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                bitmap.MakeTransparent();
+                using (Graphics g = Graphics.FromImage(bitmap))
+                {
+                    DrawMenuIcon(g, icon, new Rectangle(0, 0, width, height), enabled);
+                }
+                MenuIconBitmapCache[key] = bitmap;
+                return bitmap;
+            }
         }
 
         public static void BindMenuIcon(ToolStripItem item, StudioMenuIcon icon)
@@ -58,13 +134,32 @@ namespace DJMaxEditor.UI
         {
             try
             {
-                if (control != null && !control.IsDisposed)
+                if (control != null && !control.IsDisposed && control.IsHandleCreated)
                 {
-                    using (Graphics g = control.CreateGraphics())
+                    int deviceDpi = control.DeviceDpi;
+                    if (deviceDpi >= 72)
                     {
-                        if (g != null && g.DpiX >= 72f)
+                        return deviceDpi;
+                    }
+                }
+
+                // Query screen DPI directly via Win32 DC without forcing WinForms handle creation.
+                if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                {
+                    IntPtr hdc = GetDC(IntPtr.Zero);
+                    if (hdc != IntPtr.Zero)
+                    {
+                        try
                         {
-                            return (int)Math.Round(g.DpiX);
+                            int dpiX = GetDeviceCaps(hdc, LOGPIXELSX);
+                            if (dpiX >= 72)
+                            {
+                                return dpiX;
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseDC(IntPtr.Zero, hdc);
                         }
                     }
                 }
@@ -928,6 +1023,17 @@ namespace DJMaxEditor.UI
             return bitmap;
         }
 
+        private const int LOGPIXELSX = 88;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(
             IntPtr hwnd,
@@ -1034,7 +1140,17 @@ namespace DJMaxEditor.UI
             StudioMenuIcon boundIcon;
             if (StudioTheme.TryGetBoundMenuIcon(e.Item, out boundIcon))
             {
-                StudioTheme.DrawMenuIcon(e.Graphics, boundIcon, e.ImageRectangle, e.Item.Enabled);
+                Rectangle rect = e.ImageRectangle;
+                if (rect.Width > 0 && rect.Height > 0)
+                {
+                    Bitmap cached = StudioTheme.GetCachedMenuIconBitmap(boundIcon, rect.Width, rect.Height, e.Item.Enabled);
+                    if (cached != null)
+                    {
+                        e.Graphics.DrawImageUnscaled(cached, rect.X, rect.Y);
+                        return;
+                    }
+                    StudioTheme.DrawMenuIcon(e.Graphics, boundIcon, rect, e.Item.Enabled);
+                }
                 return;
             }
             base.OnRenderItemImage(e);

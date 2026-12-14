@@ -53,7 +53,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
         public void RenderTrackBackgroundAndGrid(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, int beatSize, int blockSize, int virtualMaxTick, Rectangle drawableZone, Rectangle? dirtyBounds = null)
         {
-            var phaseWatch = System.Diagnostics.Stopwatch.StartNew();
+            long phaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
 
             var trackRectangle = m_trackRectangle;
             var virtualTrackheight = VirtualTrackheight;
@@ -80,6 +80,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 g.FillRectangle(m_evenTrackBrush, rightMarginStart, fillY, fillRight - rightMarginStart, fillHeight);
             }
 
+            int prevTrackBottom = int.MinValue;
             foreach (var track in tracksList)
             {
                 int trackIndex = (int)track.Idx;
@@ -87,6 +88,16 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 if (trackY + virtualTrackheight <= fillY || trackY >= fillBottom)
                 {
                     continue;
+                }
+                if (prevTrackBottom != int.MinValue && trackY > prevTrackBottom)
+                {
+                    var sparseGap = Rectangle.Intersect(
+                        new Rectangle(drawableZone.X, prevTrackBottom, drawableZone.Width, trackY - prevTrackBottom),
+                        fillBounds);
+                    if (!sparseGap.IsEmpty)
+                    {
+                        g.FillRectangle(m_evenTrackBrush, sparseGap);
+                    }
                 }
                 trackRectangle.X = drawableZone.X;
                 trackRectangle.Y = trackY;
@@ -101,10 +112,11 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
                 if (viewableTrackRectangle.Top < minTrackTop) minTrackTop = viewableTrackRectangle.Top;
                 if (viewableTrackRectangle.Bottom > maxTrackBottom) maxTrackBottom = viewableTrackRectangle.Bottom;
+                prevTrackBottom = trackRectangle.Bottom;
 
                 Brush rowBrush = (trackIndex & 1) == 1 ? m_oddTrackBrush : m_evenTrackBrush;
                 g.FillRectangle(rowBrush, viewableTrackRectangle);
-                g.DrawLine(m_rowDividerPen, viewableTrackRectangle.Left, trackRectangle.Bottom - 1, viewableTrackRectangle.Right, trackRectangle.Bottom - 1);
+                g.DrawHorizontalBottomLine(m_rowDividerPen, viewableTrackRectangle.Left, viewableTrackRectangle.Right, trackRectangle.Bottom);
             }
 
             if (minTrackTop > fillY && minTrackTop < fillBottom)
@@ -145,13 +157,12 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 }
             }
 
-            phaseWatch.Stop();
-            DebugFillMs += phaseWatch.Elapsed.TotalMilliseconds;
+            DebugFillMs += (System.Diagnostics.Stopwatch.GetTimestamp() - phaseStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         }
 
         public void RenderTrackChrome(GraphicsWrapper g, TracksList tracksList, Rectangle bounds, Rectangle drawableZone, Rectangle? dirtyBounds = null)
         {
-            var phaseWatch = System.Diagnostics.Stopwatch.StartNew();
+            long phaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var trackRectangle = m_trackRectangle;
             var virtualTrackheight = VirtualTrackheight;
             Rectangle fillBounds = dirtyBounds ?? bounds;
@@ -191,8 +202,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 m_zonesRenderer.DrawZones(g, trackIndex, trackX, trackY, trackWidth, trackHeight, viewableTrackRectangle);
             }
 
-            phaseWatch.Stop();
-            DebugChromeMs += phaseWatch.Elapsed.TotalMilliseconds;
+            DebugChromeMs += (System.Diagnostics.Stopwatch.GetTimestamp() - phaseStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         }
 
         /// <summary>
@@ -348,7 +358,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             m_silencedOverlayBrush?.Dispose();
             m_gridColor?.Dispose();
             m_gridColorBeat?.Dispose();
-            m_infoFont?.Dispose();
+            // m_infoFont is owned by StudioDesignSystem's shared font cache.
             m_infoBrush?.Dispose();
         }
 

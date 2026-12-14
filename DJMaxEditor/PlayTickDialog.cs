@@ -346,6 +346,8 @@ namespace DJMaxEditor
             _jumpButton.Enabled = false;
         }
 
+        private const double MaxFormatMilliseconds = 359999999999.0; // 99999:59:59.999
+
         /// <summary>Formats wall-clock milliseconds as <c>mm:ss.fff</c> (or <c>hh:mm:ss.fff</c> at &gt;= 1 hour).</summary>
         public static string FormatTimeMs(double milliseconds)
         {
@@ -354,7 +356,8 @@ namespace DJMaxEditor
                 return "00:00.000";
             }
 
-            long totalMs = (long)Math.Round(milliseconds);
+            double clamped = Math.Min(milliseconds, MaxFormatMilliseconds);
+            long totalMs = (long)Math.Round(clamped);
             long ms = totalMs % 1000L;
             long totalSec = totalMs / 1000L;
             long sec = totalSec % 60L;
@@ -394,7 +397,12 @@ namespace DJMaxEditor
                 if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out double rawSec) &&
                     !double.IsNaN(rawSec) && !double.IsInfinity(rawSec) && rawSec >= 0.0)
                 {
-                    milliseconds = rawSec * 1000.0;
+                    double msVal = rawSec * 1000.0;
+                    if (double.IsNaN(msVal) || double.IsInfinity(msVal))
+                    {
+                        return false;
+                    }
+                    milliseconds = msVal;
                     return true;
                 }
                 return false;
@@ -408,7 +416,12 @@ namespace DJMaxEditor
                     double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double sec) &&
                     !double.IsNaN(sec) && !double.IsInfinity(sec) && sec >= 0.0)
                 {
-                    milliseconds = (min * 60.0 + sec) * 1000.0;
+                    double msVal = (min * 60.0 + sec) * 1000.0;
+                    if (double.IsNaN(msVal) || double.IsInfinity(msVal))
+                    {
+                        return false;
+                    }
+                    milliseconds = msVal;
                     return true;
                 }
                 return false;
@@ -427,14 +440,24 @@ namespace DJMaxEditor
                     int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int msPart) &&
                     msPart >= 0)
                 {
-                    milliseconds = (p0 * 60.0 + p1) * 1000.0 + msPart;
+                    double msVal = (p0 * 60.0 + p1) * 1000.0 + msPart;
+                    if (double.IsNaN(msVal) || double.IsInfinity(msVal))
+                    {
+                        return false;
+                    }
+                    milliseconds = msVal;
                     return true;
                 }
 
                 if (double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double secPart) &&
                     !double.IsNaN(secPart) && !double.IsInfinity(secPart) && secPart >= 0.0)
                 {
-                    milliseconds = (p0 * 3600.0 + p1 * 60.0 + secPart) * 1000.0;
+                    double msVal = (p0 * 3600.0 + p1 * 60.0 + secPart) * 1000.0;
+                    if (double.IsNaN(msVal) || double.IsInfinity(msVal))
+                    {
+                        return false;
+                    }
+                    milliseconds = msVal;
                     return true;
                 }
             }

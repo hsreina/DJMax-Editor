@@ -18,17 +18,20 @@ namespace DJMaxEditor.Files.Tech
 
     internal static class TechnikaNoteClassifier
     {
-        public static TechnikaNoteKind Classify(EventData source)
+        public static TechnikaNoteKind Classify(EventData source, bool isTechmaniaSource = false)
         {
             if (source == null || source.EventType != EventType.Note)
             {
                 return TechnikaNoteKind.Unknown;
             }
 
+            // TECHMANIA taps carry VirtualDuration == 0, while .pt taps carry Duration == 6 (36 vticks).
+            bool hasDuration = isTechmaniaSource ? source.VirtualDuration > 0 : source.Duration > 6;
+
             switch (source.Attribute)
             {
                 case 0:
-                    return source.Duration > 6
+                    return hasDuration
                         ? TechnikaNoteKind.Drag
                         : TechnikaNoteKind.Basic;
                 case 5:
@@ -36,11 +39,11 @@ namespace DJMaxEditor.Files.Tech
                 case 6:
                     return TechnikaNoteKind.ChainNode;
                 case 10:
-                    return source.Duration > 6
+                    return hasDuration
                         ? TechnikaNoteKind.RepeatHeadHold
                         : TechnikaNoteKind.RepeatHead;
                 case 11:
-                    return source.Duration > 6
+                    return hasDuration
                         ? TechnikaNoteKind.RepeatHold
                         : TechnikaNoteKind.Repeat;
                 case 12:

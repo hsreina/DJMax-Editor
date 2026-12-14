@@ -81,7 +81,11 @@ namespace DJMaxEditor.Diagnostics
                 {
                     string path = LogPath;
                     RotateIfOversized(path);
-                    File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                    using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                    using (var sw = new StreamWriter(fs, Encoding.UTF8))
+                    {
+                        sw.WriteLine(line);
+                    }
                 }
             }
             catch

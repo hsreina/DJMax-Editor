@@ -142,11 +142,6 @@ namespace DJMaxEditor
 
         private bool ToggleSelectionAtPos(int x1, int y1, int x2, int y2, bool singleFile, bool tootle, SpecialEventKind? selectionFilter)
         {
-            if (false == tootle)
-            {
-                m_selectedObjects.Clear();
-            }
-
             if (x1 > x2)
             {
                 int aux = x1;
@@ -163,19 +158,67 @@ namespace DJMaxEditor
             Rectangle r = new Rectangle(x1, y1, x2 - x1, y2 - y1);
             m_selectionRectangle = r;
 
+            List<EventData> nextSelection;
+            HashSet<EventData> nextSet = null;
+            if (tootle)
+            {
+                nextSelection = new List<EventData>(m_selectedObjects);
+                nextSet = new HashSet<EventData>(m_selectedObjects);
+            }
+            else
+            {
+                nextSelection = new List<EventData>();
+            }
+
             bool didSelect = false;
             foreach (EventData o in m_playerData.Tracks.Events)
             {
-                bool res = selectIfInside(o, r, selectionFilter);
-                didSelect |= res;
-                if (singleFile && res)
+                if (o == null)
                 {
-                    PublishSharedSelection();
-                    return didSelect;
+                    continue;
+                }
+                if (selectionFilter.HasValue && GetSpecialEventKind(o) != selectionFilter.Value)
+                {
+                    continue;
+                }
+
+                Rectangle eventRectangle = m_eventsRenderer.GetEventRectangle(o, (int)o.TrackId * EventsRenderer.VirtualTrackheight);
+                eventRectangle.Inflate(HitTolerance, HitTolerance);
+                if (!r.IntersectsWith(eventRectangle))
+                {
+                    continue;
+                }
+
+                didSelect = true;
+                if (tootle)
+                {
+                    if (nextSet.Remove(o))
+                    {
+                        nextSelection.Remove(o);
+                    }
+                    else
+                    {
+                        nextSet.Add(o);
+                        nextSelection.Add(o);
+                    }
+                }
+                else
+                {
+                    nextSelection.Add(o);
+                }
+
+                if (singleFile)
+                {
+                    break;
                 }
             }
 
-            PublishSharedSelection();
+            if (!SameSelection(nextSelection))
+            {
+                m_selectedObjects.Clear();
+                m_selectedObjects.AddRange(nextSelection);
+                PublishSharedSelection();
+            }
             return didSelect;
         }
 
@@ -195,7 +238,7 @@ namespace DJMaxEditor
             return null;
         }
 
-        public void Render(GraphicsWrapper g)
+        public void Render(GraphicsWrapper g, Rectangle? visibleBounds = null)
         {
             if (m_drag.Active && m_selectMode)
             {
@@ -203,10 +246,23 @@ namespace DJMaxEditor
                 g.DrawRectangle(Pens.LightBlue, m_selectionRectangle);
             }
 
-            var eventsRenderer = m_eventsRenderer;
-            foreach (EventData o in m_selectedObjects)
+            Rectangle cullRect = Rectangle.Empty;
+            bool cull = visibleBounds.HasValue;
+            if (cull)
             {
+                cullRect = visibleBounds.Value;
+                cullRect.Inflate(16, 16);
+            }
+
+            var eventsRenderer = m_eventsRenderer;
+            for (int i = 0; i < m_selectedObjects.Count; i++)
+            {
+                EventData o = m_selectedObjects[i];
                 Rectangle rec = eventsRenderer.GetEventRectangle(o, (int)o.TrackId * EventsRenderer.VirtualTrackheight);
+                if (cull && !rec.IntersectsWith(cullRect))
+                {
+                    continue;
+                }
                 g.FillRectangle(tbrush, rec);
                 g.DrawRectangle(selection_border, rec);
                 if (o.EventType == EventType.Note && o.VirtualDuration > 0)

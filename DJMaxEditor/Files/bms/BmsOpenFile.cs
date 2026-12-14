@@ -11,7 +11,8 @@ namespace DJMaxEditor.Files.bms
         {
             try
             {
-                playerData = BmsChartSerializer.Parse(BmsChartSerializer.Decode(File.ReadAllBytes(filename)));
+                playerData = BmsChartSerializer.Parse(
+                    BmsChartSerializer.Decode(SafeChartPath.ReadFileBytesBounded(filename)));
                 return true;
             }
             catch (ChartLoadException)

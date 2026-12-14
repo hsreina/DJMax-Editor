@@ -23,6 +23,7 @@ namespace DJMaxEditor.Controls.Editor
         private bool m_deviceSpace;
 
         private float m_m11, m_m12, m_m21, m_m22, m_dx, m_dy;
+        private readonly PointF[] m_destPointsScratch = new PointF[3];
 
         public void BeginDeviceSpace(Matrix transform)
         {
@@ -117,11 +118,11 @@ namespace DJMaxEditor.Controls.Editor
                 int destW = (int)Math.Round(destRect.Width * scaleX);
                 int destH = (int)Math.Round(destRect.Height * scaleY);
 
-                // Fast path for 1D stretched hold/drag stems (e.g., 2px or 4px vertical strip
-                // stretched horizontally across arbitrary durations): cache ONE 1xH vertical slice
+                // Fast path for 1D stretched hold/drag stems (e.g., 2px, 4px, or Cyclon's 6px vertical
+                // strip stretched horizontally across arbitrary durations): cache ONE 1xH vertical slice
                 // per zoom level instead of one bitmap per unique duration, eliminating cache
                 // misses and thrashing completely.
-                if (srcWidth >= 1f && srcWidth <= 4f && destW > 4 && destH > 0 &&
+                if (srcWidth >= 1f && srcWidth <= 8f && destW > 8 && destH > 0 &&
                     destH <= MaxCachedBitmapDimension &&
                     srcX >= 0f && srcY >= 0f && srcHeight >= 1f)
                 {
@@ -190,13 +191,10 @@ namespace DJMaxEditor.Controls.Editor
                 float h = destRect.Height * m_m22;
                 if (imageAttrs != null)
                 {
-                    PointF[] destPoints =
-                    {
-                        new PointF(x, y),
-                        new PointF(x + w, y),
-                        new PointF(x, y + h)
-                    };
-                    graphics.DrawImage(image, destPoints,
+                    m_destPointsScratch[0] = new PointF(x, y);
+                    m_destPointsScratch[1] = new PointF(x + w, y);
+                    m_destPointsScratch[2] = new PointF(x, y + h);
+                    graphics.DrawImage(image, m_destPointsScratch,
                         new RectangleF(srcX, srcY, srcWidth, srcHeight), srcUnit, imageAttrs);
                 }
                 else
@@ -497,6 +495,27 @@ namespace DJMaxEditor.Controls.Editor
             }
         }
 
+        public void DrawHorizontalBottomLine(Pen pen, int x1, int x2, int bottomY)
+        {
+            var graphics = m_graphics;
+            if (graphics == null || pen == null || x2 <= x1)
+            {
+                return;
+            }
+            if (m_deviceSpace)
+            {
+                int px1 = (int)Math.Round(MapX(x1, bottomY));
+                int px2 = (int)Math.Round(MapX(x2, bottomY));
+                int py = (int)Math.Round(MapY(x1, bottomY)) - 1;
+                if (px2 > px1)
+                {
+                    graphics.DrawLine(pen, px1, py, px2 - 1, py);
+                }
+                return;
+            }
+            graphics.DrawLine(pen, x1, bottomY - 1, x2 - 1, bottomY - 1);
+        }
+
         public void DrawLine(Pen pen, float x1, float y1, float x2, float y2)
         {
             var graphics = m_graphics;
@@ -552,11 +571,22 @@ namespace DJMaxEditor.Controls.Editor
             }
             if (m_deviceSpace)
             {
-                graphics.FillRectangle(brush,
-                    (int)Math.Round(MapX(x, y)),
-                    (int)Math.Round(MapY(x, y)),
-                    (int)Math.Round(width * m_m11),
-                    (int)Math.Round(height * m_m22));
+                if (width <= 0 || height <= 0)
+                {
+                    return;
+                }
+                int px1 = (int)Math.Round(MapX(x, y));
+                int py1 = (int)Math.Round(MapY(x, y));
+                int px2 = (int)Math.Round(MapX(x + width, y + height));
+                int py2 = (int)Math.Round(MapY(x + width, y + height));
+                int pw = px2 - px1;
+                int ph = py2 - py1;
+                if (pw <= 0 && m_m11 > 0f) pw = 1;
+                if (ph <= 0 && m_m22 > 0f) ph = 1;
+                if (pw > 0 && ph > 0)
+                {
+                    graphics.FillRectangle(brush, px1, py1, pw, ph);
+                }
                 return;
             }
             graphics.FillRectangle(brush, x, y, width, height);

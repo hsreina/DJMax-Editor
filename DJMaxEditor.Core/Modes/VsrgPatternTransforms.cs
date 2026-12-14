@@ -106,6 +106,48 @@ namespace DJMaxEditor.Modes
             return BuildTrackRemapBatch(events, trackMap);
         }
 
+        public static VsrgTransformBatch BuildMirror(
+            IEnumerable<EventData> events,
+            VsrgModeProfile profile)
+        {
+            if (events == null || profile == null) return VsrgTransformBatch.Empty;
+
+            int totalCols = profile.VisualColumnCount;
+            if (totalCols < 2) return VsrgTransformBatch.Empty;
+
+            var moves = new List<MoveEventsAction.EventMove>();
+            foreach (EventData ev in events)
+            {
+                if (ev == null || ev.EventType != EventType.Note) continue;
+                if (!profile.TryGetLaneByTrack(ev.TrackId, out VsrgLaneSpec srcLane)) continue;
+
+                int mirroredCol = totalCols - srcLane.ColumnStart - srcLane.ColumnSpan;
+                VsrgLaneSpec dstLane = FindLaneMatching(profile, srcLane.Role, mirroredCol, srcLane.ColumnSpan);
+                if (dstLane == null || dstLane.SourceTrackIdx == ev.TrackId) continue;
+
+                moves.Add(new MoveEventsAction.EventMove(
+                    ev, ev.TrackId, ev.VirtualTick, dstLane.SourceTrackIdx, ev.VirtualTick));
+            }
+
+            return moves.Count > 0
+                ? new VsrgTransformBatch(moves, Array.Empty<ResizeEventsAction.EventResize>())
+                : VsrgTransformBatch.Empty;
+        }
+
+        private static VsrgLaneSpec FindLaneMatching(VsrgModeProfile profile, VsrgLaneRole role, int colStart, int colSpan)
+        {
+            for (int i = 0; i < profile.Lanes.Count; i++)
+            {
+                VsrgLaneSpec lane = profile.Lanes[i];
+                if (lane.ColumnStart == colStart && lane.ColumnSpan == colSpan &&
+                    (lane.Role == role || (!lane.IsOverlay && role != VsrgLaneRole.FxTrigger && role != VsrgLaneRole.SideTrack)))
+                {
+                    return lane;
+                }
+            }
+            return null;
+        }
+
         public static VsrgTransformBatch BuildMirrorHalf(
             IEnumerable<EventData> events,
             VsrgModeProfile profile,
@@ -191,7 +233,8 @@ namespace DJMaxEditor.Modes
             int measure = virtualTicksPerMeasure > 0 ? virtualTicksPerMeasure : 192 * EventData.VirtualTickSize;
             int div = Math.Max(1, quantizeDivision);
             double step = Math.Max(1.0, measure / (double)div);
-            int minLnVirtual = Math.Max(profile.LongNoteMinDurationNativeTicks * EventData.VirtualTickSize, (int)Math.Round(step));
+            int minLnVirtual = Math.Min(ushort.MaxValue,
+                Math.Max(profile.LongNoteMinDurationNativeTicks * EventData.VirtualTickSize, (int)Math.Min(ushort.MaxValue, Math.Round(step))));
 
             var moves = new List<MoveEventsAction.EventMove>();
             var resizes = new List<ResizeEventsAction.EventResize>();
@@ -199,9 +242,10 @@ namespace DJMaxEditor.Modes
             foreach (EventData ev in events)
             {
                 if (ev == null) continue;
-                int snappedStart = Math.Max(0, (int)Math.Round(ev.VirtualTick / step * step));
-                // Avoid redundant double-rounding error:
-                snappedStart = Math.Max(0, (int)Math.Round(Math.Round(ev.VirtualTick / step) * step));
+                double snappedStartDouble = Math.Round(Math.Round(ev.VirtualTick / step) * step);
+                int snappedStart = (double.IsNaN(snappedStartDouble) || double.IsInfinity(snappedStartDouble))
+                    ? Math.Max(0, ev.VirtualTick)
+                    : (int)Math.Max(0.0, Math.Min(int.MaxValue, snappedStartDouble));
                 if (snappedStart != ev.VirtualTick)
                 {
                     moves.Add(new MoveEventsAction.EventMove(ev, ev.TrackId, ev.VirtualTick, ev.TrackId, snappedStart));
@@ -209,12 +253,16 @@ namespace DJMaxEditor.Modes
 
                 if (ev.EventType == EventType.Note && profile.IsLongNote(ev))
                 {
-                    int origEnd = ev.VirtualTick + ev.VirtualDuration;
-                    int snappedEnd = Math.Max(snappedStart + minLnVirtual, (int)Math.Round(Math.Round(origEnd / step) * step));
-                    int newDur = Math.Max(minLnVirtual, Math.Min(ushort.MaxValue, snappedEnd - snappedStart));
+                    long origEnd = (long)ev.VirtualTick + ev.VirtualDuration;
+                    double snappedEndDouble = Math.Round(Math.Round(origEnd / step) * step);
+                    long snappedEnd = (double.IsNaN(snappedEndDouble) || double.IsInfinity(snappedEndDouble))
+                        ? origEnd
+                        : (long)Math.Max((double)snappedStart + minLnVirtual, Math.Min(int.MaxValue, snappedEndDouble));
+                    long deltaDur = snappedEnd - snappedStart;
+                    ushort newDur = (ushort)Math.Max(minLnVirtual, Math.Min(ushort.MaxValue, deltaDur));
                     if (newDur != ev.VirtualDuration)
                     {
-                        resizes.Add(new ResizeEventsAction.EventResize(ev, ev.VirtualDuration, (ushort)newDur));
+                        resizes.Add(new ResizeEventsAction.EventResize(ev, ev.VirtualDuration, newDur));
                     }
                 }
             }
@@ -251,19 +299,24 @@ namespace DJMaxEditor.Modes
             for (int i = 0; i < list.Count; i++)
             {
                 EventData ev = list[i];
-                long scaledTick = anchorTick + (long)Math.Round((ev.VirtualTick - anchorTick) * scaleFactor);
-                if (scaledTick < 0) scaledTick = 0;
-                if (scaledTick > int.MaxValue) return VsrgTransformBatch.Empty;
-
-                if ((int)scaledTick != ev.VirtualTick)
+                double rawScaledTick = anchorTick + Math.Round((ev.VirtualTick - anchorTick) * scaleFactor);
+                if (double.IsNaN(rawScaledTick) || double.IsInfinity(rawScaledTick) || rawScaledTick > int.MaxValue)
                 {
-                    moves.Add(new MoveEventsAction.EventMove(ev, ev.TrackId, ev.VirtualTick, ev.TrackId, (int)scaledTick));
+                    return VsrgTransformBatch.Empty;
+                }
+                int scaledTick = rawScaledTick < 0.0 ? 0 : (int)rawScaledTick;
+
+                if (scaledTick != ev.VirtualTick)
+                {
+                    moves.Add(new MoveEventsAction.EventMove(ev, ev.TrackId, ev.VirtualTick, ev.TrackId, scaledTick));
                 }
 
                 if (ev.EventType == EventType.Note && profile.IsLongNote(ev))
                 {
-                    long scaledDur = (long)Math.Round(ev.VirtualDuration * scaleFactor);
-                    ushort clampedDur = (ushort)Math.Max(minLnVirtual, Math.Min(ushort.MaxValue, scaledDur));
+                    double rawScaledDur = Math.Round(ev.VirtualDuration * scaleFactor);
+                    ushort clampedDur = (double.IsNaN(rawScaledDur) || double.IsInfinity(rawScaledDur) || rawScaledDur >= ushort.MaxValue)
+                        ? ushort.MaxValue
+                        : (ushort)Math.Max(minLnVirtual, Math.Min(ushort.MaxValue, (long)rawScaledDur));
                     if (clampedDur != ev.VirtualDuration)
                     {
                         resizes.Add(new ResizeEventsAction.EventResize(ev, ev.VirtualDuration, clampedDur));
@@ -357,11 +410,11 @@ namespace DJMaxEditor.Modes
                     if (!profile.IsLongNote(ev)) continue;
 
                     EventData next = laneNotes[i + 1];
-                    int maxEnd = next.VirtualTick - gap;
-                    int curEnd = ev.VirtualTick + ev.VirtualDuration;
+                    long maxEnd = (long)next.VirtualTick - gap;
+                    long curEnd = (long)ev.VirtualTick + ev.VirtualDuration;
                     if (curEnd <= maxEnd) continue;
 
-                    int allowed = maxEnd - ev.VirtualTick;
+                    long allowed = maxEnd - ev.VirtualTick;
                     ushort newDur = allowed >= minLn
                         ? (ushort)Math.Min(ushort.MaxValue, allowed)
                         : DefaultTapVirtualDuration;

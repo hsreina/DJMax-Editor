@@ -13,7 +13,7 @@ def remux_in_place(path):
         tmp_path = tmp.name
     try:
         r = subprocess.run(
-            ['ffmpeg', '-v', 'error', '-i', 'file:' + abs_path, '-c', 'copy', '-y', tmp_path],
+            ['ffmpeg', '-v', 'error', '-i', 'file:' + abs_path, '-c', 'copy', '-y', 'file:' + tmp_path],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
         if r.returncode != 0:
             print(f"ERROR remuxing {path}: {r.stderr.strip()}")

@@ -573,6 +573,10 @@ namespace DJMaxEditor.Preview
 
         public void RefreshPlayback(bool synchronousBga)
         {
+            bool usesDirectRenderer = _projection != null &&
+                (_projection.Profile == GameplayPreviewProfile.Vsrg ||
+                 _projection.Profile == GameplayPreviewProfile.Cyclon);
+
             if (_projection == null || _document == null)
             {
                 _frame = null;
@@ -586,11 +590,14 @@ namespace DJMaxEditor.Preview
                     ? smoothNativeTick
                     : integerTick;
                 _exactNativeTick = exactTick;
-                _frame = _projection.CreateRenderableFrameExact(
-                    exactTick, integerTick, _scrollSpeed);
+                if (!usesDirectRenderer)
+                {
+                    _frame = _projection.CreateRenderableFrameExact(
+                        exactTick, integerTick, _scrollSpeed);
+                }
             }
             SyncBga(synchronousBga);
-            if (_backBufferInitialized && _projection != null && _frame != null)
+            if (_backBufferInitialized && _projection != null && (usesDirectRenderer || _frame != null))
             {
                 Rectangle viewport = ClientRectangle;
                 viewport.Inflate(-12, -12);
@@ -627,50 +634,71 @@ namespace DJMaxEditor.Preview
             var cts = new CancellationTokenSource();
             _bgaAttachCts = cts;
             CancellationToken token = cts.Token;
-            string playable = path;
 
-            if (BgaSourceResolver.RequiresTranscode(path))
+            try
             {
-                string resolved = null;
-                string failure = null;
-                await Task.Run(() =>
+                string playable = path;
+
+                if (BgaSourceResolver.RequiresTranscode(path))
                 {
-                    if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
+                    string resolved = null;
+                    string failure = null;
+                    await Task.Run(() =>
                     {
-                        resolved = null;
+                        if (!BgaSourceResolver.TryResolve(path, out resolved, out failure, token))
+                        {
+                            resolved = null;
+                        }
+                    }).ConfigureAwait(true);
+
+                    if (IsDisposed || Disposing || generation != _bgaAttachGeneration || token.IsCancellationRequested)
+                    {
+                        return false;
                     }
-                }).ConfigureAwait(true);
+
+                    if (resolved == null)
+                    {
+                        Logs.Write("BGA: transcode failed: {0} for {1}", failure, path);
+                        RaiseBgaChanged();
+                        return false;
+                    }
+
+                    playable = resolved;
+                }
 
                 if (IsDisposed || Disposing || generation != _bgaAttachGeneration || token.IsCancellationRequested)
                 {
                     return false;
                 }
 
-                if (resolved == null)
+                string error;
+                bool ok = _bga.TryOpen(playable, out error);
+                if (!ok)
                 {
-                    Logs.Write("BGA: transcode failed: {0} for {1}", failure, path);
-                    RaiseBgaChanged();
-                    return false;
+                    Logs.Write("BGA: open failed: {0} for {1}", error, playable);
                 }
-
-                playable = resolved;
+                SyncBga(synchronous: true);
+                Invalidate();
+                RaiseBgaChanged();
+                return ok;
             }
-
-            if (IsDisposed || Disposing || generation != _bgaAttachGeneration || token.IsCancellationRequested)
+            catch (Exception ex)
             {
+                Diagnostics.DiagnosticLog.Exception("preview.bga.load", ex);
+                if (!IsDisposed && !Disposing && generation == _bgaAttachGeneration)
+                {
+                    RaiseBgaChanged();
+                }
                 return false;
             }
-
-            string error;
-            bool ok = _bga.TryOpen(playable, out error);
-            if (!ok)
+            finally
             {
-                Logs.Write("BGA: open failed: {0} for {1}", error, playable);
+                if (ReferenceEquals(_bgaAttachCts, cts))
+                {
+                    _bgaAttachCts = null;
+                }
+                cts.Dispose();
             }
-            SyncBga(synchronous: true);
-            Invalidate();
-            RaiseBgaChanged();
-            return ok;
         }
 
         public void ClearBga()
@@ -697,7 +725,6 @@ namespace DJMaxEditor.Preview
                 catch (ObjectDisposedException)
                 {
                 }
-                cts.Dispose();
             }
         }
 
@@ -813,7 +840,10 @@ namespace DJMaxEditor.Preview
                 return;
             }
 
-            if (_projection == null || _frame == null)
+            bool usesDirectRenderer = _projection != null &&
+                (_projection.Profile == GameplayPreviewProfile.Vsrg ||
+                 _projection.Profile == GameplayPreviewProfile.Cyclon);
+            if (_projection == null || (!usesDirectRenderer && _frame == null))
             {
                 FillSolidVoid(graphics, clip);
                 graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1112,8 +1142,8 @@ namespace DJMaxEditor.Preview
 
         private void DrawEmptyState(Graphics graphics, Rectangle viewport)
         {
-            using (var title = StudioDesignSystem.DisplayFont(14f))
-            using (var body = StudioDesignSystem.BodyFont(9f))
+            Font title = StudioDesignSystem.DisplayFont(14f);
+            Font body = StudioDesignSystem.BodyFont(9f);
             using (var primary = new SolidBrush(StudioDesignSystem.Frost))
             using (var muted = new SolidBrush(StudioDesignSystem.Muted))
             {

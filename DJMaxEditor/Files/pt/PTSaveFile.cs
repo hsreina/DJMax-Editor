@@ -55,7 +55,9 @@ namespace DJMaxEditor.Files.pt
                 return false;
             }
 
-            byte version = playerData.Version;
+            // PTFF supports only v0 (1-byte instrument IDs) and v1 (2-byte instrument IDs).
+            // Charts imported from non-PT formats (e.g., EZFF version 7/8) normalize to PT v1.
+            byte version = playerData.Version == 0 ? (byte)0 : (byte)1;
 
             var writableInstruments = new List<InstrumentData>();
             if (playerData.Instruments != null)

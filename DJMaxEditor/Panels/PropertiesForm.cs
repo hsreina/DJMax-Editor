@@ -54,7 +54,16 @@ namespace DJMaxEditor
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(ApplyLocale));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocale();

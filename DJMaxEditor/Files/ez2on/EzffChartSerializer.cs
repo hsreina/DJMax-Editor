@@ -105,7 +105,7 @@ namespace DJMaxEditor.Files.Ez2On
                 {
                     return existing;
                 }
-                if (rawKsId == 0)
+                if (rawKsId == 0 || rawKsId == ushort.MaxValue)
                 {
                     return noneInstrument;
                 }
@@ -174,12 +174,17 @@ namespace DJMaxEditor.Files.Ez2On
                     pos += EventStride;
 
                     int safeRawTick = Math.Max(0, rawTick);
-                    int scaledTick = effectiveRes == 192
-                        ? safeRawTick
-                        : (int)Math.Round(safeRawTick * tickScale);
-                    if (scaledTick > PlayerData.MaxSafeTick)
+                    int scaledTick;
+                    if (effectiveRes == 192)
                     {
-                        scaledTick = PlayerData.MaxSafeTick;
+                        scaledTick = safeRawTick > PlayerData.MaxSafeTick ? PlayerData.MaxSafeTick : safeRawTick;
+                    }
+                    else
+                    {
+                        double scaled = Math.Round(safeRawTick * tickScale);
+                        scaledTick = (double.IsNaN(scaled) || double.IsInfinity(scaled) || scaled >= PlayerData.MaxSafeTick)
+                            ? PlayerData.MaxSafeTick
+                            : Math.Max(0, (int)scaled);
                     }
                     int vtick = scaledTick * EventData.VirtualTickSize;
 
@@ -314,17 +319,28 @@ namespace DJMaxEditor.Files.Ez2On
                 : 120f;
 
             uint maxTrackIdx = 0;
+            int droppedTracks = 0;
             foreach (TrackData tr in player.Tracks)
             {
-                if (tr != null && tr.Idx > maxTrackIdx) maxTrackIdx = tr.Idx;
+                if (tr != null)
+                {
+                    if (tr.Idx > maxTrackIdx) maxTrackIdx = tr.Idx;
+                    if (tr.Idx >= MaxTracks) droppedTracks++;
+                }
+            }
+            if (droppedTracks > 0)
+            {
+                Logs.Write("Warning: EZFF supports at most {0} tracks; {1} track(s) with index >= {0} will be omitted.", MaxTracks, droppedTracks);
             }
             int requestedTracks = meta != null && meta.OriginalTrackCount > 0 ? meta.OriginalTrackCount : 64;
-            ushort trackCount = (ushort)Math.Max(1, Math.Min(MaxTracks, Math.Max((int)maxTrackIdx + 1, requestedTracks)));
+            int clampedMaxIdx = maxTrackIdx >= MaxTracks ? MaxTracks - 1 : (int)maxTrackIdx;
+            ushort trackCount = (ushort)Math.Max(1, Math.Min(MaxTracks, Math.Max(clampedMaxIdx + 1, requestedTracks)));
 
             ushort? zeroMapped = meta != null ? meta.ZeroKeysoundMappedInsNum : null;
 
             // Build .ezi keysound map (editor InsNum -> EZFF ksId).
             var insToKsId = new Dictionary<ushort, ushort>();
+            var usedKsIds = new HashSet<ushort>();
             var eziRows = new SortedDictionary<int, KeyValuePair<int, string>>();
             foreach (InstrumentData inst in player.Instruments)
             {
@@ -333,6 +349,7 @@ namespace DJMaxEditor.Files.Ez2On
                     ? (ushort)0
                     : inst.InsNum;
                 insToKsId[inst.InsNum] = rawId;
+                usedKsIds.Add(rawId);
                 int flags = 0;
                 if (meta != null && meta.KeysoundFlags.TryGetValue(rawId, out int savedFlags))
                 {
@@ -342,6 +359,20 @@ namespace DJMaxEditor.Files.Ez2On
                     ? ("ks_" + rawId.ToString(CultureInfo.InvariantCulture) + ".wav")
                     : inst.Name;
                 eziRows[rawId] = new KeyValuePair<int, string>(flags, name);
+            }
+            // When .ezi claims ksId == 0 (e.g., "0 0 MR.wav"), silent/none notes must NOT
+            // serialize with ksId == 0 or they will trigger MR.wav on reload.
+            ushort silentKsId = 0;
+            if (usedKsIds.Contains(0))
+            {
+                for (int candidate = ushort.MaxValue; candidate >= 1; candidate--)
+                {
+                    if (!usedKsIds.Contains((ushort)candidate))
+                    {
+                        silentKsId = (ushort)candidate;
+                        break;
+                    }
+                }
             }
 
             var eziSb = new StringBuilder();
@@ -372,7 +403,7 @@ namespace DJMaxEditor.Files.Ez2On
             using (var ms = new MemoryStream())
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
-                // Header (146 bytes)
+                // Header (150 bytes)
                 bw.Write((byte)'E');
                 bw.Write((byte)'Z');
                 bw.Write((byte)'F');
@@ -380,10 +411,7 @@ namespace DJMaxEditor.Files.Ez2On
                 bw.Write((byte)0);
                 bw.Write((byte)8);
 
-                byte[] titleBytes = new byte[128];
-                byte[] encodedTitle = Encoding.UTF8.GetBytes(title);
-                Array.Copy(encodedTitle, 0, titleBytes, 0, Math.Min(127, encodedTitle.Length));
-                bw.Write(titleBytes);
+                bw.Write(EncodeFixedUtf8(title, 128));
 
                 bw.Write((ushort)192);
                 bw.Write(bpm);
@@ -410,7 +438,7 @@ namespace DJMaxEditor.Files.Ez2On
                             {
                                 case EventType.Note:
                                 {
-                                    ushort ksId = 0;
+                                    ushort ksId = silentKsId;
                                     if (ev.Instrument != null && insToKsId.TryGetValue(ev.Instrument.InsNum, out ushort mapped))
                                     {
                                         ksId = mapped;
@@ -466,10 +494,7 @@ namespace DJMaxEditor.Files.Ez2On
                     bw.Write((byte)'T');
                     bw.Write((byte)'R');
 
-                    byte[] nameBytes = new byte[0x46];
-                    byte[] encName = Encoding.UTF8.GetBytes(tname);
-                    Array.Copy(encName, 0, nameBytes, 0, Math.Min(0x45, encName.Length));
-                    bw.Write(nameBytes);
+                    bw.Write(EncodeFixedUtf8(tname, 0x46));
 
                     bw.Write(serializedEvents.Count * EventStride);
                     for (int i = 0; i < serializedEvents.Count; i++)
@@ -620,6 +645,30 @@ namespace DJMaxEditor.Files.Ez2On
                 }
             }
             return ushort.MaxValue;
+        }
+
+        private static byte[] EncodeFixedUtf8(string value, int fieldBytes)
+        {
+            byte[] buf = new byte[fieldBytes];
+            if (string.IsNullOrEmpty(value) || fieldBytes <= 1)
+            {
+                return buf;
+            }
+            int maxContentBytes = fieldBytes - 1;
+            int byteOffset = 0;
+            char[] chars = value.ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                int charLen = char.IsHighSurrogate(chars[i]) && i + 1 < chars.Length && char.IsLowSurrogate(chars[i + 1]) ? 2 : 1;
+                int encodedLen = Encoding.UTF8.GetByteCount(chars, i, charLen);
+                if (byteOffset + encodedLen > maxContentBytes)
+                {
+                    break;
+                }
+                byteOffset += Encoding.UTF8.GetBytes(chars, i, charLen, buf, byteOffset);
+                if (charLen == 2) i++;
+            }
+            return buf;
         }
 
         private static string ReadNullTerminatedUtf8(byte[] data, int offset, int maxLen)

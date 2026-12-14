@@ -25,10 +25,7 @@ namespace DJMaxEditor.UI
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                _perfFont?.Dispose();
-            }
+            // _perfFont is owned by StudioDesignSystem's shared font cache.
             base.Dispose(disposing);
         }
 

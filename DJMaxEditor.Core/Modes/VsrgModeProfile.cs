@@ -545,18 +545,39 @@ namespace DJMaxEditor.Modes
                 ? Math.Max(4, Math.Min(8, keyCountOverride.Value))
                 : Math.Max(4, Math.Min(8, detectedKeys));
 
-            // If user forced a larger keyCount than channels present, preserve existing tracks
-            // and keep visual column count aligned with keyCount.
-            int visualCols = Math.Max(keyCount, ordered.Count);
+            // Honor explicit keyCountOverride cleanly; when unset, show all ordered lanes (up to 16 for DP).
+            int visualCols = keyCountOverride.HasValue
+                ? keyCount
+                : Math.Max(keyCount, ordered.Count);
             bool eightKeySideLayout = visualCols == 8 &&
                 ordered.Count >= 2 &&
                 string.Equals(ordered[0].Key, "16", StringComparison.OrdinalIgnoreCase);
 
-            var lanes = new List<VsrgLaneSpec>(visualCols);
-            for (int i = 0; i < ordered.Count && i < visualCols; i++)
+            var usedTrackIds = new HashSet<uint>();
+            int mappedCount = Math.Min(ordered.Count, visualCols);
+            for (int i = 0; i < mappedCount; i++)
             {
-                string ch = ordered[i].Key;
-                uint tid = ordered[i].Value;
+                usedTrackIds.Add(ordered[i].Value);
+            }
+            uint nextPlaceholderTrack = 0;
+
+            var lanes = new List<VsrgLaneSpec>(visualCols);
+            for (int i = 0; i < visualCols; i++)
+            {
+                string ch;
+                uint tid;
+                if (i < mappedCount)
+                {
+                    ch = ordered[i].Key;
+                    tid = ordered[i].Value;
+                }
+                else
+                {
+                    ch = null;
+                    while (usedTrackIds.Contains(nextPlaceholderTrack)) nextPlaceholderTrack++;
+                    tid = nextPlaceholderTrack++;
+                    usedTrackIds.Add(tid);
+                }
                 VsrgLaneRole role = VsrgLaneRole.NormalKey;
                 string label = (i + 1).ToString();
                 double widthWeight = 1.0;
@@ -927,10 +948,28 @@ namespace DJMaxEditor.Modes
                 ? Math.Max(4, Math.Min(8, keyCountOverride.Value))
                 : Math.Max(4, Math.Min(8, noteTrackIds.Count == 0 ? 4 : noteTrackIds.Count));
 
+            var usedTrackIds = new HashSet<uint>();
+            int initialCount = Math.Min(keyCount, noteTrackIds.Count);
+            for (int i = 0; i < initialCount; i++)
+            {
+                usedTrackIds.Add(noteTrackIds[i]);
+            }
+            uint nextFreeTrack = 0;
+
             var lanes = new List<VsrgLaneSpec>(keyCount);
             for (int col = 0; col < keyCount; col++)
             {
-                uint tid = col < noteTrackIds.Count ? noteTrackIds[col] : (uint)col;
+                uint tid;
+                if (col < noteTrackIds.Count)
+                {
+                    tid = noteTrackIds[col];
+                }
+                else
+                {
+                    while (usedTrackIds.Contains(nextFreeTrack)) nextFreeTrack++;
+                    tid = nextFreeTrack++;
+                    usedTrackIds.Add(tid);
+                }
                 VsrgLaneRole role = (keyCount == 5 && col == 2)
                     ? VsrgLaneRole.CenterKey
                     : VsrgLaneRole.NormalKey;

@@ -100,8 +100,11 @@ namespace DJMaxEditor.Editor
         public void RestoreViewState(EditorViewState state)
         {
             if (state == null) return;
-            TrySetTimeZoom((float)state.PixelsPerTick);
+            // Horizontal (default 0.50) and Vertical (default 0.22) use independent
+            // zoom scales; preserve each surface's own zoom across surface switches
+            // (matching VerticalChartSurface.RestoreViewState).
             PlayheadVirtualTick = state.PlayheadVirtualTick;
+            _editor.Redraw();
         }
     }
 }

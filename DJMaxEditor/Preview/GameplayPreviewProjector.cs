@@ -248,6 +248,7 @@ namespace DJMaxEditor.Preview
         private readonly int _beatsPerScan;
         private readonly List<ProjectedGameplayNote> _notesList;
         private readonly bool _isSortedByPulse;
+        private readonly bool _isSortedByTick;
         private readonly int _maxExtendPulses;
         private readonly double _maxHitFlashLife;
 
@@ -299,7 +300,9 @@ namespace DJMaxEditor.Preview
             Diagnostics = new List<string>(diagnostics).AsReadOnly();
 
             bool sorted = true;
+            bool sortedByTick = true;
             int prevPulse = int.MinValue;
+            int prevTick = int.MinValue;
             int maxExtend = 0;
             double maxFlashLife = 0.0;
             for (int i = 0; i < _notesList.Count; i++)
@@ -310,6 +313,15 @@ namespace DJMaxEditor.Preview
                     sorted = false;
                 }
                 prevPulse = n.Pulse;
+
+                if (n.Source == null || n.Source.Tick < prevTick)
+                {
+                    sortedByTick = false;
+                }
+                else
+                {
+                    prevTick = n.Source.Tick;
+                }
 
                 if (GameplayPreviewNoteKinds.HasHoldTrail(n.Kind) && n.DurationPulse > maxExtend)
                 {
@@ -333,6 +345,7 @@ namespace DJMaxEditor.Preview
                 }
             }
             _isSortedByPulse = sorted;
+            _isSortedByTick = sortedByTick;
             _maxExtendPulses = maxExtend;
             _maxHitFlashLife = maxFlashLife;
         }
@@ -439,12 +452,19 @@ namespace DJMaxEditor.Preview
 
             int startIndex = 0;
             double maxHeadPulse = double.PositiveInfinity;
+            double maxHeadTick = double.PositiveInfinity;
             if (renderableOnly && isTechnika && _isSortedByPulse && totalNotes > 32)
             {
                 double minHeadPulse = ((currentIntScan - (hitFlashScans * _maxHitFlashLife)) * pulsesPerScan)
                     - _maxExtendPulses - 1.0;
                 maxHeadPulse = (currentIntScan + 2) * pulsesPerScan;
                 startIndex = LowerBoundByPulse(minHeadPulse);
+            }
+            else if (renderableOnly && !isTechnika && _isSortedByTick && totalNotes > 32)
+            {
+                double windowTicks = ticks * 2.0;
+                startIndex = LowerBoundByTick(exactTick - windowTicks);
+                maxHeadTick = exactTick + windowTicks;
             }
 
             for (int i = startIndex; i < totalNotes; i++)
@@ -520,6 +540,10 @@ namespace DJMaxEditor.Preview
                 else
                 {
                     double distance = topology.Source.Tick - exactTick;
+                    if (renderableOnly && topology.Source.Tick > maxHeadTick)
+                    {
+                        break;
+                    }
                     if (renderableOnly && Math.Abs(distance) > ticks * 2)
                     {
                         continue;
@@ -548,6 +572,25 @@ namespace DJMaxEditor.Preview
             {
                 int mid = low + ((high - low) >> 1);
                 if (_notesList[mid].Pulse < minPulse)
+                {
+                    low = mid + 1;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+            return low;
+        }
+
+        private int LowerBoundByTick(double minTick)
+        {
+            int low = 0;
+            int high = _notesList.Count;
+            while (low < high)
+            {
+                int mid = low + ((high - low) >> 1);
+                if (_notesList[mid].Source.Tick < minTick)
                 {
                     low = mid + 1;
                 }
@@ -1050,6 +1093,23 @@ namespace DJMaxEditor.Preview
             IList<ProjectedGameplayNote> notes,
             int ticksPerMeasure)
         {
+            if (notes == null || notes.Count == 0)
+            {
+                return;
+            }
+
+            // Build first-match lookup table by (lane, pulse) to avoid O(M * N) linear scans.
+            var firstByLanePulse = new Dictionary<long, ProjectedGameplayNote>(notes.Count);
+            for (int i = 0; i < notes.Count; i++)
+            {
+                ProjectedGameplayNote note = notes[i];
+                long key = ((long)note.Lane << 32) | (uint)note.Pulse;
+                if (!firstByLanePulse.ContainsKey(key))
+                {
+                    firstByLanePulse[key] = note;
+                }
+            }
+
             foreach (TrackData track in model.Tracks)
             {
                 if (track.Idx < 4 || track.Idx > 7) continue;
@@ -1058,9 +1118,9 @@ namespace DJMaxEditor.Preview
                 {
                     if (marker.EventType != EventType.Note) continue;
                     int pulse = TickToPulse(marker.Tick, ticksPerMeasure);
-                    ProjectedGameplayNote match = notes.FirstOrDefault(
-                        note => note.Lane == lane && note.Pulse == pulse);
-                    if (match != null)
+                    long key = ((long)lane << 32) | (uint)pulse;
+                    ProjectedGameplayNote match;
+                    if (firstByLanePulse.TryGetValue(key, out match))
                     {
                         match.EndOfScan = true;
                     }

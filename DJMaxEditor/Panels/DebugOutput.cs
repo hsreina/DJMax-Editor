@@ -8,9 +8,37 @@ namespace DJMaxEditor
     {
         private int _warningCount;
 
+        private const int MaxLogChars = 65536;
+        private const int TrimTargetChars = 32768;
+
         public void Log(string message) 
         {
-            DebugConsole.AppendText(message + "\n");
+            if (IsDisposed || DebugConsole == null || DebugConsole.IsDisposed)
+            {
+                return;
+            }
+            string text = (message ?? string.Empty) + "\n";
+            if (DebugConsole.TextLength + text.Length > MaxLogChars)
+            {
+                int removeLen = Math.Max(text.Length, DebugConsole.TextLength - TrimTargetChars);
+                if (removeLen > 0 && removeLen < DebugConsole.TextLength)
+                {
+                    int newlineIdx = DebugConsole.Text.IndexOf('\n', removeLen);
+                    if (newlineIdx >= 0 && newlineIdx + 1 < DebugConsole.TextLength)
+                    {
+                        removeLen = newlineIdx + 1;
+                    }
+                    DebugConsole.Select(0, removeLen);
+                    DebugConsole.ReadOnly = false;
+                    DebugConsole.SelectedText = string.Empty;
+                    DebugConsole.ReadOnly = true;
+                }
+                else
+                {
+                    DebugConsole.Clear();
+                }
+            }
+            DebugConsole.AppendText(text);
             DebugConsole.ScrollToCaret();
         }
 
@@ -52,7 +80,16 @@ namespace DJMaxEditor
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(ApplyLocale));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocale();

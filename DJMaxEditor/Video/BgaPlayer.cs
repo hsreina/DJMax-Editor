@@ -53,6 +53,7 @@ namespace DJMaxEditor.Video
 
         // Coalesced async seek request state (guarded by _handoffLock).
         private int _sourceGeneration;
+        private int _workerStateStale;
         private bool _hasPendingRequest;
         private TimeSpan _pendingPosition;
         private int _pendingMaxW;
@@ -327,9 +328,12 @@ namespace DJMaxEditor.Video
                 _pendingMaxH = maxHeight;
                 _pendingGeneration = _sourceGeneration;
                 _hasPendingRequest = true;
+                if (_workerSignal != null)
+                {
+                    try { _workerSignal.Set(); } catch (ObjectDisposedException) { }
+                }
             }
 
-            _workerSignal?.Set();
             return adopted;
         }
 
@@ -422,24 +426,27 @@ namespace DJMaxEditor.Video
                 try { signal.Set(); } catch (ObjectDisposedException) { }
             }
 
+            bool workerExited = true;
             if (worker != null && worker.IsAlive && worker != Thread.CurrentThread)
             {
-                worker.Join(1500);
+                workerExited = worker.Join(1500);
             }
 
-            lock (_sourceLock)
+            bool sourceLockTaken = false;
+            try
             {
-                if (_source != null)
+                Monitor.TryEnter(_sourceLock, workerExited ? Timeout.Infinite : 500, ref sourceLockTaken);
+                if (sourceLockTaken)
                 {
-                    _source.Close();
-                    if (_ownsSource)
-                    {
-                        _source.Dispose();
-                    }
-                    _source = null;
-                    _ownsSource = false;
+                    DisposeSourceAndWorkerResourcesLocked();
                 }
-                DisposeWorkerResourcesLocked();
+            }
+            finally
+            {
+                if (sourceLockTaken)
+                {
+                    Monitor.Exit(_sourceLock);
+                }
             }
 
             lock (_handoffLock)
@@ -448,13 +455,28 @@ namespace DJMaxEditor.Video
                 _readySlot = null;
                 _displaySlot?.Dispose();
                 _displaySlot = null;
-                if (_workerSignal != null)
+                if (workerExited && _workerSignal != null)
                 {
                     _workerSignal.Dispose();
                     _workerSignal = null;
                 }
                 _workerThread = null;
             }
+        }
+
+        private void DisposeSourceAndWorkerResourcesLocked()
+        {
+            if (_source != null)
+            {
+                try { _source.Close(); } catch { }
+                if (_ownsSource)
+                {
+                    try { _source.Dispose(); } catch { }
+                }
+                _source = null;
+                _ownsSource = false;
+            }
+            DisposeWorkerResourcesLocked();
         }
 
         private void EnsureWorkerStarted()
@@ -481,48 +503,88 @@ namespace DJMaxEditor.Video
 
         private void WorkerLoop()
         {
-            while (true)
+            try
             {
-                AutoResetEvent signal = _workerSignal;
-                if (signal == null)
-                {
-                    return;
-                }
-
-                try
-                {
-                    signal.WaitOne();
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-
                 while (true)
                 {
-                    TimeSpan targetPos;
-                    int maxW;
-                    int maxH;
-                    int gen;
-
+                    AutoResetEvent signal;
                     lock (_handoffLock)
                     {
                         if (_stopWorker || _disposed)
                         {
                             return;
                         }
-                        if (!_hasPendingRequest)
-                        {
-                            break;
-                        }
-                        targetPos = _pendingPosition;
-                        maxW = _pendingMaxW;
-                        maxH = _pendingMaxH;
-                        gen = _pendingGeneration;
-                        _hasPendingRequest = false;
+                        signal = _workerSignal;
+                    }
+                    if (signal == null)
+                    {
+                        return;
                     }
 
-                    DecodeOnWorker(targetPos, maxW, maxH, gen);
+                    try
+                    {
+                        signal.WaitOne();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+
+                    while (true)
+                    {
+                        TimeSpan targetPos;
+                        int maxW;
+                        int maxH;
+                        int gen;
+
+                        lock (_handoffLock)
+                        {
+                            if (_stopWorker || _disposed)
+                            {
+                                return;
+                            }
+                            if (!_hasPendingRequest)
+                            {
+                                break;
+                            }
+                            targetPos = _pendingPosition;
+                            maxW = _pendingMaxW;
+                            maxH = _pendingMaxH;
+                            gen = _pendingGeneration;
+                            _hasPendingRequest = false;
+                        }
+
+                        try
+                        {
+                            DecodeOnWorker(targetPos, maxW, maxH, gen);
+                        }
+                        catch (Exception ex)
+                        {
+                            Diagnostics.DiagnosticLog.Exception("bga.worker.decode", ex);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.DiagnosticLog.Exception("bga.worker.loop", ex);
+            }
+            finally
+            {
+                if (_disposed)
+                {
+                    lock (_sourceLock)
+                    {
+                        DisposeSourceAndWorkerResourcesLocked();
+                    }
+                    lock (_handoffLock)
+                    {
+                        if (_workerSignal != null)
+                        {
+                            try { _workerSignal.Dispose(); } catch { }
+                            _workerSignal = null;
+                        }
+                    }
                 }
             }
         }
@@ -557,6 +619,14 @@ namespace DJMaxEditor.Video
                 if (_disposed || source == null || !source.IsOpen || generation != Volatile.Read(ref _sourceGeneration))
                 {
                     return;
+                }
+
+                if (Interlocked.Exchange(ref _workerStateStale, 0) != 0)
+                {
+                    _workerLastTimestamp = TimeSpan.MinValue;
+                    _workerCoverStart = TimeSpan.MinValue;
+                    _workerLastMaxW = 0;
+                    _workerLastMaxH = 0;
                 }
 
                 bool sameBounds = MatchesOutputCap(maxW, maxH, _workerLastMaxW, _workerLastMaxH, source);
@@ -819,11 +889,13 @@ namespace DJMaxEditor.Video
                 return true;
             }
 
-            // Once playback passes the final video frame, hold the last frame without
+            // Once playback passes the video duration (or holds the final video frame past container
+            // duration even when trailing audio/padding leaves a gap), hold the last frame without
             // repeatedly waking the decoder on every 240Hz tick.
             if (source.Duration > TimeSpan.Zero &&
-                onScreen.Ticks >= source.Duration.Ticks - (spanTicks * 2) &&
-                position.Ticks >= source.Duration.Ticks - spanTicks)
+                position.Ticks >= source.Duration.Ticks - spanTicks &&
+                (onScreen.Ticks >= source.Duration.Ticks - (spanTicks * 2) ||
+                 (coverStart != TimeSpan.MinValue && position.Ticks >= source.Duration.Ticks && onScreen.Ticks >= coverStart.Ticks)))
             {
                 return true;
             }
@@ -851,6 +923,7 @@ namespace DJMaxEditor.Video
             _displayMaxW = 0;
             _displayMaxH = 0;
             _displayVersion++;
+            Interlocked.Exchange(ref _workerStateStale, 1);
             lock (_handoffLock)
             {
                 _hasReadyFrame = false;
@@ -888,14 +961,38 @@ namespace DJMaxEditor.Video
             {
                 Width = width;
                 Height = height;
-                Pixels = new int[width * height];
+                int pixelCount = checked(width * height);
+                int stride = checked(width * 4);
+                Pixels = new int[pixelCount];
                 _pin = GCHandle.Alloc(Pixels, GCHandleType.Pinned);
-                Bitmap = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, _pin.AddrOfPinnedObject());
+                try
+                {
+                    Bitmap = new Bitmap(width, height, stride, PixelFormat.Format32bppPArgb, _pin.AddrOfPinnedObject());
+                }
+                catch
+                {
+                    if (_pin.IsAllocated)
+                    {
+                        _pin.Free();
+                    }
+                    throw;
+                }
+            }
+
+            ~PArgbSlot()
+            {
+                Dispose(false);
             }
 
             public void Dispose()
             {
-                if (Bitmap != null)
+                Dispose(true);
+                GC.SuppressFinalize(this);
+            }
+
+            private void Dispose(bool disposing)
+            {
+                if (disposing && Bitmap != null)
                 {
                     Bitmap.Dispose();
                     Bitmap = null;

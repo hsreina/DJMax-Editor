@@ -8,6 +8,7 @@ class FmodLoadTest
 {
     static int Main(string[] args)
     {
+        Console.OutputEncoding = Encoding.UTF8;
         if (args == null || args.Length < 2)
         {
             Console.Error.WriteLine("Usage: FmodLoadTest.exe <audio_dir> <filelist_utf8.txt>");
@@ -46,6 +47,12 @@ class FmodLoadTest
         system.setSoftwareFormat(44100, SOUND_FORMAT.PCMFLOAT, 0, 0, DSP_RESAMPLER.LINEAR);
         ERRCHECK(system.init(256, INITFLAGS.NORMAL, (IntPtr)null));
 
+        string baseDirFull = Path.GetFullPath(dir);
+        if (!baseDirFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+        {
+            baseDirFull += Path.DirectorySeparatorChar;
+        }
+
         int fail = 0;
         foreach (var rawLine in files)
         {
@@ -55,7 +62,20 @@ class FmodLoadTest
                 continue;
             }
 
-            string path = Path.Combine(dir, f);
+            if (Path.IsPathRooted(f))
+            {
+                Console.Error.WriteLine("Skipping rooted path outside audio directory: " + f);
+                fail++;
+                continue;
+            }
+
+            string path = Path.GetFullPath(Path.Combine(baseDirFull, f));
+            if (!path.StartsWith(baseDirFull, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine("Skipping path escaping audio directory: " + f);
+                fail++;
+                continue;
+            }
             FMODEX.Sound sound = null;
             RESULT r = system.createSound(
                 path,
@@ -105,6 +125,7 @@ class FmodLoadTest
             }
         }
         system.update();
+        system.close();
         system.release();
         Console.WriteLine(fail == 0 ? "ALL OK" : fail + " FAILURES");
         return fail == 0 ? 0 : 1;

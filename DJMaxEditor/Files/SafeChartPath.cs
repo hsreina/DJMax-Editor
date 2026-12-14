@@ -15,6 +15,80 @@ namespace DJMaxEditor.Files
         private static readonly char[] InvalidPathChars = Path.GetInvalidPathChars();
         private static readonly string[] FallbackAudioExtensions = { ".ogg", ".wav", ".flac", ".mp3" };
         private static readonly string[] AudioSubfolderNames = { "audio", "sounds", "keysounds", "song" };
+        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        /// <summary>Upper bound for chart files read into memory (64 MB, safe for 32-bit x86).</summary>
+        public const int MaxChartFileBytes = 64 * 1024 * 1024;
+
+        /// <summary>
+        /// Reads a chart file up to <paramref name="maxBytes"/>, rejecting oversized files
+        /// before allocating managed arrays in the 32-bit process.
+        /// </summary>
+        public static byte[] ReadFileBytesBounded(string path, int maxBytes = MaxChartFileBytes)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("File path is empty.", nameof(path));
+            }
+
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                throw new FileNotFoundException("Chart file not found.", path);
+            }
+            if (info.Length > maxBytes)
+            {
+                throw new ChartLoadException(
+                    ChartLoadError.InvalidCount,
+                    $"File size ({info.Length:N0} bytes) exceeds the {maxBytes / (1024 * 1024)} MB chart safety limit.",
+                    0);
+            }
+
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (fs.Length > maxBytes)
+                {
+                    throw new ChartLoadException(
+                        ChartLoadError.InvalidCount,
+                        $"File size ({fs.Length:N0} bytes) exceeds the {maxBytes / (1024 * 1024)} MB chart safety limit.",
+                        0);
+                }
+
+                int expected = (int)fs.Length;
+                var ms = new MemoryStream(expected > 0 ? expected : 4096);
+                byte[] buffer = new byte[Math.Min(81920, Math.Max(4096, expected))];
+                int read;
+                while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (ms.Length + read > maxBytes)
+                    {
+                        throw new ChartLoadException(
+                            ChartLoadError.InvalidCount,
+                            $"File size exceeds the {maxBytes / (1024 * 1024)} MB chart safety limit.",
+                            0);
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) &&
+                string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            {
+                return full;
+            }
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
 
         /// <summary>
         /// Builds the ordered list of safe local directories to probe for a chart's
@@ -32,8 +106,7 @@ namespace DJMaxEditor.Files
                 if (string.IsNullOrWhiteSpace(path)) return;
                 try
                 {
-                    string full = Path.GetFullPath(path)
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    string full = NormalizeDirectoryPath(path);
                     if (seen.Add(full) && Directory.Exists(full))
                     {
                         result.Add(full);
@@ -62,9 +135,8 @@ namespace DJMaxEditor.Files
             //    structured song folder (e.g. songs\<song>\charts\ or <song>\chart\).
             try
             {
-                DirectoryInfo parent = Directory.GetParent(
-                    Path.GetFullPath(chartDirectory)
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                string normalizedChartDir = NormalizeDirectoryPath(chartDirectory);
+                DirectoryInfo parent = Directory.GetParent(normalizedChartDir);
                 if (parent != null && parent.Exists)
                 {
                     for (int i = 0; i < AudioSubfolderNames.Length; i++)
@@ -79,9 +151,7 @@ namespace DJMaxEditor.Files
                         if (++packCount >= 8) break;
                     }
 
-                    string dirName = Path.GetFileName(
-                        Path.GetFullPath(chartDirectory)
-                            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    string dirName = Path.GetFileName(normalizedChartDir);
                     if (string.Equals(dirName, "charts", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(dirName, "chart", StringComparison.OrdinalIgnoreCase))
                     {
@@ -221,7 +291,7 @@ namespace DJMaxEditor.Files
                 }
             }
 
-            if (candidateName.IndexOfAny(InvalidPathChars) >= 0)
+            if (candidateName.IndexOfAny(InvalidPathChars) >= 0 || ContainsReservedDeviceSegment(candidateName))
             {
                 return false;
             }
@@ -233,13 +303,19 @@ namespace DJMaxEditor.Files
                     return false;
                 }
 
-                string normalizedBase = Path.GetFullPath(baseDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                    + Path.DirectorySeparatorChar;
-                string combined = Path.GetFullPath(Path.Combine(baseDirectory, candidateName));
+                string normalizedBaseDir = NormalizeDirectoryPath(baseDirectory);
+                string normalizedBase = normalizedBaseDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                    ? normalizedBaseDir
+                    : normalizedBaseDir + Path.DirectorySeparatorChar;
+                string combined = Path.GetFullPath(Path.Combine(normalizedBaseDir, candidateName));
 
                 if (combined.Length <= normalizedBase.Length ||
                     !combined.StartsWith(normalizedBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (HasReparsePointInsideBase(normalizedBase, combined))
                 {
                     return false;
                 }
@@ -251,6 +327,55 @@ namespace DJMaxEditor.Files
             {
                 return false;
             }
+        }
+
+        private static bool ContainsReservedDeviceSegment(string relativePath)
+        {
+            string[] segments = relativePath.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string seg = segments[i].Trim().TrimEnd('.');
+                int dot = seg.IndexOf('.');
+                string stem = dot >= 0 ? seg.Substring(0, dot) : seg;
+                if (ReservedDeviceNames.Contains(stem))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasReparsePointInsideBase(string normalizedBaseWithSep, string combinedFullPath)
+        {
+            string relative = combinedFullPath.Substring(normalizedBaseWithSep.Length);
+            string[] segments = relative.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+            string current = normalizedBaseWithSep.TrimEnd(Path.DirectorySeparatorChar);
+            if (current.Length == 2 && current[1] == ':')
+            {
+                current += Path.DirectorySeparatorChar;
+            }
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                current = Path.Combine(current, segments[i]);
+                if (File.Exists(current) || Directory.Exists(current))
+                {
+                    FileAttributes attrs = File.GetAttributes(current);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return false;
         }
     }
 }

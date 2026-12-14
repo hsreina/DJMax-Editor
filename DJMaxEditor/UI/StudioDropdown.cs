@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
+using DJMaxEditor.Controls.Editor;
 
 namespace DJMaxEditor.UI
 {
@@ -35,6 +36,8 @@ namespace DJMaxEditor.UI
         private int _updateCount;
         private bool _completing;
         private bool _suggesting;
+        private bool _suppressAutoSuggest;
+        private string _lastEditorText = string.Empty;
         private int _highlightIndex = -1;
 
         public StudioDropdown()
@@ -124,7 +127,7 @@ namespace DJMaxEditor.UI
                     return Editor.Text;
                 }
                 return _selectedIndex >= 0 && _selectedIndex < _items.Count
-                    ? _items[_selectedIndex].ToString()
+                    ? (_items[_selectedIndex]?.ToString() ?? string.Empty)
                     : string.Empty;
             }
             set
@@ -136,7 +139,7 @@ namespace DJMaxEditor.UI
                 }
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    if (string.Equals(_items[i].ToString(), value, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(_items[i]?.ToString() ?? string.Empty, value, StringComparison.OrdinalIgnoreCase))
                     {
                         SelectedIndex = i;
                         return;
@@ -317,6 +320,7 @@ namespace DJMaxEditor.UI
 
         private void EditorKeyDown(object sender, KeyEventArgs e)
         {
+            _suppressAutoSuggest = e.KeyCode == Keys.Back || e.KeyCode == Keys.Delete;
             if (e.Alt && e.KeyCode == Keys.Down)
             {
                 if (DroppedDown) { CloseDropdown(); } else { OpenDropdown(null); }
@@ -356,9 +360,26 @@ namespace DJMaxEditor.UI
 
         private void EditorTextChanged(object sender, EventArgs e)
         {
+            string currentText = Editor.Text ?? string.Empty;
+            bool textShrunk = currentText.Length < _lastEditorText.Length;
+            _lastEditorText = currentText;
+
+            bool suppress = _suppressAutoSuggest || textShrunk;
+            _suppressAutoSuggest = false;
+
             if (!_completing)
             {
-                ApplyAutoSuggest();
+                if (suppress)
+                {
+                    if (currentText.Length == 0)
+                    {
+                        CloseDropdown();
+                    }
+                }
+                else
+                {
+                    ApplyAutoSuggest();
+                }
             }
             OnTextChanged(e);
             Invalidate();
@@ -383,7 +404,7 @@ namespace DJMaxEditor.UI
             var matches = new List<int>();
             for (int i = 0; i < _items.Count; i++)
             {
-                string candidate = _items[i].ToString();
+                string candidate = _items[i]?.ToString() ?? string.Empty;
                 if (candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
                     matches.Add(i);
@@ -395,13 +416,14 @@ namespace DJMaxEditor.UI
                 return;
             }
 
-            string first = _items[matches[0]].ToString();
+            string first = _items[matches[0]]?.ToString() ?? string.Empty;
             if (first.Length > prefix.Length && !string.Equals(first, prefix, StringComparison.Ordinal))
             {
                 _completing = true;
                 try
                 {
                     Editor.Text = first;
+                    _lastEditorText = first;
                     Editor.Select(prefix.Length, first.Length - prefix.Length);
                 }
                 finally
@@ -466,7 +488,7 @@ namespace DJMaxEditor.UI
             if (!_editable)
             {
                 string label = _selectedIndex >= 0 && _selectedIndex < _items.Count
-                    ? _items[_selectedIndex].ToString()
+                    ? (_items[_selectedIndex]?.ToString() ?? string.Empty)
                     : string.Empty;
                 var textBounds = new Rectangle(4, 0, Width - ArrowWidth - 8, Height);
                 TextRenderer.DrawText(g, label, Font, textBounds, textColor,
@@ -521,7 +543,7 @@ namespace DJMaxEditor.UI
             for (int position = 0; position < count; position++)
             {
                 int index = filter[position];
-                string text = _items[index].ToString();
+                string text = _items[index]?.ToString() ?? string.Empty;
                 Size textSize = TextRenderer.MeasureText(
                     text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
                 width = Math.Max(width, textSize.Width + 28);
@@ -560,7 +582,7 @@ namespace DJMaxEditor.UI
             var labels = new List<StudioPopupListBox.Entry>(count);
             for (int i = 0; i < count; i++)
             {
-                string text = _items[i].ToString();
+                string text = _items[i]?.ToString() ?? string.Empty;
                 Size textSize = TextRenderer.MeasureText(
                     text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
                 width = Math.Max(width, textSize.Width + 40);
@@ -596,7 +618,8 @@ namespace DJMaxEditor.UI
                 AutoSize = true,
                 BackColor = StudioDesignSystem.Border,
                 Padding = new Padding(1),
-                Margin = Padding.Empty
+                Margin = Padding.Empty,
+                DropShadowEnabled = false
             };
             dropDown.Items.Add(host);
 
@@ -708,8 +731,9 @@ namespace DJMaxEditor.UI
             _completing = true;
             try
             {
-                string text = _items[index].ToString();
+                string text = _items[index]?.ToString() ?? string.Empty;
                 Editor.Text = text;
+                _lastEditorText = text;
                 Editor.Select(text.Length, 0);
                 SelectedIndex = index;
             }
@@ -937,12 +961,13 @@ namespace DJMaxEditor.UI
     }
 
     /// <summary>
-    /// Dark-themed owner-drawn scrollable popup list hosted inside a <see cref="ToolStripDropDown"/>
-    /// via <see cref="ToolStripControlHost"/>. Supports native vertical scrollbar, instant mouse-wheel
-    /// scrolling, hover highlight, separator rows, keyboard navigation, and active checkmark.
+    /// Dark-themed custom-painted scrollable popup list hosted inside a <see cref="ToolStripDropDown"/>
+    /// via <see cref="ToolStripControlHost"/>. Uses a non-modal dark <see cref="StudioScrollBar"/>
+    /// instead of a native Win32 <see cref="ListBox"/> scrollbar so dragging the thumb never enters
+    /// the modal <c>USER32!SBTrackLoop</c> or starves live playback rendering.
     /// Shared by <see cref="StudioDropdown"/> and the toolbar Note Skin picker.
     /// </summary>
-    internal sealed class StudioPopupListBox : ListBox
+    internal sealed class StudioPopupListBox : Control
     {
         internal sealed class Entry
         {
@@ -976,10 +1001,33 @@ namespace DJMaxEditor.UI
         }
 
         private const int RowHeight = 24;
+        private const int ScrollBarWidth = 12;
+
+        private readonly List<Entry> _entries = new List<Entry>();
+        private readonly StudioScrollBar _scrollBar;
+        private readonly DibBackBuffer _backBuffer = new DibBackBuffer();
+        private readonly SolidBrush _deckBrush = new SolidBrush(StudioDesignSystem.Deck);
+        private readonly SolidBrush _hoverBrush = new SolidBrush(StudioDesignSystem.Hover);
+        private readonly SolidBrush _activeBrush = new SolidBrush(Color.FromArgb(255, 28, 38, 56));
+        private readonly Pen _separatorPen = new Pen(StudioDesignSystem.Border);
+        private readonly Pen _checkPen = new Pen(StudioDesignSystem.PulseCyan, 1.8f);
+
         private int _activeIndex = -1;
         private int _hoverIndex = -1;
+        private int _scrollOffsetPx;
+        private bool _syncingScrollBar;
         private bool _mouseDownOnClient;
         private ToolStripDropDown _wheelDropDown;
+
+        private bool _bufValid;
+        private int _bufWidth;
+        private int _bufHeight;
+        private int _bufScrollOffsetPx;
+        private int _bufHoverIndex = -1;
+        private int _bufActiveIndex = -1;
+        private int _entriesVersion;
+        private int _bufEntriesVersion = -1;
+        private long _lastPaintTicks;
 
         private sealed class PopupWheelMessageFilter : IMessageFilter
         {
@@ -1058,24 +1106,49 @@ namespace DJMaxEditor.UI
             if (disposing)
             {
                 PopupWheelMessageFilter.Unregister(this);
+                _scrollBar.ValueChanged -= ScrollBar_ValueChanged;
+                _backBuffer.Dispose();
+                _deckBrush.Dispose();
+                _hoverBrush.Dispose();
+                _activeBrush.Dispose();
+                _separatorPen.Dispose();
+                _checkPen.Dispose();
             }
             base.Dispose(disposing);
         }
 
         public StudioPopupListBox()
         {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
+                true);
             BackColor = StudioDesignSystem.Deck;
             ForeColor = StudioDesignSystem.Frost;
-            BorderStyle = BorderStyle.None;
-            DrawMode = DrawMode.OwnerDrawFixed;
-            ItemHeight = RowHeight;
-            IntegralHeight = false;
-            DoubleBuffered = true;
             TabStop = true;
+
+            _scrollBar = new StudioScrollBar
+            {
+                Orientation = Orientation.Vertical,
+                Dock = DockStyle.Right,
+                Width = ScrollBarWidth,
+                SmallChange = RowHeight,
+                Visible = false
+            };
+            _scrollBar.ValueChanged += ScrollBar_ValueChanged;
+            Controls.Add(_scrollBar);
         }
 
         public event EventHandler<EntryEventArgs> EntryActivated;
         public event EventHandler CancelRequested;
+
+        public int ItemCount => _entries.Count;
+
+        public int ScrollOffsetPx => _scrollOffsetPx;
+
+        internal StudioScrollBar VerticalScrollBar => _scrollBar;
 
         public int ActiveIndex
         {
@@ -1090,44 +1163,41 @@ namespace DJMaxEditor.UI
             }
         }
 
+        private int ContentWidth => Math.Max(0, ClientSize.Width - (_scrollBar.Visible ? _scrollBar.Width : 0));
+
+        private int MaxScrollPx => Math.Max(0, _entries.Count * RowHeight - Math.Max(1, ClientSize.Height));
+
         public int ComputeHeight(int maxVisibleRows)
         {
-            int rows = Math.Max(1, Math.Min(Items.Count, Math.Max(1, maxVisibleRows)));
+            int rows = Math.Max(1, Math.Min(_entries.Count, Math.Max(1, maxVisibleRows)));
             return rows * RowHeight + 2;
         }
 
         public void SetEntries(IList<Entry> entries, int activeIndex)
         {
-            BeginUpdate();
-            try
+            _entries.Clear();
+            if (entries != null)
             {
-                Items.Clear();
-                if (entries != null)
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    for (int i = 0; i < entries.Count; i++)
-                    {
-                        Items.Add(entries[i]);
-                    }
-                }
-                _activeIndex = activeIndex;
-                _hoverIndex = activeIndex;
-                if (activeIndex >= 0 && activeIndex < Items.Count)
-                {
-                    SelectedIndex = activeIndex;
+                    _entries.Add(entries[i]);
                 }
             }
-            finally
-            {
-                EndUpdate();
-            }
+            _activeIndex = activeIndex;
+            _hoverIndex = activeIndex;
+            _scrollOffsetPx = 0;
+            _entriesVersion++;
+            _bufValid = false;
+            UpdateScrollBarMetrics();
+            Invalidate();
         }
 
         public void SetActiveByTag(object tag, Func<object, object, bool> equals)
         {
             int found = -1;
-            for (int i = 0; i < Items.Count; i++)
+            for (int i = 0; i < _entries.Count; i++)
             {
-                var entry = Items[i] as Entry;
+                Entry entry = _entries[i];
                 if (entry != null && !entry.IsSeparator && equals(entry.Tag, tag))
                 {
                     found = i;
@@ -1135,51 +1205,182 @@ namespace DJMaxEditor.UI
                 }
             }
             ActiveIndex = found;
-            if (found >= 0 && found < Items.Count)
-            {
-                SelectedIndex = found;
-            }
         }
 
         public void ScrollActiveIntoView()
         {
-            if (Items.Count == 0) return;
-            int target = _activeIndex >= 0 && _activeIndex < Items.Count ? _activeIndex : 0;
+            if (_entries.Count == 0) return;
+            int target = _activeIndex >= 0 && _activeIndex < _entries.Count ? _activeIndex : 0;
             int visible = Math.Max(1, ClientSize.Height / RowHeight);
-            int maxTop = Math.Max(0, Items.Count - visible);
-            TopIndex = Math.Max(0, Math.Min(maxTop, target - visible / 3));
+            int targetTopRow = Math.Max(0, target - visible / 3);
+            UpdateScrollBarMetrics();
+            SetScrollOffsetPx(targetTopRow * RowHeight);
             _hoverIndex = target;
             Invalidate();
         }
 
         public void ScrollByWheelDelta(int delta)
         {
-            if (Items.Count == 0 || delta == 0)
+            if (_entries.Count == 0 || delta == 0)
             {
                 return;
             }
-            int visible = Math.Max(1, ClientSize.Height / RowHeight);
-            int maxTop = Math.Max(0, Items.Count - visible);
-            if (maxTop <= 0)
+            int maxScroll = MaxScrollPx;
+            if (maxScroll <= 0)
             {
                 return;
             }
             int notches = Math.Max(1, Math.Abs(delta) / 120);
             int lines = Math.Max(1, SystemInformation.MouseWheelScrollLines) * notches;
-            int step = delta > 0 ? -lines : lines;
-            int nextTop = Math.Max(0, Math.Min(maxTop, TopIndex + step));
-            if (nextTop != TopIndex)
+            int stepPx = (delta > 0 ? -lines : lines) * RowHeight;
+            if (SetScrollOffsetPx(_scrollOffsetPx + stepPx))
             {
-                TopIndex = nextTop;
-                if (IsHandleCreated)
+                RefreshHoverFromCursor();
+            }
+        }
+
+        private void ScrollBar_ValueChanged(object sender, EventArgs e)
+        {
+            if (_syncingScrollBar)
+            {
+                return;
+            }
+            int clamped = Math.Max(0, Math.Min(MaxScrollPx, _scrollBar.Value));
+            if (clamped != _scrollOffsetPx)
+            {
+                _scrollOffsetPx = clamped;
+                RefreshHoverFromCursor();
+                Invalidate(new Rectangle(0, 0, ContentWidth, ClientSize.Height));
+                if (_scrollBar.IsDragging && IsHandleCreated && !IsDisposed)
                 {
-                    Point client = PointToClient(Cursor.Position);
-                    if (ClientRectangle.Contains(client))
+                    double sinceMs = _lastPaintTicks == 0
+                        ? double.MaxValue
+                        : (Stopwatch.GetTimestamp() - _lastPaintTicks) * 1000.0 / Stopwatch.Frequency;
+                    if (sinceMs >= 6.0)
                     {
-                        UpdateHover(IndexFromPoint(client));
+                        _scrollBar.FlushIfStarved(6.0);
+                        Update();
                     }
                 }
             }
+        }
+
+        private void UpdateScrollBarMetrics()
+        {
+            int totalHeight = _entries.Count * RowHeight;
+            int viewportHeight = Math.Max(1, ClientSize.Height);
+            bool needBar = totalHeight > viewportHeight;
+
+            _syncingScrollBar = true;
+            try
+            {
+                if (_scrollBar.Visible != needBar)
+                {
+                    _scrollBar.Visible = needBar;
+                }
+                int maxScroll = Math.Max(0, totalHeight - viewportHeight);
+                if (_scrollOffsetPx > maxScroll)
+                {
+                    _scrollOffsetPx = maxScroll;
+                }
+                else if (_scrollOffsetPx < 0)
+                {
+                    _scrollOffsetPx = 0;
+                }
+
+                if (needBar)
+                {
+                    _scrollBar.Minimum = 0;
+                    _scrollBar.Maximum = totalHeight;
+                    _scrollBar.LargeChange = viewportHeight;
+                    _scrollBar.Enabled = true;
+                    _scrollBar.Value = _scrollOffsetPx;
+                }
+                else
+                {
+                    _scrollBar.Minimum = 0;
+                    _scrollBar.Maximum = viewportHeight;
+                    _scrollBar.LargeChange = viewportHeight;
+                    _scrollBar.Value = 0;
+                    _scrollBar.Enabled = false;
+                }
+            }
+            finally
+            {
+                _syncingScrollBar = false;
+            }
+        }
+
+        private bool SetScrollOffsetPx(int nextOffset)
+        {
+            int clamped = Math.Max(0, Math.Min(MaxScrollPx, nextOffset));
+            if (clamped == _scrollOffsetPx)
+            {
+                return false;
+            }
+            _scrollOffsetPx = clamped;
+            if (_scrollBar.Visible)
+            {
+                _syncingScrollBar = true;
+                try
+                {
+                    _scrollBar.Value = _scrollOffsetPx;
+                }
+                finally
+                {
+                    _syncingScrollBar = false;
+                }
+            }
+            Invalidate(new Rectangle(0, 0, ContentWidth, ClientSize.Height));
+            return true;
+        }
+
+        private void EnsureIndexVisible(int idx)
+        {
+            if (idx < 0 || idx >= _entries.Count)
+            {
+                return;
+            }
+            int itemTop = idx * RowHeight;
+            int itemBottom = itemTop + RowHeight;
+            if (itemTop < _scrollOffsetPx)
+            {
+                SetScrollOffsetPx(itemTop);
+            }
+            else if (itemBottom > _scrollOffsetPx + ClientSize.Height)
+            {
+                SetScrollOffsetPx(itemBottom - ClientSize.Height);
+            }
+        }
+
+        private void RefreshHoverFromCursor()
+        {
+            if (!IsHandleCreated)
+            {
+                return;
+            }
+            Point client = PointToClient(Cursor.Position);
+            if (client.X >= 0 && client.X < ContentWidth && client.Y >= 0 && client.Y < ClientSize.Height)
+            {
+                UpdateHover(IndexFromPoint(client));
+            }
+        }
+
+        private int IndexFromPoint(Point pt)
+        {
+            if (pt.X < 0 || pt.X >= ContentWidth || pt.Y < 0 || pt.Y >= ClientSize.Height)
+            {
+                return -1;
+            }
+            int idx = (pt.Y + _scrollOffsetPx) / RowHeight;
+            return idx >= 0 && idx < _entries.Count ? idx : -1;
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            UpdateScrollBarMetrics();
+            Invalidate();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -1206,7 +1407,8 @@ namespace DJMaxEditor.UI
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            _mouseDownOnClient = (e.Button == MouseButtons.Left) && ClientRectangle.Contains(e.Location);
+            _mouseDownOnClient = (e.Button == MouseButtons.Left) &&
+                e.X >= 0 && e.X < ContentWidth && e.Y >= 0 && e.Y < ClientSize.Height;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -1214,12 +1416,26 @@ namespace DJMaxEditor.UI
             base.OnMouseUp(e);
             bool allowActivate = _mouseDownOnClient;
             _mouseDownOnClient = false;
-            if (!allowActivate || e.Button != MouseButtons.Left || !ClientRectangle.Contains(e.Location))
+            if (!allowActivate || e.Button != MouseButtons.Left ||
+                e.X < 0 || e.X >= ContentWidth || e.Y < 0 || e.Y >= ClientSize.Height)
             {
                 return;
             }
             int idx = IndexFromPoint(e.Location);
             ActivateIndex(idx);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys code = keyData & Keys.KeyCode;
+            if (code == Keys.Up || code == Keys.Down ||
+                code == Keys.PageUp || code == Keys.PageDown ||
+                code == Keys.Home || code == Keys.End ||
+                code == Keys.Enter || code == Keys.Escape)
+            {
+                return true;
+            }
+            return base.IsInputKey(keyData);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1232,25 +1448,43 @@ namespace DJMaxEditor.UI
             }
             if (e.KeyCode == Keys.Enter)
             {
-                int idx = _hoverIndex >= 0 ? _hoverIndex : SelectedIndex;
+                int idx = _hoverIndex >= 0 ? _hoverIndex : _activeIndex;
                 ActivateIndex(idx);
                 e.Handled = true;
                 return;
             }
-            if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up)
+            if ((e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) && _entries.Count > 0)
             {
                 int dir = e.KeyCode == Keys.Down ? 1 : -1;
                 int idx = _hoverIndex >= 0 ? _hoverIndex : (_activeIndex >= 0 ? _activeIndex : 0);
-                for (int tries = 0; tries < Items.Count; tries++)
+                for (int tries = 0; tries < _entries.Count; tries++)
                 {
-                    idx = (idx + dir + Items.Count) % Items.Count;
-                    var entry = Items[idx] as Entry;
+                    idx = (idx + dir + _entries.Count) % _entries.Count;
+                    Entry entry = _entries[idx];
                     if (entry != null && !entry.IsSeparator)
                     {
-                        SelectedIndex = idx;
                         UpdateHover(idx);
+                        EnsureIndexVisible(idx);
                         break;
                     }
+                }
+                e.Handled = true;
+                return;
+            }
+            if ((e.KeyCode == Keys.PageDown || e.KeyCode == Keys.PageUp) && _entries.Count > 0)
+            {
+                int page = Math.Max(1, ClientSize.Height / RowHeight);
+                int dir = e.KeyCode == Keys.PageDown ? 1 : -1;
+                int start = _hoverIndex >= 0 ? _hoverIndex : (_activeIndex >= 0 ? _activeIndex : 0);
+                int idx = Math.Max(0, Math.Min(_entries.Count - 1, start + dir * page));
+                while (idx >= 0 && idx < _entries.Count && (_entries[idx] == null || _entries[idx].IsSeparator))
+                {
+                    idx += dir;
+                }
+                if (idx >= 0 && idx < _entries.Count)
+                {
+                    UpdateHover(idx);
+                    EnsureIndexVisible(idx);
                 }
                 e.Handled = true;
                 return;
@@ -1258,13 +1492,13 @@ namespace DJMaxEditor.UI
             base.OnKeyDown(e);
         }
 
-        private void ActivateIndex(int idx)
+        internal void ActivateIndex(int idx)
         {
-            if (idx < 0 || idx >= Items.Count)
+            if (idx < 0 || idx >= _entries.Count)
             {
                 return;
             }
-            var entry = Items[idx] as Entry;
+            Entry entry = _entries[idx];
             if (entry == null || entry.IsSeparator)
             {
                 return;
@@ -1275,11 +1509,11 @@ namespace DJMaxEditor.UI
 
         private void UpdateHover(int idx)
         {
-            if (idx < 0 || idx >= Items.Count)
+            if (idx < 0 || idx >= _entries.Count)
             {
                 idx = -1;
             }
-            else if (Items[idx] is Entry e && e.IsSeparator)
+            else if (_entries[idx] == null || _entries[idx].IsSeparator)
             {
                 idx = -1;
             }
@@ -1295,72 +1529,212 @@ namespace DJMaxEditor.UI
 
         private void InvalidateItem(int idx)
         {
-            if (idx >= 0 && idx < Items.Count && IsHandleCreated)
+            if (idx < 0 || idx >= _entries.Count || !IsHandleCreated)
             {
-                Rectangle rect = GetItemRectangle(idx);
-                if (!rect.IsEmpty)
+                return;
+            }
+            int y = idx * RowHeight - _scrollOffsetPx;
+            if (y + RowHeight <= 0 || y >= ClientSize.Height)
+            {
+                return;
+            }
+            Invalidate(new Rectangle(0, y, ContentWidth, RowHeight));
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            _bufValid = false;
+            Invalidate();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs pevent)
+        {
+            // Entire content surface is presented through _backBuffer (DibBackBuffer).
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            _lastPaintTicks = Stopwatch.GetTimestamp();
+            int contentW = ContentWidth;
+            int h = ClientSize.Height;
+            if (contentW <= 0 || h <= 0)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            Rectangle contentRect = new Rectangle(0, 0, contentW, h);
+            Rectangle clip = e.ClipRectangle.IsEmpty
+                ? contentRect
+                : Rectangle.Intersect(contentRect, e.ClipRectangle);
+            if (clip.IsEmpty)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            if (_backBuffer.EnsureSize(contentW, h))
+            {
+                Graphics bufG = _backBuffer.Graphics;
+                bool structuralMatch = _bufValid &&
+                    _bufWidth == contentW &&
+                    _bufHeight == h &&
+                    _bufEntriesVersion == _entriesVersion &&
+                    _bufActiveIndex == _activeIndex;
+
+                if (structuralMatch)
                 {
-                    Invalidate(rect);
+                    int deltaY = _scrollOffsetPx - _bufScrollOffsetPx;
+                    int prevHover = _bufHoverIndex;
+                    if (deltaY == 0)
+                    {
+                        if (prevHover != _hoverIndex)
+                        {
+                            _bufHoverIndex = _hoverIndex;
+                            RenderSingleRowIntoBuffer(bufG, contentW, h, prevHover);
+                            RenderSingleRowIntoBuffer(bufG, contentW, h, _hoverIndex);
+                        }
+                    }
+                    else if (Math.Abs(deltaY) < h / 2)
+                    {
+                        // Incremental vertical BitBlt: shift cached rows and redraw only the thin exposed band.
+                        Rectangle exposed = _backBuffer.ScrollVertical(deltaY);
+                        _bufScrollOffsetPx = _scrollOffsetPx;
+                        _bufHoverIndex = _hoverIndex;
+                        if (!exposed.IsEmpty)
+                        {
+                            RenderRowsBand(bufG, contentW, h, exposed);
+                        }
+                        if (prevHover != _hoverIndex)
+                        {
+                            RenderSingleRowIntoBuffer(bufG, contentW, h, prevHover);
+                            RenderSingleRowIntoBuffer(bufG, contentW, h, _hoverIndex);
+                        }
+                    }
+                    else
+                    {
+                        RenderRowsBand(bufG, contentW, h, contentRect);
+                        _bufScrollOffsetPx = _scrollOffsetPx;
+                        _bufHoverIndex = _hoverIndex;
+                    }
                 }
+                else
+                {
+                    RenderRowsBand(bufG, contentW, h, contentRect);
+                    _bufValid = true;
+                    _bufWidth = contentW;
+                    _bufHeight = h;
+                    _bufScrollOffsetPx = _scrollOffsetPx;
+                    _bufHoverIndex = _hoverIndex;
+                    _bufActiveIndex = _activeIndex;
+                    _bufEntriesVersion = _entriesVersion;
+                }
+
+                _backBuffer.Present(e.Graphics, clip);
+            }
+            else
+            {
+                RenderRowsBand(e.Graphics, contentW, h, clip);
+            }
+
+            base.OnPaint(e);
+        }
+
+        private void RenderSingleRowIntoBuffer(Graphics g, int contentW, int height, int index)
+        {
+            if (index < 0 || index >= _entries.Count)
+            {
+                return;
+            }
+            int y = index * RowHeight - _scrollOffsetPx;
+            if (y + RowHeight <= 0 || y >= height)
+            {
+                return;
+            }
+            Rectangle rowBand = Rectangle.Intersect(
+                new Rectangle(0, 0, contentW, height),
+                new Rectangle(0, y, contentW, RowHeight));
+            if (!rowBand.IsEmpty)
+            {
+                RenderRowsBand(g, contentW, height, rowBand);
             }
         }
 
-        protected override void OnDrawItem(DrawItemEventArgs e)
+        private void RenderRowsBand(Graphics g, int contentW, int height, Rectangle band)
         {
-            if (e.Index < 0 || e.Index >= Items.Count)
-            {
-                return;
-            }
-            var entry = Items[e.Index] as Entry;
-            if (entry == null)
+            if (band.Width <= 0 || band.Height <= 0)
             {
                 return;
             }
 
-            Rectangle bounds = e.Bounds;
-            if (entry.IsSeparator)
+            var prevClip = g.ClipBounds;
+            g.SetClip(band);
+            try
             {
-                using (var bg = new SolidBrush(StudioDesignSystem.Deck))
-                using (var pen = new Pen(StudioDesignSystem.Border))
+                g.FillRectangle(_deckBrush, band);
+                if (_entries.Count == 0)
                 {
-                    e.Graphics.FillRectangle(bg, bounds);
-                    int y = bounds.Top + bounds.Height / 2;
-                    e.Graphics.DrawLine(pen, bounds.Left + 8, y, bounds.Right - 8, y);
+                    return;
                 }
-                return;
-            }
 
-            bool isHovered = e.Index == _hoverIndex;
-            bool isActive = e.Index == _activeIndex;
-            Color fill = isHovered
-                ? StudioDesignSystem.Hover
-                : (isActive ? Color.FromArgb(255, 28, 38, 56) : StudioDesignSystem.Deck);
-            using (var bg = new SolidBrush(fill))
-            {
-                e.Graphics.FillRectangle(bg, bounds);
-            }
+                int clipTop = Math.Max(0, band.Top);
+                int clipBottom = Math.Min(height, band.Bottom);
+                int first = Math.Max(0, (clipTop + _scrollOffsetPx) / RowHeight);
+                int last = Math.Min(_entries.Count - 1, (Math.Max(clipTop, clipBottom - 1) + _scrollOffsetPx) / RowHeight);
 
-            if (isActive)
-            {
-                // Draw crisp cyan checkmark in the left gutter.
-                using (var pen = new Pen(StudioDesignSystem.PulseCyan, 1.8f))
+                for (int i = first; i <= last; i++)
                 {
-                    int cx = bounds.Left + 10;
-                    int cy = bounds.Top + bounds.Height / 2;
-                    e.Graphics.DrawLine(pen, cx - 3, cy, cx, cy + 3);
-                    e.Graphics.DrawLine(pen, cx, cy + 3, cx + 5, cy - 4);
+                    Entry entry = _entries[i];
+                    if (entry == null)
+                    {
+                        continue;
+                    }
+
+                    int y = i * RowHeight - _scrollOffsetPx;
+                    Rectangle bounds = new Rectangle(0, y, contentW, RowHeight);
+
+                    if (entry.IsSeparator)
+                    {
+                        int sepY = bounds.Top + bounds.Height / 2;
+                        g.DrawLine(_separatorPen, bounds.Left + 8, sepY, bounds.Right - 8, sepY);
+                        continue;
+                    }
+
+                    bool isHovered = i == _hoverIndex;
+                    bool isActive = i == _activeIndex;
+                    if (isHovered)
+                    {
+                        g.FillRectangle(_hoverBrush, bounds);
+                    }
+                    else if (isActive)
+                    {
+                        g.FillRectangle(_activeBrush, bounds);
+                    }
+
+                    if (isActive)
+                    {
+                        int cx = bounds.Left + 10;
+                        int cy = bounds.Top + bounds.Height / 2;
+                        g.DrawLine(_checkPen, cx - 3, cy, cx, cy + 3);
+                        g.DrawLine(_checkPen, cx, cy + 3, cx + 5, cy - 4);
+                    }
+
+                    Rectangle textRect = new Rectangle(bounds.Left + 24, bounds.Top, Math.Max(0, bounds.Width - 28), bounds.Height);
+                    Color fg = isActive ? Color.White : StudioDesignSystem.Frost;
+                    TextRenderer.DrawText(
+                        g,
+                        entry.Text,
+                        Font,
+                        textRect,
+                        fg,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
                 }
             }
-
-            Rectangle textRect = new Rectangle(bounds.Left + 24, bounds.Top, Math.Max(0, bounds.Width - 28), bounds.Height);
-            Color fg = isActive ? Color.White : StudioDesignSystem.Frost;
-            TextRenderer.DrawText(
-                e.Graphics,
-                entry.Text,
-                Font,
-                textRect,
-                fg,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            finally
+            {
+                g.ResetClip();
+            }
         }
     }
 }

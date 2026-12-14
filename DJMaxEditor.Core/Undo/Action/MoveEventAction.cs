@@ -19,11 +19,13 @@ namespace DJMaxEditor.Undo.Action
 
             m_playerData = playerData;
             m_eventsList = new List<EventData>(eventsList.Count);
+            var seen = new HashSet<EventData>();
             for (int i = 0; i < eventsList.Count; i++)
             {
-                if (eventsList[i] != null)
+                EventData candidate = eventsList[i];
+                if (candidate != null && seen.Add(candidate))
                 {
-                    m_eventsList.Add(eventsList[i]);
+                    m_eventsList.Add(candidate);
                 }
             }
 

@@ -11,7 +11,9 @@ from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTER = os.path.join(HERE, 'FmodLoadTest.exe')
-FAIL_RE = re.compile(r'^(.*?)\s+FAIL:')
+# Only match top-level result lines (starting with non-whitespace filename), never indented
+# diagnostic lines such as "   playSound FAIL: ...".
+FAIL_RE = re.compile(r'^(?P<file>[^\s].*?)\s+FAIL:')
 
 
 def scan(target):
@@ -38,8 +40,10 @@ def scan(target):
                 print(f'\n  ERROR running tester on {root} (exit={r.returncode}): {r.stderr.strip()}')
             for line in r.stdout.splitlines():
                 m = FAIL_RE.match(line)
-                if m and m.group(1).strip():
-                    failures[root].append(m.group(1).strip())
+                if m and m.group('file').strip():
+                    failures[root].append(m.group('file').strip())
+        except subprocess.TimeoutExpired:
+            print(f'\n  ERROR running tester on {root}: timed out after 600s')
         finally:
             if os.path.exists(listfile_path):
                 os.unlink(listfile_path)
@@ -57,7 +61,7 @@ def remux(path):
         tmp_path = tmp.name
     try:
         r = subprocess.run(
-            ['ffmpeg', '-v', 'error', '-i', 'file:' + abs_path, '-c', 'copy', '-y', tmp_path],
+            ['ffmpeg', '-v', 'error', '-i', 'file:' + abs_path, '-c', 'copy', '-y', 'file:' + tmp_path],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
         if r.returncode != 0:
             print(f'  ERROR remuxing {path}: {r.stderr.strip()}')
@@ -127,8 +131,12 @@ def main():
                 else:
                     for line in r.stdout.splitlines():
                         m = FAIL_RE.match(line)
-                        if m and m.group(1).strip():
-                            failed_verify.add(os.path.join(root, m.group(1).strip()))
+                        if m and m.group('file').strip():
+                            failed_verify.add(os.path.join(root, m.group('file').strip()))
+            except subprocess.TimeoutExpired:
+                print(f'  ERROR verifying {root}: timed out after 600s')
+                for name in files:
+                    failed_verify.add(os.path.join(root, name))
             finally:
                 if os.path.exists(listfile_path):
                     os.unlink(listfile_path)

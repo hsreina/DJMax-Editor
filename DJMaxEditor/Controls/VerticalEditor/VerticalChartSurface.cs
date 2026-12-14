@@ -40,8 +40,15 @@ namespace DJMaxEditor.Controls.VerticalEditor
         private readonly Button _mirrorButton;
         private readonly Button _toolsButton;
         private readonly ContextMenuStrip _toolsMenu;
+        private readonly ToolTip _topBarToolTip;
         private readonly Label _hintLabel;
         private readonly VerticalCanvasControl _canvas;
+        private readonly Timer _actionToastTimer;
+        private readonly SolidBrush _toastBgBrush = new SolidBrush(Color.FromArgb(238, 17, 25, 40));
+        private readonly SolidBrush _toastAccentBrush = new SolidBrush(StudioDesignSystem.PulseCyan);
+        private readonly SolidBrush _toastWarnBrush = new SolidBrush(Color.FromArgb(255, 245, 184, 65));
+        private readonly Pen _toastAccentPen = new Pen(StudioDesignSystem.PulseCyan, 1.5f);
+        private readonly Pen _toastWarnPen = new Pen(Color.FromArgb(255, 245, 184, 65), 1.5f);
 
         private readonly VerticalEditorLayout _layout = new VerticalEditorLayout();
         private readonly VerticalChartRenderer _renderer = new VerticalChartRenderer();
@@ -80,6 +87,13 @@ namespace DJMaxEditor.Controls.VerticalEditor
         private bool _waveformDirty = true;
         private bool _waveformBuilding;
         private int _waveformGeneration;
+
+        // Transient visual feedback toast & button pulse for MIRROR / TOOLS transforms.
+        private string _actionToastText;
+        private bool _actionToastIsWarning;
+        private double _actionToastExpiresAtMs;
+        private Button _pulsedButton;
+        private double _buttonPulseExpiresAtMs;
 
         // Interactive pointer gesture state.
         private enum DragKind
@@ -210,10 +224,21 @@ namespace DJMaxEditor.Controls.VerticalEditor
             StyleToggle(_waveToggleButton, _showWaveform);
 
             _mirrorButton = CreateCompactButton(StudioLocale.T("MIRROR", "镜像"));
-            _mirrorButton.Click += delegate { MirrorSelection(); };
+            _mirrorButton.Click += delegate { ApplyMirrorMenu(); };
+
+            _topBarToolTip = new ToolTip
+            {
+                AutoPopDelay = 8000,
+                InitialDelay = 350,
+                ReshowDelay = 150
+            };
+
+            _actionToastTimer = new Timer { Interval = 180 };
+            _actionToastTimer.Tick += ActionToastTimer_Tick;
 
             _toolsMenu = BuildToolsMenu();
             _toolsButton = CreateCompactButton(StudioLocale.T("TOOLS ▾", "工具 ▾"));
+            UpdateTopBarToolTips();
             StudioLocale.LanguageChanged += OnLocaleChanged;
             _toolsButton.Click += delegate
             {
@@ -307,21 +332,30 @@ namespace DJMaxEditor.Controls.VerticalEditor
             get { return _eventTheme; }
             set
             {
-                if (object.ReferenceEquals(_eventTheme, value)) return;
+                if (object.ReferenceEquals(_eventTheme, value) &&
+                    (_renderer.NoteSkin == null || RespectVEditorNoteSkinCache.IsAlive(_renderer.NoteSkin)))
+                {
+                    return;
+                }
                 _eventTheme = value;
-                if (value is RespectVNoteEventRenderer rvRenderer)
-                {
-                    _renderer.NoteSkin = rvRenderer.GetLoadedSkin();
-                }
-                else if (value is TrilogyThemeRenderer trilogyRenderer)
-                {
-                    _renderer.NoteSkin = trilogyRenderer.GetLoadedSkin();
-                }
-                else
-                {
-                    _renderer.NoteSkin = null;
-                }
+                RefreshRendererNoteSkin();
                 RequestRepaint();
+            }
+        }
+
+        private void RefreshRendererNoteSkin()
+        {
+            if (_eventTheme is RespectVNoteEventRenderer rvRenderer)
+            {
+                _renderer.NoteSkin = rvRenderer.GetLoadedSkin();
+            }
+            else if (_eventTheme is TrilogyThemeRenderer trilogyRenderer)
+            {
+                _renderer.NoteSkin = trilogyRenderer.GetLoadedSkin();
+            }
+            else
+            {
+                _renderer.NoteSkin = null;
             }
         }
 
@@ -622,8 +656,18 @@ namespace DJMaxEditor.Controls.VerticalEditor
         /// </summary>
         public bool MirrorSelection()
         {
-            if (_document == null || _profile == null || _document.Selection.Count == 0 ||
-                !_document.Capabilities.CanEdit)
+            if (_document == null || _profile == null)
+            {
+                return false;
+            }
+            if (!_document.Capabilities.CanEdit)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Read-only chart — mirror unavailable", "当前谱面为只读，无法执行镜像"),
+                    isWarning: true);
+                return false;
+            }
+            if (_document.Selection.Count == 0)
             {
                 return false;
             }
@@ -646,28 +690,46 @@ namespace DJMaxEditor.Controls.VerticalEditor
                     ev, ev.TrackId, ev.VirtualTick, dstLane.SourceTrackIdx, ev.VirtualTick));
             }
 
-            if (moves.Count == 0) return false;
+            if (moves.Count == 0)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Mirror: selected notes are already symmetric", "镜像：选中音符位于中轴或无可翻转轨道"),
+                    isWarning: true);
+                return false;
+            }
             bool ok = _document.Edits.MoveEventsExplicit(moves);
             if (ok)
             {
                 _indexDirty = true;
-                RequestRepaint();
+                _statsDirty = true;
+                ShowActionFeedback(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        StudioLocale.T("Mirrored {0} selected notes · Ctrl+Z to undo", "已镜像选中的 {0} 个音符 · Ctrl+Z 可撤销"),
+                        moves.Count),
+                    isWarning: false,
+                    pulseButton: _mirrorButton);
             }
             return ok;
         }
 
         public bool RotateSelectionLanes(int step, bool allowAllWhenEmpty = false)
         {
+            bool right = step > 0;
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildRotateLanes(targets, _profile, step));
+                targets => VsrgPatternTransforms.BuildRotateLanes(targets, _profile, step),
+                right ? StudioLocale.T("Rotated lanes right", "轨道已向右轮换") : StudioLocale.T("Rotated lanes left", "轨道已向左轮换"),
+                StudioLocale.T("Rotate lanes: no movable notes", "轨道轮换：没有可移动的音符"));
         }
 
         public bool MirrorHalfSelection(bool rightHalf, bool allowAllWhenEmpty = false)
         {
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildMirrorHalf(targets, _profile, rightHalf));
+                targets => VsrgPatternTransforms.BuildMirrorHalf(targets, _profile, rightHalf),
+                rightHalf ? StudioLocale.T("Mirrored right half", "已镜像右半区") : StudioLocale.T("Mirrored left half", "已镜像左半区"),
+                StudioLocale.T("Half mirror: no mirrorable notes in half-field", "半区镜像：该半区没有可翻转的音符"));
         }
 
         public bool ShuffleSelectionLanes(int? seed = null, bool allowAllWhenEmpty = false)
@@ -675,28 +737,40 @@ namespace DJMaxEditor.Controls.VerticalEditor
             int chosenSeed = seed ?? unchecked(Environment.TickCount ^ (_shuffleCounter++ * 265443576));
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildShuffleLanes(targets, _profile, chosenSeed));
+                targets => VsrgPatternTransforms.BuildShuffleLanes(targets, _profile, chosenSeed),
+                StudioLocale.T("Shuffled lanes", "已随机打乱轨道"),
+                StudioLocale.T("Shuffle lanes: no movable notes", "随机打乱：没有可打乱的音符"));
         }
 
         public bool QuantizeSelection(bool allowAllWhenEmpty = false)
         {
+            string gridLabel = "1/" + Math.Max(1, _quantizeDivision);
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildQuantize(targets, _profile, _quantizeDivision, VirtualTicksPerMeasure));
+                targets => VsrgPatternTransforms.BuildQuantize(targets, _profile, _quantizeDivision, VirtualTicksPerMeasure),
+                string.Format(CultureInfo.InvariantCulture, StudioLocale.T("Quantized to {0} grid", "已对齐到 {0} 网格"), gridLabel),
+                string.Format(CultureInfo.InvariantCulture, StudioLocale.T("Quantize: already aligned to {0} grid", "对齐网格：音符已在 {0} 网格上，无需改动"), gridLabel));
         }
 
         public bool TimeStretchSelection(double scaleFactor, bool allowAllWhenEmpty = false)
         {
+            string label = scaleFactor >= 1.0
+                ? StudioLocale.T("Stretched selection 2x", "已将选中音符拉伸 2x")
+                : StudioLocale.T("Compressed selection 0.5x", "已将选中音符压缩 0.5x");
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildTimeStretch(targets, _profile, scaleFactor));
+                targets => VsrgPatternTransforms.BuildTimeStretch(targets, _profile, scaleFactor),
+                label,
+                StudioLocale.T("Time stretch: select at least 2 notes", "时间缩放：请至少选中 2 个音符"));
         }
 
         public bool ConvertSelectionToTap(bool allowAllWhenEmpty = false)
         {
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildConvertToTap(targets, _profile));
+                targets => VsrgPatternTransforms.BuildConvertToTap(targets, _profile),
+                StudioLocale.T("Converted to Tap", "已转为单键"),
+                StudioLocale.T("Convert to Tap: no long notes in selection", "转为单键：选中项中没有长按音符"));
         }
 
         public bool ConvertSelectionToLongNote(bool allowAllWhenEmpty = false)
@@ -705,7 +779,9 @@ namespace DJMaxEditor.Controls.VerticalEditor
             int gap = Math.Max(EventData.VirtualTickSize, step / 2);
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildConvertToLongNote(targets, _profile, step, gap));
+                targets => VsrgPatternTransforms.BuildConvertToLongNote(targets, _profile, step, gap),
+                StudioLocale.T("Converted to LN", "已转为长按"),
+                StudioLocale.T("Convert to LN: no convertible tap notes", "转为长按：选中项中没有可转换的单键"));
         }
 
         public bool TrimLongNoteOverlaps(bool allowAllWhenEmpty = true)
@@ -714,7 +790,9 @@ namespace DJMaxEditor.Controls.VerticalEditor
             int gap = Math.Max(EventData.VirtualTickSize * 2, Math.Min(step / 2, EventData.VirtualTickSize * 6));
             return ApplyTransformBatch(
                 allowAllWhenEmpty,
-                targets => VsrgPatternTransforms.BuildTrimLongNoteOverlaps(targets, _profile, gap));
+                targets => VsrgPatternTransforms.BuildTrimLongNoteOverlaps(targets, _profile, gap),
+                StudioLocale.T("Trimmed overlapping LNs", "已裁剪重叠长按"),
+                StudioLocale.T("Trim LNs: no overlapping long notes found", "裁剪重叠长按：未发现重叠长按"));
         }
 
         public VsrgChartStats GetCurrentStats()
@@ -734,27 +812,65 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
         private bool ApplyTransformBatch(
             bool allowAllWhenEmpty,
-            Func<IEnumerable<EventData>, VsrgTransformBatch> builder)
+            Func<IEnumerable<EventData>, VsrgTransformBatch> builder,
+            string successTitle = null,
+            string noOpMessage = null)
         {
-            if (_document == null || _profile == null || !_document.Capabilities.CanEdit || builder == null)
+            if (_document == null || _profile == null || builder == null)
             {
+                return false;
+            }
+            if (!_document.Capabilities.CanEdit)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Read-only chart — transform unavailable", "当前谱面为只读，无法执行变换"),
+                    isWarning: true);
                 return false;
             }
 
             IEnumerable<EventData> targets = ResolveTransformTargets(allowAllWhenEmpty);
-            if (targets == null) return false;
+            if (targets == null)
+            {
+                if (!string.IsNullOrEmpty(noOpMessage))
+                {
+                    ShowActionFeedback(noOpMessage, isWarning: true);
+                }
+                return false;
+            }
 
             VsrgTransformBatch batch = builder(targets);
-            if (batch == null || !batch.HasChanges) return false;
+            if (batch == null || !batch.HasChanges)
+            {
+                if (!string.IsNullOrEmpty(noOpMessage))
+                {
+                    ShowActionFeedback(noOpMessage, isWarning: true);
+                }
+                return false;
+            }
 
             bool ok = _document.Edits.TransformEventsExplicit(batch.Moves, batch.Resizes);
             if (ok)
             {
                 _indexDirty = true;
                 _statsDirty = true;
-                UpdateHintText();
+                int affected = Math.Max(batch.Moves.Count, batch.Resizes.Count);
+                if (!string.IsNullOrEmpty(successTitle))
+                {
+                    ShowActionFeedback(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            StudioLocale.T("{0} ({1} notes) · Ctrl+Z to undo", "{0}（{1} 个音符）· Ctrl+Z 可撤销"),
+                            successTitle,
+                            affected),
+                        isWarning: false,
+                        pulseButton: _toolsButton);
+                }
+                else
+                {
+                    UpdateHintText();
+                    RequestRepaint();
+                }
                 NotifySelectionChanged();
-                RequestRepaint();
             }
             return ok;
         }
@@ -816,17 +932,29 @@ namespace DJMaxEditor.Controls.VerticalEditor
             AddMenuItem(menu, StudioLocale.T("Trim Overlapping LNs", "裁剪重叠长按"), false, delegate { TrimLongNoteOverlaps(allowAllWhenEmpty: true); });
         }
 
-        private void ApplyMirrorMenu()
+        internal bool ApplyMirrorMenu()
         {
             if (_document != null && _document.Selection.Count > 0)
             {
-                MirrorSelection();
-                return;
+                return MirrorSelection();
             }
-            // Mirror all playable notes when menu clicked with empty selection.
-            if (_document == null || _profile == null || !_document.Capabilities.CanEdit) return;
+            // Mirror all playable notes when triggered with empty selection.
+            if (_document == null || _profile == null) return false;
+            if (!_document.Capabilities.CanEdit)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Read-only chart — mirror unavailable", "当前谱面为只读，无法执行镜像"),
+                    isWarning: true);
+                return false;
+            }
             IEnumerable<EventData> all = ResolveTransformTargets(allowAllWhenEmpty: true);
-            if (all == null) return;
+            if (all == null)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Mirror: no playable notes in chart", "镜像：谱面中没有可游玩音符"),
+                    isWarning: true);
+                return false;
+            }
             var moves = new List<MoveEventsAction.EventMove>();
             int totalCols = _profile.VisualColumnCount;
             foreach (EventData ev in all)
@@ -837,12 +965,127 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 if (dstLane == null || dstLane.SourceTrackIdx == ev.TrackId) continue;
                 moves.Add(new MoveEventsAction.EventMove(ev, ev.TrackId, ev.VirtualTick, dstLane.SourceTrackIdx, ev.VirtualTick));
             }
-            if (moves.Count > 0 && _document.Edits.MoveEventsExplicit(moves))
+            if (moves.Count == 0)
+            {
+                ShowActionFeedback(
+                    StudioLocale.T("Mirror: no mirrorable notes found", "镜像：当前没有可翻转的音符"),
+                    isWarning: true);
+                return false;
+            }
+            if (_document.Edits.MoveEventsExplicit(moves))
             {
                 _indexDirty = true;
                 _statsDirty = true;
+                ShowActionFeedback(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        StudioLocale.T("Mirrored entire chart ({0} notes) · Click again or Ctrl+Z to revert", "已镜像整张谱面（{0} 个音符）· 再次点击或 Ctrl+Z 可还原"),
+                        moves.Count),
+                    isWarning: false,
+                    pulseButton: _mirrorButton);
+                return true;
+            }
+            return false;
+        }
+
+        internal string ActiveActionToastText
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(_actionToastText) &&
+                    _playbackClock.Elapsed.TotalMilliseconds < _actionToastExpiresAtMs)
+                {
+                    return _actionToastText;
+                }
+                return string.Empty;
+            }
+        }
+
+        private void ShowActionFeedback(string message, bool isWarning = false, Button pulseButton = null)
+        {
+            if (string.IsNullOrEmpty(message))
+            {
+                return;
+            }
+            double nowMs = _playbackClock.Elapsed.TotalMilliseconds;
+            _actionToastText = message;
+            _actionToastIsWarning = isWarning;
+            _actionToastExpiresAtMs = nowMs + 2800.0;
+
+            RestorePulsedButton();
+            if (pulseButton != null && !pulseButton.IsDisposed)
+            {
+                _pulsedButton = pulseButton;
+                _buttonPulseExpiresAtMs = nowMs + 700.0;
+                pulseButton.BackColor = StudioDesignSystem.Lift;
+                pulseButton.ForeColor = isWarning ? Color.FromArgb(255, 245, 184, 65) : StudioDesignSystem.PulseCyan;
+                pulseButton.FlatAppearance.BorderColor = pulseButton.ForeColor;
+            }
+
+            UpdateHintText();
+            if (!_actionToastTimer.Enabled)
+            {
+                _actionToastTimer.Start();
+            }
+            RequestRepaint();
+        }
+
+        private void RestorePulsedButton()
+        {
+            if (_pulsedButton != null && !_pulsedButton.IsDisposed)
+            {
+                _pulsedButton.BackColor = StudioDesignSystem.Deck;
+                _pulsedButton.ForeColor = StudioDesignSystem.Frost;
+                _pulsedButton.FlatAppearance.BorderColor = StudioDesignSystem.Border;
+            }
+            _pulsedButton = null;
+            _buttonPulseExpiresAtMs = 0.0;
+        }
+
+        private void ActionToastTimer_Tick(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                _actionToastTimer.Stop();
+                return;
+            }
+            double nowMs = _playbackClock.Elapsed.TotalMilliseconds;
+            if (_pulsedButton != null && nowMs >= _buttonPulseExpiresAtMs)
+            {
+                RestorePulsedButton();
+            }
+            if (nowMs >= _actionToastExpiresAtMs)
+            {
+                _actionToastText = null;
+                _actionToastExpiresAtMs = 0.0;
+                RestorePulsedButton();
+                _actionToastTimer.Stop();
                 UpdateHintText();
                 RequestRepaint();
+            }
+        }
+
+        private void UpdateTopBarToolTips()
+        {
+            if (_topBarToolTip == null)
+            {
+                return;
+            }
+            if (_mirrorButton != null && !_mirrorButton.IsDisposed)
+            {
+                _topBarToolTip.SetToolTip(
+                    _mirrorButton,
+                    StudioLocale.T(
+                        "Mirror selected playable notes horizontally (or entire chart when nothing is selected) [Ctrl+M]",
+                        "左右镜像翻转选中的可游玩音符（未选中时镜像整张谱面，支持 Ctrl+Z 撤销）[Ctrl+M]"));
+            }
+            if (_toolsButton != null && !_toolsButton.IsDisposed)
+            {
+                _topBarToolTip.SetToolTip(
+                    _toolsButton,
+                    StudioLocale.T(
+                        "Pattern transform tools (Mirror, Rotate, Shuffle, Quantize, Time Stretch, LN tools)",
+                        "谱面变换工具（镜像、轨道轮换、随机打乱、网格对齐、时间缩放、长按转换与裁剪）"));
             }
         }
 
@@ -896,6 +1139,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
             PopulateOverlayState();
             QueryVisibleEvents();
             _renderer.Render(graphics, _layout, _document, _visibleScratch, _overlay);
+            DrawActionToast(graphics, bounds);
         }
 
         private void OnLocaleChanged(object sender, EventArgs e)
@@ -903,7 +1147,16 @@ namespace DJMaxEditor.Controls.VerticalEditor
             if (IsDisposed) return;
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(ApplyLocale));
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
                 return;
             }
             ApplyLocale();
@@ -927,6 +1180,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
             _waveToggleButton.Text = StudioLocale.T("WAVE", "波形");
             _mirrorButton.Text = StudioLocale.T("MIRROR", "镜像");
             _toolsButton.Text = StudioLocale.T("TOOLS ▾", "工具 ▾");
+            UpdateTopBarToolTips();
             if (_toolsMenu != null && !_toolsMenu.IsDisposed)
             {
                 PopulateToolsMenuItems(_toolsMenu);
@@ -942,7 +1196,16 @@ namespace DJMaxEditor.Controls.VerticalEditor
             {
                 StudioLocale.LanguageChanged -= OnLocaleChanged;
                 UnsubscribeDocumentEvents();
+                _actionToastTimer.Stop();
+                _actionToastTimer.Tick -= ActionToastTimer_Tick;
+                _actionToastTimer.Dispose();
                 _toolsMenu?.Dispose();
+                _topBarToolTip?.Dispose();
+                _toastBgBrush.Dispose();
+                _toastAccentBrush.Dispose();
+                _toastWarnBrush.Dispose();
+                _toastAccentPen.Dispose();
+                _toastWarnPen.Dispose();
                 _backBuffer.Dispose();
                 _renderer.Dispose();
             }
@@ -1079,6 +1342,17 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
         private void UpdateHintText()
         {
+            string activeToast = ActiveActionToastText;
+            if (!string.IsNullOrEmpty(activeToast))
+            {
+                _hintLabel.ForeColor = _actionToastIsWarning
+                    ? Color.FromArgb(255, 245, 184, 65)
+                    : StudioDesignSystem.PulseCyan;
+                _hintLabel.Text = activeToast;
+                return;
+            }
+
+            _hintLabel.ForeColor = StudioDesignSystem.Muted;
             if (_profile == null)
             {
                 _hintLabel.Text = StudioLocale.T("NO DOCUMENT", "无打开谱面");
@@ -1232,12 +1506,21 @@ namespace DJMaxEditor.Controls.VerticalEditor
             _overlay.Waveform = _waveformSnapshot;
         }
 
+        private double _lastWaveformProbeMs = -1000.0;
+
         private void EnsureWaveformRequested()
         {
             if (!_showWaveform || !_waveformDirty || _waveformBuilding || _document?.Model == null)
             {
                 return;
             }
+            double nowMs = _playbackClock.Elapsed.TotalMilliseconds;
+            if (nowMs - _lastWaveformProbeMs < 250.0)
+            {
+                return;
+            }
+            _lastWaveformProbeMs = nowMs;
+
             IAudioPlayer audio = AudioPlayerProvider?.Invoke();
             if (audio == null)
             {
@@ -1319,11 +1602,23 @@ namespace DJMaxEditor.Controls.VerticalEditor
         // Canvas painting & pointer / keyboard editing interaction
         // -------------------------------------------------------------------------------
 
+        internal void FlushPendingPaint()
+        {
+            if (!IsDisposed && IsHandleCreated && _canvas != null && !_canvas.IsDisposed && _canvas.IsHandleCreated)
+            {
+                _canvas.Update();
+            }
+        }
+
         private void PaintCanvas(Graphics targetGraphics, Rectangle clientRect)
         {
             if (clientRect.Width <= 0 || clientRect.Height <= 0) return;
 
             double paintStartMs = _playbackClock.Elapsed.TotalMilliseconds;
+            if (_renderer.NoteSkin != null && !RespectVEditorNoteSkinCache.IsAlive(_renderer.NoteSkin))
+            {
+                RefreshRendererNoteSkin();
+            }
             EnsureIndexBuilt();
             EnsureWaveformRequested();
             _layout.Update(clientRect, _profile, _auxColumns);
@@ -1335,10 +1630,12 @@ namespace DJMaxEditor.Controls.VerticalEditor
             if (buf == null)
             {
                 _renderer.Render(targetGraphics, _layout, _document, _visibleScratch, _overlay);
+                DrawActionToast(targetGraphics, clientRect);
             }
             else
             {
                 _renderer.Render(buf, _layout, _document, _visibleScratch, _overlay);
+                DrawActionToast(buf, clientRect);
                 _backBuffer.Present(targetGraphics, clientRect);
             }
 
@@ -1347,6 +1644,51 @@ namespace DJMaxEditor.Controls.VerticalEditor
             DebugPaintMilliseconds = Math.Max(0.0, nowMs - paintStartMs);
             DebugLastPaintDeltaMs = DebugLastPaintAtMs > 0.0 ? Math.Max(0.0, nowMs - DebugLastPaintAtMs) : 0.0;
             DebugLastPaintAtMs = nowMs;
+        }
+
+        private void DrawActionToast(Graphics g, Rectangle clientRect)
+        {
+            string message = ActiveActionToastText;
+            if (string.IsNullOrEmpty(message) || clientRect.Width < 120 || clientRect.Height < 64)
+            {
+                return;
+            }
+
+            Font toastFont = StudioDesignSystem.BodyFont(8.75f, FontStyle.Bold);
+            Size textSize = TextRenderer.MeasureText(
+                g,
+                message,
+                toastFont,
+                new Size(Math.Max(100, clientRect.Width - 64), 32),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+            int padX = 14;
+            int dotGap = 14;
+            int pillW = Math.Min(clientRect.Width - 24, textSize.Width + padX * 2 + dotGap);
+            int pillH = Math.Max(26, textSize.Height + 10);
+            int x = clientRect.Left + Math.Max(12, (clientRect.Width - pillW) / 2);
+            int y = clientRect.Top + 28;
+            Rectangle pill = new Rectangle(x, y, pillW, pillH);
+
+            g.FillRectangle(_toastBgBrush, pill);
+            g.DrawRectangle(_actionToastIsWarning ? _toastWarnPen : _toastAccentPen, pill);
+
+            int dotSize = 7;
+            int dotY = pill.Top + (pill.Height - dotSize) / 2;
+            g.FillRectangle(_actionToastIsWarning ? _toastWarnBrush : _toastAccentBrush, pill.Left + 10, dotY, dotSize, dotSize);
+
+            Rectangle textRect = new Rectangle(
+                pill.Left + 10 + dotGap,
+                pill.Top,
+                Math.Max(0, pill.Width - 10 - dotGap - 10),
+                pill.Height);
+            TextRenderer.DrawText(
+                g,
+                message,
+                toastFont,
+                textRect,
+                _actionToastIsWarning ? Color.FromArgb(255, 245, 184, 65) : StudioDesignSystem.Frost,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         private TimelineTool ActiveTool => _document != null ? _document.Interaction.Tool : TimelineTool.Select;
@@ -1579,6 +1921,21 @@ namespace DJMaxEditor.Controls.VerticalEditor
             }
         }
 
+        private void CancelActiveDrag()
+        {
+            if (_dragKind == DragKind.None && !_overlay.HasSelectionBox)
+            {
+                return;
+            }
+            _dragKind = DragKind.None;
+            _overlay.HasSelectionBox = false;
+            _activeUndoGroupKey = null;
+            _drawCreatedEvent = null;
+            _erasedDuringSweep.Clear();
+            UpdateCursorForTool();
+            RequestRepaint();
+        }
+
         private void HandleCanvasMouseUp(MouseEventArgs e)
         {
             if (_dragKind == DragKind.BoxSelect)
@@ -1606,20 +1963,25 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
         private void HandleCanvasMouseWheel(MouseEventArgs e)
         {
+            HandleMouseWheelInput(e.Delta, ModifierKeys, e.Y);
+        }
+
+        internal void HandleMouseWheelInput(int delta, Keys modifiers, int pointerY)
+        {
             if (_document == null) return;
 
-            if ((ModifierKeys & Keys.Control) != 0)
+            if ((modifiers & (Keys.Control | Keys.Alt)) != 0)
             {
-                // Zoom vertically anchored at cursor tick.
-                double cursorTick = _layout.YToTick(e.Y);
-                double factor = e.Delta > 0 ? 1.18 : (1.0 / 1.18);
+                // Zoom vertically anchored at cursor tick (Ctrl+Wheel, also Alt+Wheel for parity).
+                double cursorTick = _layout.YToTick(pointerY);
+                double factor = delta > 0 ? 1.18 : (1.0 / 1.18);
                 double nextZoom = Math.Max(
                     VerticalEditorLayout.MinPixelsPerVirtualTick,
                     Math.Min(VerticalEditorLayout.MaxPixelsPerVirtualTick, _layout.PixelsPerVirtualTick * factor));
                 if (Math.Abs(nextZoom - _layout.PixelsPerVirtualTick) > 1e-6)
                 {
                     _layout.PixelsPerVirtualTick = nextZoom;
-                    double newOrigin = cursorTick - ((_layout.BaselineY - e.Y) / nextZoom);
+                    double newOrigin = cursorTick - ((_layout.BaselineY - pointerY) / nextZoom);
                     _layout.OriginVirtualTick = Math.Max(0.0, newOrigin);
                     ZoomChanged?.Invoke(this, EventArgs.Empty);
                     RequestRepaint();
@@ -1627,9 +1989,9 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 return;
             }
 
-            if ((ModifierKeys & Keys.Shift) != 0 && _layout.ShowAuxColumns)
+            if ((modifiers & Keys.Shift) != 0 && _layout.ShowAuxColumns)
             {
-                int deltaX = e.Delta > 0 ? -68 : 68;
+                int deltaX = delta > 0 ? -68 : 68;
                 _layout.HorizontalAuxScrollPx = Math.Max(0, Math.Min(
                     _layout.MaxHorizontalAuxScrollPx, _layout.HorizontalAuxScrollPx + deltaX));
                 RequestRepaint();
@@ -1637,31 +1999,62 @@ namespace DJMaxEditor.Controls.VerticalEditor
             }
 
             // Standard wheel scrolls upward into the chart (forward in time) on wheel up.
-            double scrollPx = (e.Delta / 120.0) * 92.0;
+            double scrollPx = (delta / 120.0) * 92.0;
             double scrollTicks = scrollPx / Math.Max(1e-6, _layout.PixelsPerVirtualTick);
             _layout.OriginVirtualTick = Math.Max(0.0, _layout.OriginVirtualTick + scrollTicks);
             RequestRepaint();
         }
 
-        private bool HandleCanvasKeyDown(Keys keyData)
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            Control active = ActiveControl;
+            while (active is ContainerControl container && container.ActiveControl != null &&
+                   !ReferenceEquals(container.ActiveControl, active))
+            {
+                active = container.ActiveControl;
+            }
+            bool textInputFocused = active is TextBoxBase ||
+                active is ComboBox ||
+                active is NumericUpDown ||
+                (active is StudioDropdown dd && (dd.Editable || dd.DroppedDown));
+
+            if (!textInputFocused && HandleCanvasKeyDown(keyData))
+            {
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        internal bool HandleCanvasKeyDown(Keys keyData)
         {
             if (_document == null) return false;
 
             Keys keyCode = keyData & Keys.KeyCode;
             bool ctrl = (keyData & Keys.Control) != 0;
             bool shift = (keyData & Keys.Shift) != 0;
+            bool alt = (keyData & Keys.Alt) != 0;
 
-            if (keyCode == Keys.Tab)
+            if (alt)
+            {
+                return false;
+            }
+
+            if (!ctrl && !shift && keyCode == Keys.Tab)
             {
                 CycleEditLayer();
                 return true;
             }
-            if (keyCode == Keys.Escape)
+            if (!ctrl && !shift && keyCode == Keys.Escape)
             {
+                if (_dragKind != DragKind.None || _overlay.HasSelectionBox)
+                {
+                    CancelActiveDrag();
+                    return true;
+                }
                 Deselect();
                 return true;
             }
-            if ((keyCode == Keys.Delete || keyCode == Keys.Back) && CanEditNow)
+            if (!ctrl && !shift && (keyCode == Keys.Delete || keyCode == Keys.Back) && CanEditNow)
             {
                 if (_document.Edits.DeleteSelection())
                 {
@@ -1671,47 +2064,47 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 }
                 return true;
             }
-            if (ctrl && keyCode == Keys.A)
+            if (ctrl && !shift && keyCode == Keys.A)
             {
                 SelectAll();
                 return true;
             }
-            if (ctrl && keyCode == Keys.M && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.M && CanEditNow)
             {
-                MirrorSelection();
+                ApplyMirrorMenu();
                 return true;
             }
             if (ctrl && shift && keyCode == Keys.L && CanEditNow)
             {
-                MirrorHalfSelection(rightHalf: false);
+                MirrorHalfSelection(rightHalf: false, allowAllWhenEmpty: true);
                 return true;
             }
             if (ctrl && shift && keyCode == Keys.R && CanEditNow)
             {
-                MirrorHalfSelection(rightHalf: true);
+                MirrorHalfSelection(rightHalf: true, allowAllWhenEmpty: true);
                 return true;
             }
-            if (ctrl && keyCode == Keys.OemOpenBrackets && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.OemOpenBrackets && CanEditNow)
             {
-                RotateSelectionLanes(-1);
+                RotateSelectionLanes(-1, allowAllWhenEmpty: true);
                 return true;
             }
-            if (ctrl && keyCode == Keys.OemCloseBrackets && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.OemCloseBrackets && CanEditNow)
             {
-                RotateSelectionLanes(1);
+                RotateSelectionLanes(1, allowAllWhenEmpty: true);
                 return true;
             }
-            if (ctrl && keyCode == Keys.Q && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.Q && CanEditNow)
             {
-                QuantizeSelection();
+                QuantizeSelection(allowAllWhenEmpty: true);
                 return true;
             }
-            if (ctrl && keyCode == Keys.C)
+            if (ctrl && !shift && keyCode == Keys.C)
             {
                 _document.Clipboard.CopySelection();
                 return true;
             }
-            if (ctrl && keyCode == Keys.X && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.X && CanEditNow)
             {
                 if (_document.Clipboard.CutSelection())
                 {
@@ -1721,7 +2114,7 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 }
                 return true;
             }
-            if (ctrl && keyCode == Keys.V && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.V && CanEditNow)
             {
                 if (_document.Clipboard.PasteAt(_playheadVirtualTick).Count > 0)
                 {
@@ -1731,31 +2124,39 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 }
                 return true;
             }
-            if (ctrl && keyCode == Keys.D && CanEditNow)
+            if (ctrl && !shift && keyCode == Keys.D && CanEditNow)
             {
                 int step = VerticalEditorLayout.QuantizeStepVirtualTicks(_quantizeDivision, VirtualTicksPerMeasure);
-                if (_document.Clipboard.DuplicateSelection(step).Count > 0)
+                var duplicated = _document.Clipboard.DuplicateSelection(step);
+                if (duplicated.Count > 0)
                 {
                     _indexDirty = true;
+                    _statsDirty = true;
                     NotifySelectionChanged();
+                    ShowActionFeedback(
+                        string.Format(
+                            CultureInfo.InvariantCulture,
+                            StudioLocale.T("Duplicated {0} notes · Ctrl+Z to undo", "已原地复制 {0} 个音符 · Ctrl+Z 可撤销"),
+                            duplicated.Count),
+                        isWarning: false);
                     RequestRepaint();
                 }
                 return true;
             }
-            if (keyCode == Keys.Home)
+            if (!ctrl && !shift && keyCode == Keys.Home)
             {
                 _layout.OriginVirtualTick = 0.0;
                 RequestRepaint();
                 return true;
             }
-            if (keyCode == Keys.End)
+            if (!ctrl && !shift && keyCode == Keys.End)
             {
                 double visibleTicks = _layout.GridHeight / Math.Max(1e-6, _layout.PixelsPerVirtualTick);
                 _layout.OriginVirtualTick = Math.Max(0.0, _maxChartVirtualTick - visibleTicks);
                 RequestRepaint();
                 return true;
             }
-            if (keyCode == Keys.PageUp || keyCode == Keys.PageDown)
+            if (!ctrl && !shift && (keyCode == Keys.PageUp || keyCode == Keys.PageDown))
             {
                 double pageTicks = (_layout.GridHeight * 0.8) / Math.Max(1e-6, _layout.PixelsPerVirtualTick);
                 _layout.OriginVirtualTick = Math.Max(0.0, _layout.OriginVirtualTick + (keyCode == Keys.PageUp ? pageTicks : -pageTicks));
@@ -1763,14 +2164,15 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 return true;
             }
 
-            // Arrow nudge for selected notes.
-            if (CanEditNow && _document.Selection.Count > 0)
+            // Arrow nudge for selected notes (Shift = 4x step, matching Horizontal editor).
+            if (!ctrl && CanEditNow && _document.Selection.Count > 0)
             {
-                int step = VerticalEditorLayout.QuantizeStepVirtualTicks(_quantizeDivision, VirtualTicksPerMeasure);
+                int multiplier = shift ? 4 : 1;
+                int step = VerticalEditorLayout.QuantizeStepVirtualTicks(_quantizeDivision, VirtualTicksPerMeasure) * multiplier;
                 if (keyCode == Keys.Up) { NudgeSelection(0, step); return true; }
                 if (keyCode == Keys.Down) { NudgeSelection(0, -step); return true; }
-                if (keyCode == Keys.Left) { NudgeSelection(-1, 0); return true; }
-                if (keyCode == Keys.Right) { NudgeSelection(1, 0); return true; }
+                if (keyCode == Keys.Left) { NudgeSelection(-multiplier, 0); return true; }
+                if (keyCode == Keys.Right) { NudgeSelection(multiplier, 0); return true; }
             }
 
             return false;
@@ -2355,6 +2757,21 @@ namespace DJMaxEditor.Controls.VerticalEditor
                 return base.IsInputKey(keyData);
             }
 
+            protected override void OnMouseCaptureChanged(EventArgs e)
+            {
+                base.OnMouseCaptureChanged(e);
+                if (!Capture)
+                {
+                    _owner.CancelActiveDrag();
+                }
+            }
+
+            protected override void OnLostFocus(EventArgs e)
+            {
+                base.OnLostFocus(e);
+                _owner.CancelActiveDrag();
+            }
+
             protected override void OnPaintBackground(PaintEventArgs pevent)
             {
                 // Entire frame is painted through DibBackBuffer.
@@ -2400,12 +2817,8 @@ namespace DJMaxEditor.Controls.VerticalEditor
 
             protected override void OnKeyDown(KeyEventArgs e)
             {
-                if (_owner.HandleCanvasKeyDown(e.KeyData))
-                {
-                    e.Handled = true;
-                    e.SuppressKeyPress = true;
-                    return;
-                }
+                // Shortcuts are intercepted at VerticalChartSurface.ProcessCmdKey so they stay
+                // active even after clicking toolbar buttons (MIRROR / BGM COLS / TOOLS).
                 base.OnKeyDown(e);
             }
         }

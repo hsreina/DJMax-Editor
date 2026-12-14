@@ -10,6 +10,10 @@ namespace DJMaxEditor
 
         bool StopSound(uint channelIndex);
 
+        bool SetTrackMuted(uint channelIndex, bool muted);
+
+        bool IsSoundPlayingOnTrack(uint channelIndex, uint soundIndex);
+
         bool SetVolume(uint channelIndex, float volume);
 
         uint GetPosition(uint channelIndex);

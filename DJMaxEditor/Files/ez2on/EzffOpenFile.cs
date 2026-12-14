@@ -12,7 +12,7 @@ namespace DJMaxEditor.Files.Ez2On
         {
             try
             {
-                byte[] data = File.ReadAllBytes(filename);
+                byte[] data = SafeChartPath.ReadFileBytesBounded(filename);
                 string stem = Path.GetFileNameWithoutExtension(filename);
 
                 if (IsEzffBinary(data))
@@ -28,7 +28,7 @@ namespace DJMaxEditor.Files.Ez2On
                 string directEziText = DecodeEziBytes(data);
                 if (TryResolveCompanionEz(filename, out string companionEz))
                 {
-                    byte[] ezBytes = File.ReadAllBytes(companionEz);
+                    byte[] ezBytes = SafeChartPath.ReadFileBytesBounded(companionEz);
                     if (IsEzffBinary(ezBytes))
                     {
                         playerData = EzffChartSerializer.Parse(ezBytes, directEziText, stem);
@@ -94,7 +94,7 @@ namespace DJMaxEditor.Files.Ez2On
                     return null;
                 }
 
-                return DecodeEziBytes(File.ReadAllBytes(eziPath));
+                return DecodeEziBytes(SafeChartPath.ReadFileBytesBounded(eziPath));
             }
             catch (Exception)
             {

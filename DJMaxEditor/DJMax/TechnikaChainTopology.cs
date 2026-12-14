@@ -5,20 +5,46 @@ namespace DJMaxEditor.DJMax
     /// <summary>
     /// Legacy Technika .pt charts often leave chain waypoints tagged as ordinary Basic
     /// notes. Gameplay and the playfield preview promote those taps to chain nodes when
-    /// they fall strictly inside a ChainHead→ChainNode span; the timeline must use the
-    /// same rule or its polyline skips the mountain peaks and still paints them pink.
+    /// they fall strictly inside a ChainHead→ChainNode span; the timeline uses the same
+    /// rule so its polyline and glyphs match gameplay preview.
     /// </summary>
     internal static class TechnikaChainTopology
     {
+        internal sealed class ChainSpan
+        {
+            public readonly List<ChainMember> Members = new List<ChainMember>(8);
+        }
+
+        internal struct ChainMember
+        {
+            public ChainMember(EventData evt, int lane)
+            {
+                Event = evt;
+                Lane = lane;
+            }
+
+            public readonly EventData Event;
+            public readonly int Lane;
+        }
+
         public static HashSet<EventData> FindImplicitChainNodes(TracksList tracks)
         {
             var implicitNodes = new HashSet<EventData>();
+            AnalyzeChains(tracks, null, implicitNodes);
+            return implicitNodes;
+        }
+
+        internal static void AnalyzeChains(
+            TracksList tracks,
+            List<ChainSpan> spansOut,
+            HashSet<EventData> implicitNodesOut)
+        {
             if (tracks == null)
             {
-                return implicitNodes;
+                return;
             }
 
-            var notes = new List<ChainNote>(64);
+            var notes = new List<ChainMember>(64);
             foreach (TrackData track in tracks)
             {
                 if (track == null || track.Idx > 3 || track.Events == null)
@@ -47,98 +73,120 @@ namespace DJMaxEditor.DJMax
                         continue;
                     }
 
-                    notes.Add(new ChainNote(evt, (int)track.Idx));
+                    notes.Add(new ChainMember(evt, (int)track.Idx));
                 }
             }
 
-            if (notes.Count == 0)
+            if (notes.Count < 2)
             {
-                return implicitNodes;
+                return;
             }
 
             notes.Sort(CompareNotes);
 
-            var heads = new List<ChainNote>();
-            var spanEndTick = new List<int>();
-            var spanNodeTicks = new List<HashSet<int>>();
+            // Pass 1: find explicit PressNote (5) .. last PressNoteEnd (6) spans.
+            var headIndices = new List<int>();
+            var spanEndVirtualTicks = new List<int>();
+            var spanExplicitVirtualTicks = new List<HashSet<int>>();
             int openSpan = -1;
 
-            foreach (ChainNote note in notes)
+            for (int i = 0; i < notes.Count; i++)
             {
-                if (note.Event.Attribute == (byte)EventAttribute.PressNote)
+                byte attr = notes[i].Event.Attribute;
+                if (attr == (byte)EventAttribute.PressNote)
                 {
-                    heads.Add(note);
-                    spanEndTick.Add(note.Event.Tick);
-                    spanNodeTicks.Add(new HashSet<int>());
-                    openSpan = heads.Count - 1;
+                    headIndices.Add(i);
+                    spanEndVirtualTicks.Add(notes[i].Event.VirtualTick);
+                    spanExplicitVirtualTicks.Add(new HashSet<int>());
+                    openSpan = headIndices.Count - 1;
                 }
-                else if (note.Event.Attribute == (byte)EventAttribute.PressNoteEnd)
+                else if (attr == (byte)EventAttribute.PressNoteEnd && openSpan >= 0)
                 {
-                    if (openSpan < 0)
+                    int vTick = notes[i].Event.VirtualTick;
+                    if (vTick > spanEndVirtualTicks[openSpan])
                     {
-                        continue;
+                        spanEndVirtualTicks[openSpan] = vTick;
                     }
-
-                    spanEndTick[openSpan] = note.Event.Tick;
-                    spanNodeTicks[openSpan].Add(note.Event.Tick);
+                    spanExplicitVirtualTicks[openSpan].Add(vTick);
                 }
             }
 
-            openSpan = -1;
-            int headIndex = 0;
-            foreach (ChainNote note in notes)
+            if (headIndices.Count == 0)
             {
-                if (note.Event.Attribute == (byte)EventAttribute.PressNote)
-                {
-                    while (headIndex < heads.Count && !ReferenceEquals(heads[headIndex].Event, note.Event))
-                    {
-                        headIndex++;
-                    }
-
-                    openSpan = headIndex < heads.Count ? headIndex : -1;
-                    headIndex++;
-                    continue;
-                }
-
-                if (note.Event.Attribute == (byte)EventAttribute.PressNoteEnd)
-                {
-                    continue;
-                }
-
-                if (openSpan >= 0 &&
-                    note.Event.Attribute == (byte)EventAttribute.BasicNote &&
-                    note.Event.Tick > heads[openSpan].Event.Tick &&
-                    note.Event.Tick <= spanEndTick[openSpan] &&
-                    !spanNodeTicks[openSpan].Contains(note.Event.Tick))
-                {
-                    implicitNodes.Add(note.Event);
-                }
+                return;
             }
 
-            return implicitNodes;
+            // Pass 2: assemble ordered members per span, absorbing legacy Attribute 0 waypoints
+            // strictly inside (headVirtualTick, spanEndVirtualTick] that do not share an explicit
+            // node's virtual tick.
+            for (int s = 0; s < headIndices.Count; s++)
+            {
+                int startIdx = headIndices[s];
+                int limitIdx = s + 1 < headIndices.Count ? headIndices[s + 1] : notes.Count;
+                int headTick = notes[startIdx].Event.VirtualTick;
+                int endTick = spanEndVirtualTicks[s];
+                if (endTick <= headTick)
+                {
+                    continue;
+                }
+
+                ChainSpan span = spansOut != null ? new ChainSpan() : null;
+                if (span != null)
+                {
+                    span.Members.Add(notes[startIdx]);
+                }
+
+                HashSet<int> explicitTicks = spanExplicitVirtualTicks[s];
+                for (int i = startIdx + 1; i < limitIdx; i++)
+                {
+                    ChainMember m = notes[i];
+                    byte attr = m.Event.Attribute;
+                    if (attr == (byte)EventAttribute.PressNoteEnd)
+                    {
+                        span?.Members.Add(m);
+                    }
+                    else if (attr == (byte)EventAttribute.BasicNote &&
+                        m.Event.VirtualTick > headTick &&
+                        m.Event.VirtualTick <= endTick &&
+                        !explicitTicks.Contains(m.Event.VirtualTick))
+                    {
+                        implicitNodesOut?.Add(m.Event);
+                        span?.Members.Add(m);
+                    }
+                }
+
+                if (span != null && span.Members.Count >= 2)
+                {
+                    spansOut.Add(span);
+                }
+            }
         }
 
-        private static int CompareNotes(ChainNote a, ChainNote b)
+        private static int CompareNotes(ChainMember a, ChainMember b)
         {
-            int tick = a.Event.Tick.CompareTo(b.Event.Tick);
+            int tick = a.Event.VirtualTick.CompareTo(b.Event.VirtualTick);
             if (tick != 0)
             {
                 return tick;
             }
 
+            // At the same virtual tick, close a previous chain (PressNoteEnd) before starting
+            // a new chain (PressNote), and evaluate BasicNote after explicit markers.
+            int orderA = AttributeOrder(a.Event.Attribute);
+            int orderB = AttributeOrder(b.Event.Attribute);
+            if (orderA != orderB)
+            {
+                return orderA.CompareTo(orderB);
+            }
+
             return a.Lane.CompareTo(b.Lane);
         }
 
-        private struct ChainNote
+        private static int AttributeOrder(byte attr)
         {
-            public ChainNote(EventData evt, int lane)
-            {
-                Event = evt;
-                Lane = lane;
-            }
-
-            public readonly EventData Event;
-            public readonly int Lane;
+            if (attr == (byte)EventAttribute.PressNoteEnd) return 0;
+            if (attr == (byte)EventAttribute.PressNote) return 1;
+            return 2;
         }
     }
 }

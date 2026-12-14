@@ -18,49 +18,58 @@ namespace DJMaxEditor.DJMax
         /// <summary>
         /// Actual volume on the track (not saved in the *.pt)
         /// </summary>
-        public float Volume { get; set; }
+        public float Volume
+        {
+            get { return m_volume; }
+            set { m_volume = value; }
+        }
 
         /// <summary>
         /// List of event Events, ordered by tick.
         ///
         /// The renderers and writers enumerate every track repeatedly (the paint
-        /// loop hits all of them on every frame), so this hands out a cached
-        /// ordering instead of a lazy OrderBy - which would re-sort each track on
-        /// every single pass. The cache is rebuilt when the track mutates
-        /// (add/remove) and self-heals on in-place tick edits (drag/undo,
-        /// inspector) via the sortedness scan on the next read.
+        /// loop hits all of them on every frame), so this hands out an immutable
+        /// cached snapshot instead of a lazy OrderBy. Access is synchronized so
+        /// the background playback sequencer can read safely while the UI thread
+        /// edits the chart.
         /// </summary>
         public IEnumerable<EventData> Events
         {
             get
             {
-                List<EventData> ordered = m_orderedEvents;
-                long tickVersion = EventData.TickMutationVersion;
-                if (m_orderDirty)
+                lock (_sync)
                 {
-                    ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
-                    m_orderedEvents = ordered;
-                    m_orderDirty = false;
-                    m_verifiedTickVersion = tickVersion;
-                    RecomputeMaxEventVirtualDuration(ordered, EventData.DurationMutationVersion);
-                }
-                else if (m_verifiedTickVersion != tickVersion)
-                {
-                    if (!IsOrderedByVirtualTick(ordered))
+                    List<EventData> ordered = m_orderedEvents;
+                    long tickVersion = EventData.TickMutationVersion;
+                    if (m_orderDirty)
                     {
                         ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
                         m_orderedEvents = ordered;
+                        m_orderDirty = false;
+                        m_verifiedTickVersion = tickVersion;
+                        RecomputeMaxEventVirtualDurationLocked(ordered, EventData.DurationMutationVersion);
                     }
-                    m_verifiedTickVersion = tickVersion;
+                    else if (m_verifiedTickVersion != tickVersion)
+                    {
+                        if (!IsOrderedByVirtualTick(ordered))
+                        {
+                            ordered = m_events.OrderBy(x => x.VirtualTick).ToList();
+                            m_orderedEvents = ordered;
+                        }
+                        m_verifiedTickVersion = tickVersion;
+                    }
+                    return ordered;
                 }
-                return ordered;
             }
             private set
             {
-                m_orderedEvents = (value as List<EventData>) ?? new List<EventData>();
-                m_orderDirty = false;
-                m_verifiedTickVersion = EventData.TickMutationVersion;
-                RecomputeMaxEventVirtualDuration(m_orderedEvents, EventData.DurationMutationVersion);
+                lock (_sync)
+                {
+                    m_orderedEvents = (value as List<EventData>) ?? new List<EventData>();
+                    m_orderDirty = false;
+                    m_verifiedTickVersion = EventData.TickMutationVersion;
+                    RecomputeMaxEventVirtualDurationLocked(m_orderedEvents, EventData.DurationMutationVersion);
+                }
             }
         }
 
@@ -73,12 +82,15 @@ namespace DJMaxEditor.DJMax
         {
             get
             {
-                long durVersion = EventData.DurationMutationVersion;
-                if (m_maxDurationDirty || m_verifiedDurationVersion != durVersion)
+                lock (_sync)
                 {
-                    RecomputeMaxEventVirtualDuration(m_events, durVersion);
+                    long durVersion = EventData.DurationMutationVersion;
+                    if (m_maxDurationDirty || m_verifiedDurationVersion != durVersion)
+                    {
+                        RecomputeMaxEventVirtualDurationLocked(m_events, durVersion);
+                    }
+                    return m_maxEventVirtualDuration;
                 }
-                return m_maxEventVirtualDuration;
             }
         }
 
@@ -97,15 +109,18 @@ namespace DJMaxEditor.DJMax
         {
             get
             {
-                long tickVersion = EventData.TickMutationVersion;
-                long durVersion = EventData.DurationMutationVersion;
-                if (m_maxTickDirty ||
-                    m_verifiedMaxTickVersion != tickVersion ||
-                    m_verifiedMaxTickDurationVersion != durVersion)
+                lock (_sync)
                 {
-                    RecomputeMaxTick(tickVersion, durVersion);
+                    long tickVersion = EventData.TickMutationVersion;
+                    long durVersion = EventData.DurationMutationVersion;
+                    if (m_maxTickDirty ||
+                        m_verifiedMaxTickVersion != tickVersion ||
+                        m_verifiedMaxTickDurationVersion != durVersion)
+                    {
+                        RecomputeMaxTickLocked(tickVersion, durVersion);
+                    }
+                    return _maxTick;
                 }
-                return _maxTick;
             }
         }
 
@@ -167,9 +182,12 @@ namespace DJMaxEditor.DJMax
                 return;
             }
 
-            eventData.TrackId = Idx;
-            m_events.Add(eventData);
-            UpdateOrderedList();
+            lock (_sync)
+            {
+                eventData.TrackId = Idx;
+                m_events.Add(eventData);
+                UpdateOrderedListLocked();
+            }
             TriggerEventAdded(eventData);
         }
 
@@ -179,12 +197,15 @@ namespace DJMaxEditor.DJMax
             if (eventData == null) return;
             var additions = eventData.Where(x => x != null).ToList();
             if (additions.Count == 0) return;
-            foreach (var item in additions)
+            lock (_sync)
             {
-                item.TrackId = Idx;
+                foreach (var item in additions)
+                {
+                    item.TrackId = Idx;
+                }
+                m_events.AddRange(additions);
+                UpdateOrderedListLocked();
             }
-            m_events.AddRange(additions);
-            UpdateOrderedList();
             TriggerEventAdded(null);
         }
 
@@ -194,18 +215,25 @@ namespace DJMaxEditor.DJMax
         /// <param name="eventData"></param>
         public void RemoveEvent(EventData eventData)
         {
-            if (eventData == null || !m_events.Remove(eventData))
+            if (eventData == null)
             {
                 return;
             }
-            UpdateOrderedList();
+            lock (_sync)
+            {
+                if (!m_events.Remove(eventData))
+                {
+                    return;
+                }
+                UpdateOrderedListLocked();
+            }
             TriggerEventRemoved(eventData);
         }
 
         /// <summary>Remove many events with one sort/notification.</summary>
         public void RemoveEvents(IEnumerable<EventData> eventData)
         {
-            if (eventData == null || m_events.Count == 0)
+            if (eventData == null)
             {
                 return;
             }
@@ -223,20 +251,33 @@ namespace DJMaxEditor.DJMax
                 return;
             }
 
-            int removed = m_events.RemoveAll(toRemove.Contains);
-            if (removed == 0)
+            lock (_sync)
             {
-                return;
+                if (m_events.Count == 0)
+                {
+                    return;
+                }
+                int removed = m_events.RemoveAll(toRemove.Contains);
+                if (removed == 0)
+                {
+                    return;
+                }
+                UpdateOrderedListLocked();
             }
-
-            UpdateOrderedList();
             TriggerEventRemoved(null);
         }
 
         internal void NotifyEventsModified()
         {
-            UpdateOrderedList();
+            lock (_sync)
+            {
+                UpdateOrderedListLocked();
+            }
         }
+
+        private readonly object _sync = new object();
+
+        private volatile float m_volume = 1f;
 
         private string m_trackName = null;
 
@@ -262,7 +303,7 @@ namespace DJMaxEditor.DJMax
 
         private int _maxTick = 0;
 
-        private void RecomputeMaxEventVirtualDuration(List<EventData> list, long durVersion)
+        private void RecomputeMaxEventVirtualDurationLocked(List<EventData> list, long durVersion)
         {
             int maxDur = 0;
             for (int i = 0; i < list.Count; i++)
@@ -300,7 +341,7 @@ namespace DJMaxEditor.DJMax
             EventRemoved?.Invoke(this, null);
         }
 
-        private void UpdateOrderedList()
+        private void UpdateOrderedListLocked()
         {
             // Defer the re-sort to the next enumeration; add/remove bursts during
             // imports would otherwise sort once per event.
@@ -309,7 +350,7 @@ namespace DJMaxEditor.DJMax
             m_maxTickDirty = true;
         }
 
-        private void RecomputeMaxTick(long tickVersion, long durVersion)
+        private void RecomputeMaxTickLocked(long tickVersion, long durVersion)
         {
             int max = 0;
             for (int i = 0; i < m_events.Count; i++)

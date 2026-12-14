@@ -15,10 +15,11 @@ namespace DJMaxEditor.Files.bms
     {
         private const int Resolution = 1440;
         private const int PulsePerVirtualTick = 5;
+        // BMSON beat-7k / beat-14k spec: x = 1..7 are keys 1..7 (11..15, 18, 19) and x = 8 is scratch (16).
         private static readonly string[] DefaultChannels =
-            { "11", "12", "13", "14", "15", "16", "18", "19" };
+            { "11", "12", "13", "14", "15", "18", "19", "16" };
         private static readonly string[] SecondPlayerChannels =
-            { "21", "22", "23", "24", "25", "26", "28", "29" };
+            { "21", "22", "23", "24", "25", "28", "29", "26" };
 
         public static bool ShouldUseForClassicBmsOverflow(PlayerData player)
         {
@@ -40,6 +41,9 @@ namespace DJMaxEditor.Files.bms
             var notesByName = new Dictionary<string, List<BmsonNote>>(StringComparer.OrdinalIgnoreCase);
             var orderedNames = new List<string>();
             var tempoEvents = new List<EventData>();
+            double tickScale = (player.TickPerMinute > 0 && player.TickPerMinute != 192)
+                ? (192.0 / player.TickPerMinute)
+                : 1.0;
             long maxPulse = 0;
 
             foreach (TrackData track in player.Tracks)
@@ -51,8 +55,14 @@ namespace DJMaxEditor.Files.bms
                 foreach (EventData ev in track.Events)
                 {
                     if (ev == null) continue;
-                    long pulse = CheckedPulseLong(ev.VirtualTick);
-                    maxPulse = Math.Max(maxPulse, CheckedPulseLong((long)ev.VirtualTick + ev.VirtualDuration));
+                    long scaledStart = tickScale == 1.0
+                        ? Math.Max(0L, ev.VirtualTick)
+                        : Math.Max(0L, (long)Math.Round(Math.Max(0L, ev.VirtualTick) * tickScale));
+                    long scaledDur = tickScale == 1.0
+                        ? Math.Max(0L, ev.VirtualDuration)
+                        : Math.Max(0L, (long)Math.Round(Math.Max(0L, ev.VirtualDuration) * tickScale));
+                    long pulse = CheckedPulseLong(scaledStart);
+                    maxPulse = Math.Max(maxPulse, CheckedPulseLong(scaledStart + scaledDur));
                     if (ev.EventType == EventType.Tempo && ev.Tempo > 0 &&
                         !float.IsNaN(ev.Tempo) && !float.IsInfinity(ev.Tempo))
                     {
@@ -74,9 +84,24 @@ namespace DJMaxEditor.Files.bms
                     }
 
                     long length = lane > 0 && ev.VirtualDuration > 6 * EventData.VirtualTickSize
-                        ? CheckedPulseLong(ev.VirtualDuration)
+                        ? CheckedPulseLong(scaledDur)
                         : 0;
                     notes.Add(new BmsonNote(lane, pulse, length));
+                }
+            }
+
+            if (player.Stops != null && player.Stops.Count > 0)
+            {
+                for (int i = 0; i < player.Stops.Count; i++)
+                {
+                    ChartStopEvent stop = player.Stops[i];
+                    if (stop != null && stop.HasPositiveDuration)
+                    {
+                        long scaledTick = tickScale == 1.0
+                            ? Math.Max(0L, stop.VirtualTick)
+                            : Math.Max(0L, (long)Math.Round(Math.Max(0L, stop.VirtualTick) * tickScale));
+                        maxPulse = Math.Max(maxPulse, CheckedPulseLong(scaledTick));
+                    }
                 }
             }
 
@@ -98,12 +123,27 @@ namespace DJMaxEditor.Files.bms
             sb.Append(",\"resolution\":").Append(Resolution);
             sb.Append("},\"lines\":[");
 
-            long measureLength = Resolution * 4L;
-            long lastMeasure = Math.Max(1L, (maxPulse + measureLength - 1L) / measureLength);
-            for (long measure = 0; measure <= lastMeasure; measure++)
+            long defaultMeasureLength = Resolution * 4L;
+            long cursorY = 0;
+            int measureIdx = 0;
+            int maxRatioMeasure = metadata.MeasureLengthRatios != null && metadata.MeasureLengthRatios.Count > 0
+                ? metadata.MeasureLengthRatios.Keys.Max()
+                : 0;
+            while (measureIdx <= 1 || cursorY <= maxPulse || measureIdx <= maxRatioMeasure)
             {
-                if (measure > 0) sb.Append(',');
-                sb.Append("{\"y\":").Append(measure * measureLength).Append(",\"k\":0}");
+                if (measureIdx > 0) sb.Append(',');
+                sb.Append("{\"y\":").Append(cursorY).Append(",\"k\":0}");
+                double ratio = 1.0;
+                if (metadata.MeasureLengthRatios != null &&
+                    metadata.MeasureLengthRatios.TryGetValue(measureIdx, out double customRatio) &&
+                    !double.IsNaN(customRatio) && !double.IsInfinity(customRatio) && customRatio > 0.0)
+                {
+                    ratio = customRatio;
+                }
+                long step = Math.Max(1L, (long)Math.Round(defaultMeasureLength * ratio, MidpointRounding.AwayFromZero));
+                cursorY += step;
+                measureIdx++;
+                if (measureIdx > 100000) break;
             }
 
             sb.Append("],\"bpm_events\":[");
@@ -111,11 +151,39 @@ namespace DJMaxEditor.Files.bms
             for (int i = 0; i < orderedTempo.Length; i++)
             {
                 if (i > 0) sb.Append(',');
-                sb.Append("{\"y\":").Append(CheckedPulseLong(orderedTempo[i].VirtualTick))
+                long scaledTick = tickScale == 1.0
+                    ? Math.Max(0L, orderedTempo[i].VirtualTick)
+                    : Math.Max(0L, (long)Math.Round(Math.Max(0L, orderedTempo[i].VirtualTick) * tickScale));
+                sb.Append("{\"y\":").Append(CheckedPulseLong(scaledTick))
                     .Append(",\"bpm\":").Append(Number(orderedTempo[i].Tempo)).Append('}');
             }
 
-            sb.Append("],\"stop_events\":[],\"sound_channels\":[");
+            sb.Append("],\"stop_events\":[");
+            if (player.Stops != null && player.Stops.Count > 0)
+            {
+                var timeMap = DJMaxEditor.Modes.TempoTimeMap.Build(player);
+                // 1 BMS stop unit = 1/192 measure = 4 * Resolution / 192 = 30 pulses at Resolution=1440.
+                const double pulsesPerBmsStopUnit = (Resolution * 4.0) / 192.0;
+                int emittedStops = 0;
+                foreach (ChartStopEvent stop in player.Stops
+                    .Where(s => s != null && s.HasPositiveDuration)
+                    .OrderBy(s => s.VirtualTick))
+                {
+                    double bpmAtStop = timeMap.BpmAtTick(stop.Tick);
+                    double bmsUnits = stop.ResolveBmsStopUnits(bpmAtStop);
+                    long stopDurationPulses = (long)Math.Round(bmsUnits * pulsesPerBmsStopUnit, MidpointRounding.AwayFromZero);
+                    if (stopDurationPulses <= 0) continue;
+
+                    long scaledTick = tickScale == 1.0
+                        ? Math.Max(0L, stop.VirtualTick)
+                        : Math.Max(0L, (long)Math.Round(Math.Max(0L, stop.VirtualTick) * tickScale));
+                    if (emittedStops > 0) sb.Append(',');
+                    sb.Append("{\"y\":").Append(CheckedPulseLong(scaledTick))
+                        .Append(",\"duration\":").Append(stopDurationPulses).Append('}');
+                    emittedStops++;
+                }
+            }
+            sb.Append("],\"sound_channels\":[");
             for (int i = 0; i < orderedNames.Count; i++)
             {
                 if (i > 0) sb.Append(',');
@@ -141,8 +209,10 @@ namespace DJMaxEditor.Files.bms
 
         private static Dictionary<uint, string> ResolveTrackChannels(PlayerData player)
         {
-            Dictionary<uint, string> respect = BmsChartSerializer.InferRespectTrackChannels(player);
-            if (respect != null) return respect;
+            Dictionary<uint, string> inferred =
+                BmsChartSerializer.InferRespectTrackChannels(player) ??
+                BmsChartSerializer.InferEzffTrackChannels(player);
+            if (inferred != null) return inferred;
 
             var result = new Dictionary<uint, string>();
             int next = 0;

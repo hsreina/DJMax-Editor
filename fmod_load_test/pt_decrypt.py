@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # Port of DJMaxEditor Files/pt/PtCodec.cs (pt_tool pt_dec.c) for offline inspection.
-import struct, sys
+import os, struct, sys
 
 M32 = 0xFFFFFFFF
 MatrixA = 0x9908B0DF
@@ -188,5 +188,10 @@ if __name__ == '__main__':
                 print(f"  {insNo}: {name.decode('ascii', 'replace')}{flag}")
         except Exception as e:
             print(f"  parse error: {e}")
-            with open(fn + '.dec', 'wb') as out_f:
-                out_f.write(dec)
+            out_path = fn + '.dec'
+            if os.path.exists(out_path):
+                print(f"  skip writing {out_path} (already exists)")
+            else:
+                with open(out_path, 'wb') as out_f:
+                    out_f.write(dec)
+                print(f"  wrote decrypted dump to {out_path}")

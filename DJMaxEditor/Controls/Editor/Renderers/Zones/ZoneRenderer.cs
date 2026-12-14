@@ -17,9 +17,13 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Zones
 
         protected void DrawZone(GraphicsWrapper g, int trackIndex, int trackX, int trackY, int width, int height, Rectangle bounds, Brush brush, string text, int from, int to)
         {
+            DrawZone(g, trackIndex, trackX, trackY, width, height, bounds, brush, text, from, to, drawLabelAtTop: false);
+        }
+
+        protected void DrawZone(GraphicsWrapper g, int trackIndex, int trackX, int trackY, int width, int height, Rectangle bounds, Brush brush, string text, int from, int to, bool drawLabelAtTop)
+        {
             int lineHeight = 4;
             int vx = bounds.X;
-            int vy = bounds.Y;
 
             if (trackIndex == from)
             {
@@ -30,6 +34,12 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Zones
                     brush,
                     topLine
                 );
+
+                if (drawLabelAtTop)
+                {
+                    int num2x = trackX < vx ? vx : trackX;
+                    g.DrawCachedString(text, InfoFont2, brush, num2x + 40, trackY + lineHeight + 10);
+                }
             }
             if (trackIndex == to)
             {
@@ -41,14 +51,11 @@ namespace DJMaxEditor.Controls.Editor.Renderers.Zones
                     bottomLine
                 );
 
-                int num2x = trackX;
-
-                if (num2x < vx)
+                if (!drawLabelAtTop)
                 {
-                    num2x = vx;
+                    int num2x = trackX < vx ? vx : trackX;
+                    g.DrawCachedString(text, InfoFont2, brush, num2x + 40, trackY + height - 50);
                 }
-
-                g.DrawCachedString(text, InfoFont2, brush, num2x + 40, trackY + height - 50);
             }
         }
     }

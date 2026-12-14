@@ -144,8 +144,10 @@ namespace DJMaxEditor.Files.FormatDetection
         private static bool LooksLikeClassicBms(byte[] data, out string evidence)
         {
             evidence = null;
-            int limit = Math.Min(data.Length, 1024 * 1024);
-            string text = System.Text.Encoding.ASCII.GetString(data, 0, limit)
+            int offset = (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
+            int limit = Math.Min(data.Length - offset, 1024 * 1024);
+            if (limit <= 0) return false;
+            string text = System.Text.Encoding.ASCII.GetString(data, offset, limit)
                 .Replace("\r\n", "\n").Replace('\r', '\n');
             bool header = false;
             bool channel = false;
@@ -375,7 +377,7 @@ namespace DJMaxEditor.Files.FormatDetection
             int trackCnt = trackCntRaw & 0xFF; // parser uses the low byte
             ushort tickPerMinute = ReadU16(data, (int)num + 4);
 
-            if (insCnt > MaxTrailerInstruments || trackCnt > MaxTrailerTracks ||
+            if (insCnt > MaxTrailerInstruments || trackCntRaw > MaxTrailerTracks ||
                 tickPerMinute == 0 || tickPerMinute > MaxTickPerMinute)
             {
                 return new FormatDetectionResult(ChartFormat.Malformed, DetectionConfidence.Probable,
