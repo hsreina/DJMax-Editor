@@ -35,6 +35,9 @@ namespace DJMaxEditor.Files.bms
             if (_title != null) playerData.BmsMetadata.Title = _title;
             if (_artist != null) playerData.BmsMetadata.Artist = _artist;
             if (_genre != null) playerData.BmsMetadata.Genre = _genre;
+            _title = null;
+            _artist = null;
+            _genre = null;
 
             string directory = Path.GetDirectoryName(Path.GetFullPath(filename));
             Directory.CreateDirectory(directory);

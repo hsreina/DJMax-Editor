@@ -21,7 +21,7 @@ namespace DJMaxEditor.Preview
     /// it, which is the way round the TechMania skin manifest for this set states it too
     /// (<c>"columns": 10</c> on every entry, whatever the file's dimensions).</para>
     /// </summary>
-    internal sealed class TechnikaNoteSprite
+    internal sealed class TechnikaNoteSprite : IDisposable
     {
         /// <summary>Frames in an arcade note strip. Every animated piece in the TECHNIKA note set
         /// is a ten frame loop; the packaged sheets this renderer draws are all ten.</summary>
@@ -36,6 +36,8 @@ namespace DJMaxEditor.Preview
         private const double StemFraction = 0.08;
 
         private readonly Image[] _frames;
+        private readonly bool _ownsFrames;
+        private bool _disposed;
 
         private Image[] _stems;
 
@@ -43,11 +45,46 @@ namespace DJMaxEditor.Preview
 
         private int _peakFrame = -1;
 
-        private TechnikaNoteSprite(Image[] frames, double frameSize, double frameWidth)
+        private TechnikaNoteSprite(Image[] frames, double frameSize, double frameWidth, bool ownsFrames)
         {
             _frames = frames;
+            _ownsFrames = ownsFrames;
             FrameSize = frameSize;
             FrameWidth = frameWidth;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
+            if (_stems != null)
+            {
+                for (int i = 0; i < _stems.Length; i++)
+                {
+                    Image stem = _stems[i];
+                    if (stem != null && (i >= _frames.Length || !object.ReferenceEquals(stem, _frames[i])))
+                    {
+                        stem.Dispose();
+                    }
+                    _stems[i] = null;
+                }
+            }
+
+            if (_ownsFrames && _frames != null)
+            {
+                for (int i = 0; i < _frames.Length; i++)
+                {
+                    if (_frames[i] != null)
+                    {
+                        _frames[i].Dispose();
+                        _frames[i] = null;
+                    }
+                }
+            }
         }
 
         /// <summary>Frames in the loop. One for a still image.</summary>
@@ -358,7 +395,7 @@ namespace DJMaxEditor.Preview
 
             double height = copy[0].Height;
             double width = copy[0].Width;
-            return new TechnikaNoteSprite(copy, height, width);
+            return new TechnikaNoteSprite(copy, height, width, true);
         }
 
         /// <summary>The brightest frame's index, or the midpoint when the measurement cannot
@@ -470,36 +507,59 @@ namespace DJMaxEditor.Preview
         /// cloned out of the source bitmap, so the shared resource image is never drawn against
         /// and never disposed.
         /// </summary>
-        internal static TechnikaNoteSprite Slice(Image source)
+        internal static TechnikaNoteSprite Slice(Image source, bool ownsSource = false)
         {
             int width = source.Width;
             int height = source.Height;
             if (width <= 0 || height <= 0)
             {
-                return new TechnikaNoteSprite(new Image[] { source }, height, width);
+                return new TechnikaNoteSprite(new Image[] { source }, height, width, ownsSource);
             }
 
             int frameWidth = FrameWidthOf(width, height);
             if (frameWidth <= 0)
             {
-                return new TechnikaNoteSprite(new Image[] { source }, height, width);
+                return new TechnikaNoteSprite(new Image[] { source }, height, width, ownsSource);
             }
 
             var bitmap = source as Bitmap;
             if (bitmap == null)
             {
-                return new TechnikaNoteSprite(new Image[] { source }, height, width);
+                return new TechnikaNoteSprite(new Image[] { source }, height, width, ownsSource);
             }
 
             int count = width / frameWidth;
             var frames = new Image[count];
-            for (int i = 0; i < count; i++)
+            try
             {
-                frames[i] = bitmap.Clone(
-                    new Rectangle(i * frameWidth, 0, frameWidth, height),
-                    PixelFormat.Format32bppArgb);
+                for (int i = 0; i < count; i++)
+                {
+                    frames[i] = bitmap.Clone(
+                        new Rectangle(i * frameWidth, 0, frameWidth, height),
+                        PixelFormat.Format32bppArgb);
+                }
             }
-            return new TechnikaNoteSprite(frames, height, frameWidth);
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (frames[i] != null)
+                    {
+                        frames[i].Dispose();
+                    }
+                }
+                if (ownsSource)
+                {
+                    source.Dispose();
+                }
+                throw;
+            }
+
+            if (ownsSource)
+            {
+                source.Dispose();
+            }
+            return new TechnikaNoteSprite(frames, height, frameWidth, true);
         }
 
         /// <summary>
@@ -558,7 +618,7 @@ namespace DJMaxEditor.Preview
     /// themselves cached resource bitmaps, and the clones each sprite hands out are owned by this
     /// cache for the life of the process, matching the timeline art's scaled-image cache.</para>
     /// </summary>
-    internal sealed class TechnikaNoteSprites
+    internal sealed class TechnikaNoteSprites : IDisposable
     {
         /// <summary>
         /// Packaged glyph per note kind, keyed by the arcade's own file name: the same sheets the
@@ -1049,7 +1109,7 @@ namespace DJMaxEditor.Preview
         private TechnikaNoteSprite LoadLocal(string name)
         {
             Bitmap bitmap = LoadLocalBitmap(name);
-            return bitmap == null ? null : TechnikaNoteSprite.Slice(bitmap);
+            return bitmap == null ? null : TechnikaNoteSprite.Slice(bitmap, ownsSource: true);
         }
 
         /// <summary>
@@ -1272,7 +1332,27 @@ namespace DJMaxEditor.Preview
             {
                 return false;
             }
+            DisposeCachedSprites();
             _localRoot = root;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            DisposeCachedSprites();
+        }
+
+        private void DisposeCachedSprites()
+        {
+            var unique = new HashSet<TechnikaNoteSprite>();
+            CollectSprites(unique, _cache.Values);
+            CollectSprites(unique, _lines.Values);
+            CollectSprites(unique, _trailCaps.Values);
+            CollectSprites(unique, _trailBodies.Values);
+            CollectSprites(unique, _packagedSheets.Values);
+            if (_ring != null) unique.Add(_ring);
+            if (_coolBomb != null) unique.Add(_coolBomb);
+
             _cache.Clear();
             _lines.Clear();
             _trailCaps.Clear();
@@ -1282,7 +1362,24 @@ namespace DJMaxEditor.Preview
             _ringResolved = false;
             _coolBomb = null;
             _coolBombResolved = false;
-            return true;
+
+            foreach (TechnikaNoteSprite sprite in unique)
+            {
+                sprite.Dispose();
+            }
+        }
+
+        private static void CollectSprites(
+            HashSet<TechnikaNoteSprite> target,
+            IEnumerable<TechnikaNoteSprite> source)
+        {
+            foreach (TechnikaNoteSprite sprite in source)
+            {
+                if (sprite != null)
+                {
+                    target.Add(sprite);
+                }
+            }
         }
 
         /// <summary>
@@ -1399,10 +1496,20 @@ namespace DJMaxEditor.Preview
             }
 
             TechnikaNoteSprite sprite = null;
-            Bitmap sheet = LoadBitmap(name);
-            if (sheet != null)
+            Bitmap embeddedT3 = DJMaxEditor.Controls.Editor.Renderers.TechnikaHdAssets.LoadEmbeddedSheet(name);
+            if (embeddedT3 != null)
             {
-                sprite = TechnikaNoteSprite.Slice(sheet);
+                sprite = TechnikaNoteSprite.Slice(embeddedT3, ownsSource: true);
+            }
+            else
+            {
+                Bitmap sheet = LoadBitmap(name);
+                if (sheet != null)
+                {
+                    // ResourceManager.GetObject allocates a fresh Bitmap per getter call;
+                    // hand ownership to Slice so the source sheet is disposed after cloning frames.
+                    sprite = TechnikaNoteSprite.Slice(sheet, ownsSource: true);
+                }
             }
 
             // Cache nulls too: a kind without a sheet would otherwise reslice for every note of

@@ -29,7 +29,7 @@ namespace DJMaxEditor.Files.Tech
             try
             {
                 playerData = TechmaniaChartSerializer.Parse(
-                    File.ReadAllBytes(filename), Math.Max(0, SelectedPatternIndex));
+                    SafeChartPath.ReadFileBytesBounded(filename), Math.Max(0, SelectedPatternIndex));
                 // Some DJMAX-converted patterns (e.g. Everything Star/Pop) start a long
                 // 0-*.ogg BGM stem but place no trailing end marker past the last keysound.
                 // Extend the document end so playback covers that audio tail.
@@ -62,6 +62,7 @@ namespace DJMaxEditor.Files.Tech
             }
 
             int endTick = playerData.MaxTick;
+            var durationCache = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             foreach (TrackData track in playerData.Tracks)
             {
                 if (track == null || track.Events == null)
@@ -84,17 +85,29 @@ namespace DJMaxEditor.Files.Tech
                         continue;
                     }
 
-                    string path = Path.Combine(chartDirectory, name);
-                    double seconds = OggVorbisDuration.TryGetSeconds(path);
+                    if (!SafeChartPath.TryResolveContainedPath(chartDirectory, name, out string path))
+                    {
+                        continue;
+                    }
+
+                    if (!durationCache.TryGetValue(path, out double seconds))
+                    {
+                        seconds = OggVorbisDuration.TryGetSeconds(path);
+                        durationCache[path] = seconds;
+                    }
                     if (seconds <= 0.0)
                     {
                         continue;
                     }
 
-                    int tail = evt.Tick + SecondsToNativeTicks(seconds, playerData.Tempo);
+                    long tail = (long)evt.Tick + SecondsToNativeTicks(seconds, playerData.Tempo);
+                    if (tail > PlayerData.MaxSafeTick)
+                    {
+                        tail = PlayerData.MaxSafeTick;
+                    }
                     if (tail > endTick)
                     {
-                        endTick = tail;
+                        endTick = (int)tail;
                     }
                 }
             }
@@ -127,6 +140,10 @@ namespace DJMaxEditor.Files.Tech
             {
                 return 0;
             }
+            if (ticks >= PlayerData.MaxSafeTick)
+            {
+                return PlayerData.MaxSafeTick;
+            }
 
             return (int)Math.Ceiling(ticks);
         }
@@ -139,9 +156,17 @@ namespace DJMaxEditor.Files.Tech
         {
             try
             {
-                return TechmaniaChartSerializer.ListPatterns(File.ReadAllBytes(filename));
+                return TechmaniaChartSerializer.ListPatterns(SafeChartPath.ReadFileBytesBounded(filename));
             }
             catch (ChartLoadException)
+            {
+                return null;
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+            catch (UnauthorizedAccessException)
             {
                 return null;
             }

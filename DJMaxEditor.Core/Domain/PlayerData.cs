@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 
 namespace DJMaxEditor.DJMax
@@ -25,6 +26,17 @@ namespace DJMaxEditor.DJMax
         /// <summary>TECHMANIA track.tech container metadata retained for round trips.</summary>
         public Files.Tech.TechMetadata TechMetadata { get; set; }
 
+        /// <summary>EZ2ON native EZFF (.ez/.ezi) container metadata retained for round trips.</summary>
+        public Files.Ez2On.EzffMetadata EzffMetadata { get; set; }
+
+        /// <summary>
+        /// Chart clock/scroll freeze events (BMS <c>#STOPxx</c> / channel <c>09</c>, EZFF <c>StopTime</c>).
+        /// </summary>
+        public List<ChartStopEvent> Stops { get; } = new List<ChartStopEvent>();
+
+        /// <summary>Per-track Mute (M) / Solo (S) playback gating state.</summary>
+        public TrackAudioMixer TrackMixer { get; } = new TrackAudioMixer();
+
         public byte Version { get; set; }
 
         /****** tmp Debug *******/
@@ -35,21 +47,34 @@ namespace DJMaxEditor.DJMax
         public float Tempo { get; set; }
 
         private uint m_headerEndTick;
+        private int m_audioEndTick;
 
         /// <summary>
-        /// Authored chart end. Takes the max of: file header end tick, last event start across
-        /// all tracks, and <see cref="TrackDuration"/> converted at the Player's 48-ticks-per-beat
-        /// rate — so an audio tail past the last note still plays.
+        /// Authored chart end. Takes the max of: file header end tick, last event end
+        /// (including long-note durations) across all tracks, stops, and <see cref="TrackDuration"/>
+        /// converted at the Player's 48-ticks-per-beat rate.
         /// </summary>
         public uint HeaderEndTick {
             get
             {
-                return (uint)Math.Max(0, ResolveEndTick());
+                return (uint)Math.Max(0, ResolveAuthoredEndTick());
             }
             set
             {
                 m_headerEndTick = value;
             }
+        }
+
+        /// <summary>
+        /// Runtime audio-tail end tick derived from the decoded lengths of loaded backing/keysound
+        /// samples (computed tempo- and stop-accurately after FMOD loads audio). Included in
+        /// <see cref="MaxTick"/> and <see cref="VirtualMaxTick"/> so playback and timelines do not
+        /// cut off before long BGM/MR stems or trailing keysounds finish ringing.
+        /// </summary>
+        public int AudioEndTick
+        {
+            get => m_audioEndTick;
+            set => m_audioEndTick = value <= 0 ? 0 : Math.Min(value, MaxSafeTick);
         }
         /****** tmp Debug *******/
 
@@ -71,7 +96,9 @@ namespace DJMaxEditor.DJMax
             private set;
         }
 
-        public int VirtualMaxTick => MaxTick * EventData.VirtualTickSize;
+        public const int MaxSafeTick = int.MaxValue / EventData.VirtualTickSize;
+
+        public int VirtualMaxTick => Math.Min(Math.Max(0, MaxTick), MaxSafeTick) * EventData.VirtualTickSize;
 
         public int VirtualCurrentTick { get; private set; } = 0;
 
@@ -88,10 +115,25 @@ namespace DJMaxEditor.DJMax
         public int CurrentTick
         {
             get => VirtualCurrentTick / EventData.VirtualTickSize;
-            set => VirtualCurrentTick = value * EventData.VirtualTickSize;
+            set
+            {
+                long scaled = (long)value * EventData.VirtualTickSize;
+                if (scaled < 0)
+                {
+                    VirtualCurrentTick = 0;
+                }
+                else if (scaled > int.MaxValue)
+                {
+                    VirtualCurrentTick = int.MaxValue;
+                }
+                else
+                {
+                    VirtualCurrentTick = (int)scaled;
+                }
+            }
         }
 
-        /// <summary>Playback and canvas end — same as <see cref="HeaderEndTick"/>.</summary>
+        /// <summary>Effective playback and canvas end — max of authored end and loaded audio tail.</summary>
         public int MaxTick => ResolveEndTick();
 
         public PlayerData()
@@ -131,6 +173,8 @@ namespace DJMaxEditor.DJMax
             // song end and stopped playback at the last note.
             Instruments.Clear();
             Tracks.Clear();
+            Stops.Clear();
+            m_audioEndTick = 0;
         }
 
         #endregion // public defs
@@ -138,16 +182,29 @@ namespace DJMaxEditor.DJMax
         #region private defs
 
         /// <summary>
-        /// Effective document end: file header, last event on any track, and audio length from
+        /// Authored document end: file header, last event/LN tail on any track, stops, and
         /// <see cref="TrackDuration"/>.
         /// </summary>
-        private int ResolveEndTick()
+        private int ResolveAuthoredEndTick()
         {
             int end = Tracks != null ? Math.Max(0, Tracks.MaxTick) : 0;
 
-            if (m_headerEndTick > (uint)end)
+            if (Stops != null && Stops.Count > 0)
             {
-                end = (int)m_headerEndTick;
+                for (int i = 0; i < Stops.Count; i++)
+                {
+                    ChartStopEvent stop = Stops[i];
+                    if (stop != null && stop.Tick > end)
+                    {
+                        end = stop.Tick;
+                    }
+                }
+            }
+
+            uint clampedHeader = m_headerEndTick > (uint)MaxSafeTick ? (uint)MaxSafeTick : m_headerEndTick;
+            if (clampedHeader > (uint)end)
+            {
+                end = (int)clampedHeader;
             }
 
             int fromDuration = EndTickFromTrackDuration();
@@ -156,7 +213,20 @@ namespace DJMaxEditor.DJMax
                 end = fromDuration;
             }
 
-            return end;
+            return Math.Min(end, MaxSafeTick);
+        }
+
+        /// <summary>
+        /// Effective playback and canvas end: authored end extended to cover loaded audio tails.
+        /// </summary>
+        private int ResolveEndTick()
+        {
+            int end = ResolveAuthoredEndTick();
+            if (m_audioEndTick > end)
+            {
+                end = m_audioEndTick;
+            }
+            return Math.Min(end, MaxSafeTick);
         }
 
         /// <summary>
@@ -164,7 +234,9 @@ namespace DJMaxEditor.DJMax
         /// </summary>
         private int EndTickFromTrackDuration()
         {
-            if (TrackDuration <= 0f || Tempo <= 0f)
+            if (TrackDuration <= 0f || Tempo <= 0f ||
+                float.IsNaN(TrackDuration) || float.IsInfinity(TrackDuration) ||
+                float.IsNaN(Tempo) || float.IsInfinity(Tempo))
             {
                 return 0;
             }
@@ -173,6 +245,11 @@ namespace DJMaxEditor.DJMax
             if (double.IsNaN(ticks) || double.IsInfinity(ticks) || ticks <= 0.0)
             {
                 return 0;
+            }
+
+            if (ticks >= MaxSafeTick)
+            {
+                return MaxSafeTick;
             }
 
             return (int)Math.Ceiling(ticks);

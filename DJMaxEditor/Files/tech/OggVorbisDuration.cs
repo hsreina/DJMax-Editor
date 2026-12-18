@@ -36,6 +36,21 @@ namespace DJMaxEditor.Files.Tech
             }
         }
 
+        private static bool ReadExact(Stream stream, byte[] buffer, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int n = stream.Read(buffer, offset, count - offset);
+                if (n <= 0)
+                {
+                    return false;
+                }
+                offset += n;
+            }
+            return true;
+        }
+
         private static double ReadSeconds(Stream stream)
         {
             int sampleRate = 0;
@@ -45,7 +60,7 @@ namespace DJMaxEditor.Files.Tech
 
             while (true)
             {
-                if (stream.Read(header, 0, 27) < 27)
+                if (!ReadExact(stream, header, 27))
                 {
                     break;
                 }
@@ -58,8 +73,7 @@ namespace DJMaxEditor.Files.Tech
 
                 long granule = BitConverter.ToInt64(header, 6);
                 int pageSegments = header[26];
-                if (pageSegments <= 0 ||
-                    stream.Read(segmentTable, 0, pageSegments) < pageSegments)
+                if (pageSegments > 0 && !ReadExact(stream, segmentTable, pageSegments))
                 {
                     break;
                 }
@@ -73,7 +87,7 @@ namespace DJMaxEditor.Files.Tech
                 if (sampleRate == 0 && payload >= 16)
                 {
                     var body = new byte[payload];
-                    if (stream.Read(body, 0, payload) < payload)
+                    if (!ReadExact(stream, body, payload))
                     {
                         break;
                     }
@@ -91,7 +105,7 @@ namespace DJMaxEditor.Files.Tech
                         sampleRate = BitConverter.ToInt32(body, 12);
                     }
                 }
-                else
+                else if (payload > 0)
                 {
                     stream.Seek(payload, SeekOrigin.Current);
                 }

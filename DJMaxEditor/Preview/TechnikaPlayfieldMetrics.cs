@@ -207,22 +207,35 @@ namespace DJMaxEditor.Preview
         /// </summary>
         public static TechnikaPlayfieldFit Fit(double viewportWidth, double viewportHeight)
         {
+            return Fit(viewportWidth, viewportHeight, false);
+        }
+
+        /// <summary>
+        /// Letterboxes the cabinet into the viewport. When <paramref name="includeHeader"/> is
+        /// true, the full 1280x768 frame including the 72px arcade top plate is visible so
+        /// custom Technika stage themes can display their header bar and gauges.
+        /// </summary>
+        public static TechnikaPlayfieldFit Fit(
+            double viewportWidth,
+            double viewportHeight,
+            bool includeHeader)
+        {
             if (viewportWidth <= 0 || viewportHeight <= 0 ||
                 double.IsNaN(viewportWidth) || double.IsNaN(viewportHeight))
             {
                 return default(TechnikaPlayfieldFit);
             }
 
-            double contentHeight = NativeHeight - PlayfieldTop;
+            double contentTop = includeHeader ? 0.0 : PlayfieldTop;
+            double contentHeight = NativeHeight - contentTop;
             double scale = Math.Min(viewportWidth / NativeWidth, viewportHeight / contentHeight);
             if (scale <= 0 || double.IsInfinity(scale))
             {
                 return default(TechnikaPlayfieldFit);
             }
 
-            // Shift Y so arcade PlayfieldTop lands at the top of the letterboxed content.
             double offsetY = ((viewportHeight - (contentHeight * scale)) / 2.0) -
-                (PlayfieldTop * scale);
+                (contentTop * scale);
 
             return new TechnikaPlayfieldFit(
                 scale,

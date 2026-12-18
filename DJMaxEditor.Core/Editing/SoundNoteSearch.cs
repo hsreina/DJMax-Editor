@@ -18,13 +18,20 @@ namespace DJMaxEditor.Editor
         /// </summary>
         public static List<EventData> FindNotesByInstrumentName(PlayerData data, string query)
         {
-            if (data == null || string.IsNullOrWhiteSpace(query))
+            if (data == null || data.Tracks == null || string.IsNullOrWhiteSpace(query))
             {
                 return new List<EventData>();
             }
 
-            return data.Tracks.Events
-                .Where(ev => ev.EventType == EventType.Note
+            var events = data.Tracks.Events;
+            if (events == null || events.Length == 0)
+            {
+                return new List<EventData>();
+            }
+
+            return events
+                .Where(ev => ev != null
+                    && ev.EventType == EventType.Note
                     && ev.Instrument != null
                     && !string.IsNullOrEmpty(ev.Instrument.Name)
                     && ev.Instrument.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)

@@ -11,11 +11,12 @@
     <RootNamespace>DJMaxEditor</RootNamespace>
     <AssemblyName>DJMaxEditor</AssemblyName>
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <TargetFrameworkProfile>
     </TargetFrameworkProfile>
     <FileAlignment>512</FileAlignment>
     <IsWebBootstrapper>false</IsWebBootstrapper>
-    <PublishUrl>C:\Users\HSReina\Desktop\projects\dev\DJMax\DJMaxEditor\published\</PublishUrl>
+    <PublishUrl>publish\</PublishUrl>
     <Install>true</Install>
     <InstallFrom>Disk</InstallFrom>
     <UpdateEnabled>false</UpdateEnabled>
@@ -56,13 +57,7 @@
     <Prefer32Bit>false</Prefer32Bit>
   </PropertyGroup>
   <PropertyGroup>
-    <ManifestCertificateThumbprint>97EFAAD041740E1A2C0401960C8A12B9B45C4AC3</ManifestCertificateThumbprint>
-  </PropertyGroup>
-  <PropertyGroup>
-    <ManifestKeyFile>DJMaxEditor_TemporaryKey.pfx</ManifestKeyFile>
-  </PropertyGroup>
-  <PropertyGroup>
-    <GenerateManifests>true</GenerateManifests>
+    <GenerateManifests>false</GenerateManifests>
   </PropertyGroup>
   <PropertyGroup>
     <SignManifests>false</SignManifests>
@@ -147,34 +142,12 @@
       <DependentUpon>AboutForm.cs</DependentUpon>
     </Compile>
     <Compile Include="AudioPlayer\AudioPlayerFmodEx.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineCoordinateSystem.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineEventIndex.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineFrame.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineItem.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineInputBindings.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRow.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRowRange.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineRulerCalculator.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineTimeRange.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineViewport.cs" />
-    <Compile Include="Controls\TimelineV2\TimelinePerformanceMonitor.cs" />
-    <Compile Include="Controls\TimelineV2\PlaybackFrameScheduler.cs" />
-    <Compile Include="Controls\TimelineV2\TechnikaNoteClassifier.cs" />
-    <Compile Include="Controls\TimelineV2\TimelineV2Control.cs">
+    <Compile Include="Controls\VerticalEditor\VerticalChartRenderer.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalChartSurface.cs">
       <SubType>UserControl</SubType>
     </Compile>
-    <Compile Include="Controls\TimelineV2\Projection\ITimelineProjection.cs" />
-    <Compile Include="Controls\TimelineV2\Projection\RawTrackProjection.cs" />
-    <Compile Include="Controls\TimelineV2\Projection\TimelineProjectionResult.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\FallbackArtRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\GridRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\ItemRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\MinimapRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\PlayheadRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\RulerRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TechnikaNoteArt.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TimelineRenderer.cs" />
-    <Compile Include="Controls\TimelineV2\Renderers\TimelineRenderTheme.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalEditorLayout.cs" />
+    <Compile Include="Controls\VerticalEditor\VerticalWaveformCache.cs" />
     <Compile Include="Editor\Commands\StudioCommand.cs" />
     <Compile Include="Editor\Commands\StudioCommandRegistry.cs" />
     <Compile Include="Editor\EditorSurfaceSelection.cs" />
@@ -188,6 +161,7 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="Preview\GameplayPreviewProjector.cs" />
+    <Compile Include="Preview\IGameplayPlayfieldRenderer.cs" />
     <Compile Include="Preview\TechnikaCountIn.cs" />
     <Compile Include="Preview\TechnikaEffectors.cs" />
     <Compile Include="Preview\TechnikaHitEffectProfile.cs" />
@@ -197,6 +171,13 @@
     <Compile Include="Preview\TechnikaPlayfieldRenderer.cs" />
     <Compile Include="Preview\TechnikaPlayfieldTheme.cs" />
     <Compile Include="Preview\TechnikaSpriteStyles.cs" />
+    <Compile Include="Preview\TechnikaStageTheme.cs" />
+    <Compile Include="Preview\RespectVSkinCatalog.cs" />
+    <Compile Include="Preview\RespectVSkinSet.cs" />
+    <Compile Include="Preview\VsrgPlayfieldProjection.cs" />
+    <Compile Include="Preview\VsrgPlayfieldRenderer.cs" />
+    <Compile Include="Preview\CyclonPlayfieldProjection.cs" />
+    <Compile Include="Preview\CyclonPlayfieldRenderer.cs" />
     <Compile Include="UI\StudioDesignSystem.cs" />
     <Compile Include="UI\StudioCommandPaletteForm.cs">
       <SubType>Form</SubType>
@@ -213,6 +194,12 @@
       <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="UI\StudioTheme.cs" />
+    <Compile Include="UI\StudioLocale.cs" />
+    <Compile Include="UI\StudioScrollBar.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="Controls\Editor\HorizontalTrackRoleResolver.cs" />
+    <Compile Include="Preview\TechnikaNoteArt.cs" />
     <Compile Include="Video\BgaClockMap.cs" />
     <Compile Include="Video\BgaPlayer.cs" />
     <Compile Include="Video\BgaPreviewControl.cs">
@@ -221,37 +208,41 @@
     <Compile Include="Video\BgaPreviewForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="Video\BgaAttachmentHelper.cs" />
     <Compile Include="Video\BgaSourceResolver.cs" />
     <Compile Include="Video\IBgaSource.cs" />
     <Compile Include="Video\MediaFoundationBgaSource.cs" />
-    <Compile Include="Video\NullBgaSource.cs" />
     <Compile Include="Controls\Editor\DisplayRefreshRate.cs" />
+    <Compile Include="Controls\Editor\DibBackBuffer.cs" />
     <Compile Include="Controls\Editor\EditorRenderControl.cs">
       <SubType>UserControl</SubType>
     </Compile>
     <Compile Include="Controls\Editor\EditorRenderControl.Designer.cs">
       <DependentUpon>EditorRenderControl.cs</DependentUpon>
     </Compile>
-    <Compile Include="Controls\Editor\FrameRateLimiter.cs" />
     <Compile Include="Controls\Editor\Handlers\ChangeEventDataPositionHandler.cs" />
     <Compile Include="Controls\Editor\Handlers\EventDataHandler.cs" />
     <Compile Include="Controls\Editor\GraphicsWrapper.cs" />
     <Compile Include="Controls\Editor\Handlers\EventRequestHandler.cs" />
-    <Compile Include="Controls\Editor\RenderPacer.cs" />
     <Compile Include="Controls\Editor\Renderers\EventsRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Events\ClassicSpriteEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Cyclon\CyclonEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\EventDisplayMode.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Null\NullEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Technika\TechnikaEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\EventRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Events\RespectVNoteEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Events\Trilogy\TrilogyEventRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Renderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\CyclonHdAssets.cs" />
     <Compile Include="Controls\Editor\Renderers\TechnikaHdAssets.cs" />
     <Compile Include="Controls\Editor\Renderers\TracksRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\ZonesRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Cyclon\CyclonZoneRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Zones\Ez2On\Ez2OnZoneRenderers.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Null\NullZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Respect\Respect5kZoneRenderer.cs" />
+    <Compile Include="Controls\Editor\Renderers\Zones\Respect\RespectZoneRenderers.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Technika\TechnikaZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy4kZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy5kZoneRenderer.cs" />
@@ -259,7 +250,6 @@
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy7kZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\Trilogy\Trilogy8kZoneRenderer.cs" />
     <Compile Include="Controls\Editor\Renderers\Zones\ZoneRenderer.cs" />
-    <Compile Include="Controls\Editor\RenderTimer.cs" />
     <Compile Include="Files\tech\TechmaniaChartSerializer.cs" />
     <Compile Include="Files\tech\TechmaniaChartWriter.cs" />
     <Compile Include="Files\tech\TechPatternPickerForm.cs">
@@ -267,6 +257,10 @@
     </Compile>
     <Compile Include="Files\tech\TechOpenFile.cs" />
     <Compile Include="Files\tech\TechSaveFile.cs" />
+    <Compile Include="Files\tech\TechnikaNoteClassifier.cs" />
+    <Compile Include="Files\ez2on\EzffChartSerializer.cs" />
+    <Compile Include="Files\ez2on\EzffOpenFile.cs" />
+    <Compile Include="Files\ez2on\EzffSaveFile.cs" />
     <Compile Include="Files\tech\OggVorbisDuration.cs" />
     <Compile Include="Files\bms\BMESaveFile.cs" />
     <Compile Include="Files\bms\BmsChartSerializer.cs" />
@@ -274,12 +268,6 @@
     <Compile Include="Files\bms\BmsonSaveFile.cs" />
     <Compile Include="Files\bms\BmsOpenFile.cs" />
     <Compile Include="ColorScheme.cs" />
-    <Compile Include="Files\bms\SaveSettingsDialog.cs">
-      <SubType>Form</SubType>
-    </Compile>
-    <Compile Include="Files\bms\SaveSettingsDialog.Designer.cs">
-      <DependentUpon>SaveSettingsDialog.cs</DependentUpon>
-    </Compile>
     <Compile Include="Files\bytes\OpenSettingsDialog.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -294,6 +282,7 @@
     <Compile Include="Files\FormatDetection\FormatDetectionResult.cs" />
     <Compile Include="Files\FormatDetection\ChartFormatDetector.cs" />
     <Compile Include="Files\File.cs" />
+    <Compile Include="Files\SafeChartPath.cs" />
     <Compile Include="Files\FilesHandler.cs" />
     <Compile Include="Files\IOpenFile.cs" />
     <Compile Include="Files\ISaveFile.cs" />
@@ -310,12 +299,6 @@
     <Compile Include="Files\SaveHandler.cs" />
     <Compile Include="Files\bytes\TQOpenFile.cs" />
     <Compile Include="Files\bytes\TrailerChartReader.cs" />
-    <Compile Include="libs\fmod\fmod\fmod.cs" />
-    <Compile Include="libs\fmod\fmod\fmod_dsp.cs" />
-    <Compile Include="libs\fmod\fmod\fmod_errors.cs" />
-    <Compile Include="libs\FormUpload.cs" />
-    <Compile Include="libs\GDI.cs" />
-    <Compile Include="libs\Serializer.cs" />
     <Compile Include="libs\WinFormsUI\Docking\AutoHideStripBase.cs">
       <SubType>Component</SubType>
     </Compile>
@@ -441,12 +424,6 @@
       <DependentUpon>EditorForm.cs</DependentUpon>
     </Compile>
     <Compile Include="Controls\Editor\EventSelect\EventSelectMode.cs" />
-    <Compile Include="Panels\EventsListForm.cs">
-      <SubType>Form</SubType>
-    </Compile>
-    <Compile Include="Panels\EventsListForm.Designer.cs">
-      <DependentUpon>EventsListForm.cs</DependentUpon>
-    </Compile>
     <Compile Include="Panels\FModForm.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -459,12 +436,6 @@
     <Compile Include="Panels\NoteSelectForm.Designer.cs">
       <DependentUpon>NoteSelectForm.cs</DependentUpon>
     </Compile>
-    <Compile Include="Panels\PerformancesForm.cs">
-      <SubType>Form</SubType>
-    </Compile>
-    <Compile Include="Panels\PerformancesForm.Designer.cs">
-      <DependentUpon>PerformancesForm.cs</DependentUpon>
-    </Compile>
     <Compile Include="Panels\PropertiesForm.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -475,6 +446,9 @@
     <Compile Include="DJMRessources.cs" />
     <Compile Include="Controls\Editor\EditorControl.cs">
       <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="Controls\Editor\EditorControl.Headers.cs">
+      <DependentUpon>EditorControl.cs</DependentUpon>
     </Compile>
     <Compile Include="Controls\Editor\EditorControl.Designer.cs">
       <DependentUpon>EditorControl.cs</DependentUpon>
@@ -494,7 +468,6 @@
     <Compile Include="FindSoundNotesForm.cs">
       <SubType>Form</SubType>
     </Compile>
-    <Compile Include="PlayerEventsListProxy.cs" />
     <Compile Include="PlayTickDialog.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -537,9 +510,6 @@
     <EmbeddedResource Include="Controls\Editor\EditorRenderControl.resx">
       <DependentUpon>EditorRenderControl.cs</DependentUpon>
     </EmbeddedResource>
-    <EmbeddedResource Include="Files\bms\SaveSettingsDialog.resx">
-      <DependentUpon>SaveSettingsDialog.cs</DependentUpon>
-    </EmbeddedResource>
     <EmbeddedResource Include="Files\bytes\OpenSettingsDialog.resx">
       <DependentUpon>OpenSettingsDialog.cs</DependentUpon>
     </EmbeddedResource>
@@ -564,17 +534,11 @@
     <EmbeddedResource Include="MainForm.resx">
       <DependentUpon>MainForm.cs</DependentUpon>
     </EmbeddedResource>
-    <EmbeddedResource Include="Panels\EventsListForm.resx">
-      <DependentUpon>EventsListForm.cs</DependentUpon>
-    </EmbeddedResource>
     <EmbeddedResource Include="Panels\FModForm.resx">
       <DependentUpon>FModForm.cs</DependentUpon>
     </EmbeddedResource>
     <EmbeddedResource Include="Panels\NoteSelectForm.resx">
       <DependentUpon>NoteSelectForm.cs</DependentUpon>
-    </EmbeddedResource>
-    <EmbeddedResource Include="Panels\PerformancesForm.resx">
-      <DependentUpon>PerformancesForm.cs</DependentUpon>
     </EmbeddedResource>
     <EmbeddedResource Include="PlayTickDialog.resx">
       <DependentUpon>PlayTickDialog.cs</DependentUpon>
@@ -623,6 +587,54 @@
     <EmbeddedResource Include="Resources\TechnikaHD\LongBody.png">
       <LogicalName>DJMaxEditor.TechnikaHD.LongBody.png</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\Note_Basic.png">
+      <LogicalName>DJMaxEditor.Technika3.Note_Basic.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\longnote.png">
+      <LogicalName>DJMaxEditor.Technika3.longnote.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\notepressstart.png">
+      <LogicalName>DJMaxEditor.Technika3.notepressstart.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\notepressnote.png">
+      <LogicalName>DJMaxEditor.Technika3.notepressnote.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\notepressline.png">
+      <LogicalName>DJMaxEditor.Technika3.notepressline.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\noterepeat.png">
+      <LogicalName>DJMaxEditor.Technika3.noterepeat.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\repeattail.png">
+      <LogicalName>DJMaxEditor.Technika3.repeattail.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\noterepeatline.png">
+      <LogicalName>DJMaxEditor.Technika3.noterepeatline.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\long_note_line.png">
+      <LogicalName>DJMaxEditor.Technika3.long_note_line.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\long_note_end.png">
+      <LogicalName>DJMaxEditor.Technika3.long_note_end.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\longnotehold.png">
+      <LogicalName>DJMaxEditor.Technika3.longnotehold.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\longholdgauge.png">
+      <LogicalName>DJMaxEditor.Technika3.longholdgauge.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\longholdgaugein.png">
+      <LogicalName>DJMaxEditor.Technika3.longholdgaugein.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\line_nor_end.png">
+      <LogicalName>DJMaxEditor.Technika3.line_nor_end.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\line_in_end.png">
+      <LogicalName>DJMaxEditor.Technika3.line_in_end.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Technika3\longnoteline.png">
+      <LogicalName>DJMaxEditor.Technika3.longnoteline.png</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="Panels\PropertiesForm.resx">
       <DependentUpon>PropertiesForm.cs</DependentUpon>
     </EmbeddedResource>
@@ -641,7 +653,6 @@
     </EmbeddedResource>
     <None Include="app.config" />
     <None Include="app.manifest" />
-    <None Include="DJMaxEditor_TemporaryKey.pfx" />
     <None Include="layout.config">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -658,9 +669,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="arrow.ico" />
-    <Content Include="libs\fmod\fmod.dll">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </Content>
+    <Content Include="libs\WinFormsUI\Docking\DockPanel.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\DockIndicator_PaneDiamond.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\DockIndicator_PaneDiamond_Bottom.bmp" />
     <Content Include="libs\WinFormsUI\Docking\Resources\Dockindicator_PaneDiamond_Fill.bmp" />
@@ -762,40 +771,13 @@
     <None Include="Resources\DockPane_Dock.bmp" />
     <None Include="Resources\DockPane_Close.bmp" />
     <Content Include="libs\fmod\fmodex.dll">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="libs\WinFormsUI\Docking\DockPanel.bmp" />
-  </ItemGroup>
-  <ItemGroup>
-    <BootstrapperPackage Include=".NETFramework,Version=v4.0,Profile=Client">
-      <Visible>False</Visible>
-      <ProductName>Microsoft .NET Framework 4 Client Profile %28x86 and x64%29</ProductName>
-      <Install>true</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Client.3.5">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1 Client Profile</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Net.Framework.3.5.SP1">
-      <Visible>False</Visible>
-      <ProductName>.NET Framework 3.5 SP1</ProductName>
-      <Install>false</Install>
-    </BootstrapperPackage>
-    <BootstrapperPackage Include="Microsoft.Windows.Installer.3.1">
-      <Visible>False</Visible>
-      <ProductName>Windows Installer 3.1</ProductName>
-      <Install>true</Install>
-    </BootstrapperPackage>
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DJMaxEditor.Core\DJMaxEditor.Core.csproj">
       <Project>{1A89A68E-68E2-422B-A7D1-BE419CF2464A}</Project>
       <Name>DJMaxEditor.Core</Name>
-    </ProjectReference>
-    <ProjectReference Include="libs\UnpackMe.SDK.Standard\UnpackMe.SDK.Standard.csproj">
-      <Project>{4a0f82ae-f6ef-4063-a2ed-f3d8cee4c83a}</Project>
-      <Name>UnpackMe.SDK.Standard</Name>
     </ProjectReference>
   </ItemGroup>
   <ItemGroup />
@@ -808,16 +790,18 @@
   </Target>
   -->
   <!--
-    The TECHNIKA playfield resolves the owner's own arcade sprite extraction from
-    LocalAssets\Technika2 beside the exe (or the DJMAX_EDITOR_TECHNIKA_ASSETS env var).
-    Assets are machine-local and gitignored; this wildcard flows them to the output
-    folder when they exist, exactly like the reference project's Studio shell.
+    Machine-local unpacked skin/theme/Technika arcade assets live under $(ProjectDir)LocalAssets
+    (gitignored) and are incrementally synced into $(TargetDir)LocalAssets on every Build/Rebuild
+    so cleaning or deleting bin\ never loses deployed skins.
   -->
-  <ItemGroup>
-    <Content Include="LocalAssets\Technika2\**\*.png">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-  </ItemGroup>
+  <Target Name="SyncLocalAssets" AfterTargets="Build" Condition="Exists('$(ProjectDir)LocalAssets')">
+    <ItemGroup>
+      <_LocalAssetFiles Include="$(ProjectDir)LocalAssets\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_LocalAssetFiles)"
+          DestinationFiles="@(_LocalAssetFiles->'$(TargetDir)LocalAssets\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
   <Import Project="..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets" Condition="Exists('..\packages\System.ValueTuple.4.6.2\build\net471\System.ValueTuple.targets')" />
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>

@@ -29,13 +29,14 @@ namespace DJMaxEditor.PropertyLayer
                 return _eventData.Tick;
             }
             set {
+                int clampedTick = Math.Max(0, Math.Min(PlayerData.MaxSafeTick, value));
                 if (_edits != null)
                 {
-                    _edits.MoveSelection(0, value * EventData.VirtualTickSize - _eventData.VirtualTick);
+                    _edits.MoveSelection(0, clampedTick * EventData.VirtualTickSize - _eventData.VirtualTick);
                 }
                 else
                 {
-                    _eventData.Tick = value;
+                    _eventData.Tick = clampedTick;
                 }
             }
         }
@@ -50,13 +51,15 @@ namespace DJMaxEditor.PropertyLayer
                 return _eventData.VirtualTick;
             }
             set {
+                int maxVirtualTick = PlayerData.MaxSafeTick * EventData.VirtualTickSize;
+                int clamped = Math.Max(0, Math.Min(maxVirtualTick, value));
                 if (_edits != null)
                 {
-                    _edits.MoveSelection(0, value - _eventData.VirtualTick);
+                    _edits.MoveSelection(0, clamped - _eventData.VirtualTick);
                 }
                 else
                 {
-                    _eventData.VirtualTick = value;
+                    _eventData.VirtualTick = clamped;
                 }
             }
         }

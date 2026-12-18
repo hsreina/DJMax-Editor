@@ -50,7 +50,7 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             );
         }
 
-        protected readonly Font InfoFont2 = new Font("Tahoma", 20, FontStyle.Bold);
+        protected static readonly Font InfoFont2 = new Font("Tahoma", 20, FontStyle.Bold);
 
         public DisplayMode DisplayMode { get; protected set; }
     }

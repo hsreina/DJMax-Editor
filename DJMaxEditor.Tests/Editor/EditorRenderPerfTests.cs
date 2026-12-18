@@ -44,16 +44,15 @@ namespace DJMaxEditor.Tests
             Console.WriteLine($"[PERF] tracks={trackCount} events={eventCount} maxTick={pd.MaxTick} tickPerMinute={pd.TickPerMinute}");
 
             var eventsRenderer = new EventsRenderer { Theme = new TechnikaThemeRenderer() };
-            var tracksRenderer = new TracksRenderer(eventsRenderer, new ZonesRenderer());
             var gw = new GraphicsWrapper();
-
-            var drawableZone = new Rectangle(0, 0, pd.VirtualMaxTick, trackCount * EventsRenderer.VirtualTrackheight);
-            int beatSize = EventData.VirtualTickSize * pd.TickPerMinute;
-            int blockSize = beatSize / PerfNoteValue;
-
+            using (var tracksRenderer = new TracksRenderer(eventsRenderer, new ZonesRenderer()))
             using (var bitmap = new Bitmap(PerfWidth, PerfHeight))
             using (var g = Graphics.FromImage(bitmap))
             {
+                var drawableZone = new Rectangle(0, 0, pd.VirtualMaxTick, trackCount * EventsRenderer.VirtualTrackheight);
+                int beatSize = Math.Max(1, EventData.VirtualTickSize * Math.Max(1, (int)pd.TickPerMinute));
+                int blockSize = Math.Max(1, beatSize / PerfNoteValue);
+
                 gw.UpdateGraphics(g);
                 foreach (bool split in new[] { false, true })
                 {
@@ -102,10 +101,12 @@ namespace DJMaxEditor.Tests
 
                 var upperBounds = new Rectangle(x, 0, viewW, upperPaneVt);
                 tracksRenderer.RenderTracskList(gw, pd.Tracks, upperBounds, beatSize, blockSize, pd.VirtualMaxTick, drawableZone);
+                tracksRenderer.RenderTrackEvents(gw, pd.Tracks, upperBounds, drawableZone);
                 if (split)
                 {
                     var lowerBounds = new Rectangle(x, lowerTop, viewW, lowerPaneVt);
                     tracksRenderer.RenderTracskList(gw, pd.Tracks, lowerBounds, beatSize, blockSize, pd.VirtualMaxTick, drawableZone);
+                    tracksRenderer.RenderTrackEvents(gw, pd.Tracks, lowerBounds, drawableZone);
                 }
 
                 g.Flush();

@@ -1,23 +1,17 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Threading;
 
 namespace DJMaxEditor.libs {
 
     public class Singleton<T> where T : class, new() {
 
         public static T GetInstance() {
-
-            if (null == _instance) {
-                Type type = typeof(T);
-                _instance = (T)Activator.CreateInstance(type, true);
-            }
-
-            return _instance;
+            return _instance.Value;
         }
 
-        private static T _instance;
+        private static readonly Lazy<T> _instance = new Lazy<T>(
+            () => (T)Activator.CreateInstance(typeof(T), true),
+            LazyThreadSafetyMode.ExecutionAndPublication);
 
     }
 }

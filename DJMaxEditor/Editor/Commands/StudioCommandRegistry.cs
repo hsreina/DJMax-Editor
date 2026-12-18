@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows.Forms;
+using DJMaxEditor.UI;
 
 namespace DJMaxEditor.Editor.Commands
 {
@@ -26,7 +27,12 @@ namespace DJMaxEditor.Editor.Commands
 
         public IEnumerable<StudioCommand> Commands
         {
-            get { return _commands.Values.OrderBy(command => command.Category).ThenBy(command => command.DisplayName); }
+            get
+            {
+                return _commands.Values
+                    .OrderBy(command => command.EnglishCategory)
+                    .ThenBy(command => command.EnglishDisplayName);
+            }
         }
 
         public void Register(StudioCommand command)
@@ -98,8 +104,12 @@ namespace DJMaxEditor.Editor.Commands
 
             return Commands.Where(command =>
                 command.Id.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                command.DisplayName.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                command.Category.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0);
+                command.EnglishDisplayName.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (!string.IsNullOrEmpty(command.ChineseDisplayName) &&
+                    command.ChineseDisplayName.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                command.EnglishCategory.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (!string.IsNullOrEmpty(command.ChineseCategory) &&
+                    command.ChineseCategory.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0));
         }
 
         public IEnumerable<StudioShortcutConflict> FindShortcutConflicts()
@@ -135,6 +145,12 @@ namespace DJMaxEditor.Editor.Commands
             StudioCommandContext activeContext,
             out string disabledExplanation)
         {
+            if (shortcut == Keys.None)
+            {
+                disabledExplanation = string.Empty;
+                return false;
+            }
+
             StudioCommand[] matches = _commands.Values
                 .Where(command =>
                     GetCurrentShortcut(command.Id) == shortcut &&
@@ -144,7 +160,7 @@ namespace DJMaxEditor.Editor.Commands
             if (matches.Length != 1)
             {
                 disabledExplanation = matches.Length > 1
-                    ? "Shortcut conflict: " + string.Join(", ", matches.Select(command => command.Id))
+                    ? StudioLocale.T("Shortcut conflict: ", "快捷键冲突：") + string.Join(", ", matches.Select(command => command.Id))
                     : string.Empty;
                 return false;
             }

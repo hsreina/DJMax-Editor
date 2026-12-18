@@ -329,13 +329,10 @@ namespace DJMaxEditor.Tests
                     control.Size = bitmap.Size;
                     control.Bind(new EditorDocumentContext(model, "render.pt"));
                     control.SetProfile(GameplayPreviewProfile.Technika);
-                    control.NoteZoom = 1.8f;
                     control.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
 
                     AssertTrue(bitmap.GetPixel(480, 270) != Color.Empty,
                         "preview produced no drawable frame");
-                    AssertTrue(control.NoteZoom == 1.8f,
-                        "preview note-size zoom was not retained");
                 }
             });
 

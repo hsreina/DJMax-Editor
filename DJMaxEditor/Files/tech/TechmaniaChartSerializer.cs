@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DJMaxEditor.Diagnostics;
 using DJMaxEditor.DJMax;
 using DJMaxEditor.Files.FormatDetection;
@@ -268,6 +269,11 @@ namespace DJMaxEditor.Files.Tech
 
         private static PlayerData ParsePattern(JsonElement pattern, TechMetadata metadata)
         {
+            if (pattern.ValueKind != JsonValueKind.Object)
+            {
+                throw new ChartLoadException(ChartLoadError.MalformedHeader,
+                    "TECHMANIA pattern entry must be a JSON object.");
+            }
             JsonElement meta = ElementProperty(pattern, "patternMetadata");
             double initBpm = DoubleProperty(meta, "initBpm", 0);
             if (initBpm <= 0)
@@ -301,9 +307,9 @@ namespace DJMaxEditor.Files.Tech
                     {
                         continue;
                     }
-                    metadata.TimeStops.Add(new TechTimeStop(
-                        IntProperty(entry, "pulse", 0),
-                        Math.Max(0, IntProperty(entry, "duration", 0))));
+                    int stopPulse = Math.Max(0, IntProperty(entry, "pulse", 0));
+                    int stopDur = Math.Max(0, IntProperty(entry, "duration", 0));
+                    metadata.TimeStops.Add(new TechTimeStop(stopPulse, stopDur));
                 }
             }
 
@@ -315,6 +321,17 @@ namespace DJMaxEditor.Files.Tech
                 IsReadOnly = false,
                 TechMetadata = metadata
             };
+
+            // Sync TECHMANIA timeStops (pulses, 240/beat) into PlayerData.Stops (48 BMS stop units/beat).
+            for (int i = 0; i < metadata.TimeStops.Count; i++)
+            {
+                TechTimeStop stop = metadata.TimeStops[i];
+                if (stop.Duration > 0)
+                {
+                    double bmsUnits = stop.Duration * (48.0 / PulsesPerBeat);
+                    player.Stops.Add(new ChartStopEvent(ToVirtual(stop.Pulse), bmsUnits, 0.0));
+                }
+            }
 
             // Added in index order: TracksList.GetTrackAtIndex is list-position based, so the
             // list position must equal Idx. Playable lanes, EOS markers, tempo, then the
@@ -570,8 +587,8 @@ namespace DJMaxEditor.Files.Tech
                         continue;
                     }
                     double bpm = DoubleProperty(entry, "bpm", 0);
-                    int pulse = IntProperty(entry, "pulse", 0);
-                    if (bpm <= 0)
+                    int pulse = Math.Max(0, IntProperty(entry, "pulse", 0));
+                    if (double.IsNaN(bpm) || double.IsInfinity(bpm) || bpm <= 0)
                     {
                         continue;
                     }
@@ -806,10 +823,15 @@ namespace DJMaxEditor.Files.Tech
                 VirtualDuration = (ushort)Math.Max(0, Math.Min(ushort.MaxValue, virtualDuration)),
                 Instrument = instrument,
                 Volume = (byte)Math.Max(0, Math.Min(100, note.Volume)),
-                Pan = (byte)Math.Max(0, Math.Min(127, (int)Math.Round(64 + (note.Pan * 0.64),
-                    MidpointRounding.AwayFromZero)))
+                Pan = ToModelPan(note.Pan)
             };
             return true;
+        }
+
+        private static byte ToModelPan(int techPan)
+        {
+            return (byte)Math.Max(0, Math.Min(127, (int)Math.Round(64 + (techPan * 0.64),
+                MidpointRounding.AwayFromZero)));
         }
 
         /// <summary>
@@ -889,6 +911,55 @@ namespace DJMaxEditor.Files.Tech
             else
             {
                 durationPulses = anchors[anchors.Count - 1];
+            }
+            if (double.IsNaN(durationPulses) || double.IsInfinity(durationPulses))
+            {
+                return 0;
+            }
+            return Math.Max(0, (int)Math.Round(durationPulses, MidpointRounding.AwayFromZero));
+        }
+
+        private static int DragDurationPulsesFromNodes(JsonArray nodes, string head)
+        {
+            if (nodes == null || nodes.Count < 2)
+            {
+                return 0;
+            }
+
+            var anchors = new List<double>(nodes.Count);
+            foreach (JsonNode packedNode in nodes)
+            {
+                if (!(packedNode is JsonValue val) || !val.TryGetValue(out string text) || string.IsNullOrEmpty(text))
+                {
+                    continue;
+                }
+                string[] parts = text.Split('|');
+                if (parts.Length >= 1 &&
+                    double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double anchorPulse) &&
+                    !double.IsNaN(anchorPulse) && !double.IsInfinity(anchorPulse))
+                {
+                    anchors.Add(anchorPulse);
+                }
+            }
+            if (anchors.Count < 2)
+            {
+                return 0;
+            }
+
+            int curveType = 0;
+            string[] headParts = (head ?? string.Empty).Split('|');
+            if (headParts.Length >= 8 && headParts[0] == "E" &&
+                int.TryParse(headParts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            {
+                curveType = parsed;
+            }
+
+            double durationPulses = (curveType == 1 && anchors.Count > 2)
+                ? (anchors[anchors.Count - 2] + (anchors[anchors.Count - 1] * 5f)) / 6f
+                : anchors[anchors.Count - 1];
+            if (double.IsNaN(durationPulses) || double.IsInfinity(durationPulses))
+            {
+                return 0;
             }
             return Math.Max(0, (int)Math.Round(durationPulses, MidpointRounding.AwayFromZero));
         }
@@ -982,6 +1053,11 @@ namespace DJMaxEditor.Files.Tech
                 }
             }
 
+            if (pulse < 0 || duration < 0)
+            {
+                return false;
+            }
+
             note = new PackedNote
             {
                 Type = type,
@@ -998,10 +1074,11 @@ namespace DJMaxEditor.Files.Tech
 
         private static int ToVirtual(int pulse)
         {
+            if (pulse <= 0) return 0;
             // pulse * 288 / 240, rounded away from zero; notes are never at negative pulses.
             long scaled = (long)pulse * VirtualTicksPerBeat;
             long rounded = (scaled + (PulsesPerBeat / 2)) / PulsesPerBeat;
-            return (int)Math.Max(int.MinValue, Math.Min(int.MaxValue, rounded));
+            return (int)Math.Min(int.MaxValue, rounded);
         }
 
         private static string StringProperty(JsonElement element, string name)

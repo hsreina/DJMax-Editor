@@ -51,7 +51,8 @@ namespace DJMaxEditor.Files.FormatDetection
             Format == ChartFormat.TrailerRespectV ||
             Format == ChartFormat.CyclonXml ||
             Format == ChartFormat.BmsClassic ||
-            Format == ChartFormat.TechmaniaTrack;
+            Format == ChartFormat.TechmaniaTrack ||
+            Format == ChartFormat.Ez2OnEzff;
 
         public override string ToString()
         {

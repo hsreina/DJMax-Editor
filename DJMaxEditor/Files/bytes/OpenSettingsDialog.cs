@@ -1,4 +1,5 @@
 ﻿using System.Windows.Forms;
+using DJMaxEditor.UI;
 
 namespace DJMaxEditor.Files.bytes
 {
@@ -7,6 +8,11 @@ namespace DJMaxEditor.Files.bytes
         public OpenSettingsDialog()
         {
             InitializeComponent();
+            Text = StudioLocale.T("Open Settings", "打开设置");
+            checkBox1.Text = StudioLocale.T("Rename .wav to .ogg", "将音频引用 .wav 重命名为 .ogg");
+            button2.Text = StudioLocale.T("OK", "确定");
+            button1.Text = StudioLocale.T("Cancel", "取消");
+            StudioTheme.ApplyToForm(this);
         }
 
         public bool RenameInst

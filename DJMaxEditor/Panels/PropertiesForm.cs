@@ -8,14 +8,13 @@ namespace DJMaxEditor
     public partial class PropertiesForm : ToolWindow
     {
         private EditorDocumentContext _document;
+        private readonly Label _advancedHeader;
 
         private const float PropertyFontSize = 8.5f;
 
         public PropertiesForm()
         {
             InitializeComponent();
-            TabText = "Inspector";
-            Text = "Inspector";
             propertyGrid1.Visible = true;
             propertyGrid1.Dock = DockStyle.Fill;
             propertyGrid1.BackColor = StudioDesignSystem.Deck;
@@ -28,19 +27,55 @@ namespace DJMaxEditor
             propertyGrid1.ViewBackColor = StudioDesignSystem.Void;
             propertyGrid1.ViewForeColor = StudioDesignSystem.Frost;
 
-            var advancedHeader = new Label
+            _advancedHeader = new Label
             {
                 AutoEllipsis = true,
                 BackColor = StudioDesignSystem.Deck,
                 Dock = DockStyle.Top,
-                Font = StudioDesignSystem.UtilityFont(PropertyFontSize),
+                Font = StudioDesignSystem.BodyFont(PropertyFontSize, System.Drawing.FontStyle.Bold),
                 ForeColor = StudioDesignSystem.BeatViolet,
                 Height = 26,
-                Padding = new Padding(10, 7, 0, 0),
-                Text = "ADVANCED  //  FORMAT-SPECIFIC PROPERTIES"
+                Padding = new Padding(10, 7, 0, 0)
             };
 
-            Controls.Add(advancedHeader);
+            Controls.Add(_advancedHeader);
+            StudioLocale.LanguageChanged += OnLanguageChanged;
+            ApplyLocale();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            StudioLocale.LanguageChanged -= OnLanguageChanged;
+            base.OnFormClosed(e);
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            ApplyLocale();
+        }
+
+        private void ApplyLocale()
+        {
+            TabText = StudioLocale.T("Inspector", "属性面板");
+            Text = TabText;
+            _advancedHeader.Text = StudioLocale.T(
+                "ADVANCED  //  FORMAT-SPECIFIC PROPERTIES",
+                "高级属性  //  谱面格式字段");
         }
 
         public object PropertyObject

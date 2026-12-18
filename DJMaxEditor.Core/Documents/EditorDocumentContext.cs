@@ -32,6 +32,31 @@ namespace DJMaxEditor.Editor
             Edits = new ChartEditController(this, undoManager);
             Clipboard = new ChartClipboardService(this);
             Interaction = new TimelineInteractionState();
+
+            AttachWeakUndoSelectionPruner(undoManager, Selection, Model);
+        }
+
+        private static void AttachWeakUndoSelectionPruner(
+            UndoManager undoManager,
+            ChartSelectionService selection,
+            PlayerData model)
+        {
+            var weakSelection = new WeakReference<ChartSelectionService>(selection);
+            var weakModel = new WeakReference<PlayerData>(model);
+            UndoManager.OnUndoRedoDelegate handler = null;
+            handler = (sender, args) =>
+            {
+                ChartSelectionService targetSelection;
+                PlayerData targetModel;
+                if (!weakSelection.TryGetTarget(out targetSelection) ||
+                    !weakModel.TryGetTarget(out targetModel))
+                {
+                    undoManager.OnUndoRedo -= handler;
+                    return;
+                }
+                targetSelection.PruneMissing(targetModel);
+            };
+            undoManager.OnUndoRedo += handler;
         }
 
         public PlayerData Model { get; private set; }

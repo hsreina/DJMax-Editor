@@ -53,7 +53,8 @@ namespace DJMaxEditor.Files.bytes
 
             r.Seek(num);
             ushort insCnt = r.U16();
-            int trackCnt = r.U16() & 0xFF;
+            ushort trackCntRaw = r.U16();
+            int trackCnt = trackCntRaw & 0xFF;
             ushort tickPerMinute = r.U16();
             float tempo = r.F32();
             uint tick1 = r.U32();
@@ -63,34 +64,43 @@ namespace DJMaxEditor.Files.bytes
 
             if (insCnt > MaxInstruments)
                 throw new ChartLoadException(ChartLoadError.InvalidCount, $"Instrument count {insCnt} is implausible.", num);
-            if (trackCnt > MaxTracks)
-                throw new ChartLoadException(ChartLoadError.InvalidCount, $"Track count {trackCnt} is implausible.", num + 2);
+            if (trackCntRaw > MaxTracks)
+                throw new ChartLoadException(ChartLoadError.InvalidCount, $"Track count {trackCntRaw} is implausible.", num + 2);
 
             playerData.Encrypted = false; // trailer charts are plaintext
             playerData.Version = 1;
-            playerData.TrackDuration = playTime;
-            playerData.TickPerMinute = tickPerMinute;
-            playerData.Tempo = tempo;
+            playerData.TrackDuration = (float.IsNaN(playTime) || float.IsInfinity(playTime) || playTime < 0f) ? 0f : playTime;
+            playerData.TickPerMinute = tickPerMinute > 0 ? tickPerMinute : (ushort)192;
+            playerData.Tempo = (float.IsNaN(tempo) || float.IsInfinity(tempo) || tempo <= 0f) ? 120f : tempo;
             playerData.HeaderEndTick = endTick;
 
             // Instrument table begins at offset 8.
             r.Seek(8);
             r.Require((long)insCnt * InstrumentStride, ChartLoadError.TruncatedInstrumentTable, "instrument table");
 
-            instruments.Add(new InstrumentData { InsNum = 0, Name = "none" });
+            var instrumentsById = new System.Collections.Generic.Dictionary<ushort, InstrumentData>(insCnt + 1);
+            var noneInstrument = new InstrumentData { InsNum = 0, Name = "none" };
+            instruments.Add(noneInstrument);
+            instrumentsById[0] = noneInstrument;
             for (int i = 0; i < insCnt; i++)
             {
                 ushort insNo = r.U16();
                 r.Skip(1);
                 string oggName = r.Str(0x40);
 
-                if (renameWavToOgg && oggName.IndexOf(".wav", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (renameWavToOgg)
                 {
-                    oggName = oggName.Replace(".wav", ".ogg").Replace(".WAV", ".ogg");
-                    stats.AudioRemappedWavToOgg++;
+                    string remapped = ReplaceCaseInsensitive(oggName, ".wav", ".ogg", out bool replaced);
+                    if (replaced)
+                    {
+                        oggName = remapped;
+                        stats.AudioRemappedWavToOgg++;
+                    }
                 }
 
-                instruments.Add(new InstrumentData { InsNum = insNo, Name = oggName });
+                var inst = new InstrumentData { InsNum = insNo, Name = oggName };
+                instruments.Add(inst);
+                instrumentsById[insNo] = inst;
                 stats.InstrumentsRead++;
             }
 
@@ -105,14 +115,17 @@ namespace DJMaxEditor.Files.bytes
                 stats.TracksRead++;
 
                 uint eventsCount = r.U32();
-                // Guard against runaway counts from malformed data before the per-read checks.
-                if ((long)eventsCount * EventStride > r.Available)
+                // Guard against runaway counts from malformed data and prevent reading past the trailer.
+                long maxBytesBeforeTrailer = Math.Max(0L, (long)num - r.Position);
+                if ((long)eventsCount * EventStride > Math.Min(r.Available, maxBytesBeforeTrailer))
                     throw new ChartLoadException(ChartLoadError.TruncatedTrack,
-                        $"Track '{trackName}' declares {eventsCount} events but the file is too short.", r.Position);
+                        $"Track '{trackName}' declares {eventsCount} events exceeding track data region before trailer.", r.Position);
 
+                var trackEvents = new System.Collections.Generic.List<EventData>((int)eventsCount);
                 for (uint index = 0; index < eventsCount; index++)
                 {
-                    uint tick = r.U32();
+                    uint rawTick = r.U32();
+                    int safeTick = rawTick > (uint)PlayerData.MaxSafeTick ? PlayerData.MaxSafeTick : (int)rawTick;
                     byte eventCode = r.U8();
 
                     switch (eventCode)
@@ -126,11 +139,11 @@ namespace DJMaxEditor.Files.bytes
                             ushort duration = r.U16();
                             r.Skip(1);
 
-                            InstrumentData inst = playerData.Instruments.SingleOrDefault(ins => ins.InsNum == insNo);
-                            track.AddEvent(new EventData
+                            instrumentsById.TryGetValue(insNo, out InstrumentData inst);
+                            trackEvents.Add(new EventData
                             {
                                 TrackId = trackIdx,
-                                Tick = (int)tick,
+                                Tick = safeTick,
                                 Attribute = attribute,
                                 Duration = duration,
                                 EventType = EventType.Note,
@@ -144,10 +157,10 @@ namespace DJMaxEditor.Files.bytes
                         {
                             byte volume = r.U8();
                             r.Skip(7);
-                            track.AddEvent(new EventData
+                            trackEvents.Add(new EventData
                             {
                                 TrackId = trackIdx,
-                                Tick = (int)tick,
+                                Tick = safeTick,
                                 EventType = EventType.Volume,
                                 Volume = volume
                             });
@@ -157,13 +170,16 @@ namespace DJMaxEditor.Files.bytes
                         {
                             float tempo2 = r.F32();
                             r.Skip(4);
-                            track.AddEvent(new EventData
+                            if (!float.IsNaN(tempo2) && !float.IsInfinity(tempo2) && tempo2 > 0f)
                             {
-                                TrackId = trackIdx,
-                                Tick = (int)tick,
-                                EventType = EventType.Tempo,
-                                Tempo = tempo2
-                            });
+                                trackEvents.Add(new EventData
+                                {
+                                    TrackId = trackIdx,
+                                    Tick = safeTick,
+                                    EventType = EventType.Tempo,
+                                    Tempo = tempo2
+                                });
+                            }
                             break;
                         }
                         case 4: // skip
@@ -175,6 +191,7 @@ namespace DJMaxEditor.Files.bytes
                     }
                     stats.EventsRead++;
                 }
+                track.AddEvents(trackEvents);
             }
 
             // Respect/trailer charts are editable in the shared in-memory model. Save-back to the
@@ -183,6 +200,34 @@ namespace DJMaxEditor.Files.bytes
             playerData.SourceFormat = ChartFormat.TrailerRespectV;
             stats.Player = playerData;
             return playerData;
+        }
+
+        private static string ReplaceCaseInsensitive(string source, string oldValue, string newValue, out bool replaced)
+        {
+            replaced = false;
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(oldValue))
+            {
+                return source;
+            }
+
+            int index = source.IndexOf(oldValue, StringComparison.OrdinalIgnoreCase);
+            if (index < 0)
+            {
+                return source;
+            }
+
+            replaced = true;
+            var sb = new System.Text.StringBuilder(source.Length);
+            int start = 0;
+            while (index >= 0)
+            {
+                sb.Append(source, start, index - start);
+                sb.Append(newValue);
+                start = index + oldValue.Length;
+                index = source.IndexOf(oldValue, start, StringComparison.OrdinalIgnoreCase);
+            }
+            sb.Append(source, start, source.Length - start);
+            return sb.ToString();
         }
 
         /// <summary>Bounds-checked forward/seek reader over a byte buffer. Never reads past the end.</summary>

@@ -21,7 +21,7 @@ namespace DJMaxEditor.Files.Tech
                 throw new ArgumentException("at least one pattern is required", "patterns");
             }
 
-            Text = "Open TECHMANIA track";
+            Text = StudioLocale.T("Open TECHMANIA track", "打开 TECHMANIA 谱面");
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -38,7 +38,9 @@ namespace DJMaxEditor.Files.Tech
                 AutoSize = true,
                 Dock = DockStyle.Top,
                 ForeColor = StudioDesignSystem.Muted,
-                Text = "This track packs several difficulties. Open which one?",
+                Text = StudioLocale.T(
+                    "This track packs several difficulties. Open which one?",
+                    "该谱面包内含多个难度，请选择要打开的谱面："),
                 Padding = new Padding(0, 0, 0, 8)
             };
 
@@ -66,11 +68,11 @@ namespace DJMaxEditor.Files.Tech
                 Padding = new Padding(0, 10, 0, 0),
                 WrapContents = false
             };
-            var open = StudioDesignSystem.CreateDeckButton("Open");
+            var open = StudioDesignSystem.CreateDeckButton(StudioLocale.T("Open", "打开"));
             open.DialogResult = DialogResult.None;
             open.Width = 96;
             open.Click += delegate { Accept(); };
-            var cancel = StudioDesignSystem.CreateDeckButton("Cancel");
+            var cancel = StudioDesignSystem.CreateDeckButton(StudioLocale.T("Cancel", "取消"));
             cancel.DialogResult = DialogResult.Cancel;
             cancel.Width = 96;
             buttons.Controls.Add(open);

@@ -2,8 +2,12 @@
 /DJMaxEditor/obj
 **/bin/
 **/obj/
+**/__pycache__/
+*.pyc
+.vs/
 /install
-tools
+/tools/*
+!/tools/cyclon/
 /ideas.txt
 /info.txt
 /video-128.png

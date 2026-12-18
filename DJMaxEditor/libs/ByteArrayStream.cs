@@ -1,258 +1,430 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
+using System.IO;
 using System.Text;
 
-namespace DJMaxEditor 
+namespace DJMaxEditor
 {
-    class ByteArrayStream : System.IO.Stream 
+    class ByteArrayStream : Stream
     {
-
         public int Available
         {
             get
             {
-                return (int)(_array.Length - _pos - _origin);
+                int remaining = _length - _pos;
+                return remaining > 0 ? remaining : 0;
             }
         }
 
         public override long Position
         {
-            get
-            {
-                return _pos;
-            }
+            get => _pos;
             set
             {
-                _pos = (uint)value;
-            }
-        }
-
-        public override long Length
-        {
-            get { return _array.Length - _origin; }
-        }
-
-        public override bool CanRead
-        {
-            get { return true; }
-        }
-
-        public override bool CanWrite
-        {
-            get { return true; }
-        }
-
-        public override bool CanSeek
-        {
-            get { return true; }
-        }
-
-        public ByteArrayStream() 
-        {
-            _pos = 0;
-        }
-
-        public ByteArrayStream(byte[] array) 
-        {
-            this._array = array;
-            _pos = 0;
-        }
-
-        public byte[] GetData() 
-        {
-            return _array;
-        }
-
-        public void Skip(uint bytes) 
-        {
-            _pos += bytes;
-        }
-
-        public string ReadString(int l) 
-        {
-            if (l == 0) return ""; // simple error checking
-
-            byte[] arr = new byte[l];
-            Read(arr);
-
-            StringBuilder NewStr = new StringBuilder(l);
-            for (int i = 0; i < l; i++) { 
-                if (arr[i] == 0) {
-                    break;
+                if (value < 0 || value > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value));
                 }
-                NewStr.Append((char)arr[i]);
+                _pos = (int)value;
+            }
+        }
+
+        public override long Length => _length;
+
+        public override bool CanRead => true;
+
+        public override bool CanWrite => true;
+
+        public override bool CanSeek => true;
+
+        public ByteArrayStream()
+        {
+            _array = new byte[256];
+            _length = 0;
+            _pos = 0;
+        }
+
+        public ByteArrayStream(byte[] array)
+        {
+            _array = array ?? Array.Empty<byte>();
+            _length = _array.Length;
+            _pos = 0;
+        }
+
+        public byte[] GetData()
+        {
+            byte[] copy = new byte[_length];
+            Buffer.BlockCopy(_array, 0, copy, 0, _length);
+            return copy;
+        }
+
+        public void Skip(uint bytes)
+        {
+            long next = (long)_pos + bytes;
+            if (next > _length)
+            {
+                throw new EndOfStreamException();
+            }
+            _pos = (int)next;
+        }
+
+        public string ReadString(int l)
+        {
+            if (l < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(l));
+            }
+            if (l == 0)
+            {
+                return string.Empty;
             }
 
-            return NewStr.ToString().Trim();
+            EnsureReadable(l);
+            int end = _pos;
+            int limit = _pos + l;
+            while (end < limit && _array[end] != 0)
+            {
+                end++;
+            }
+
+            string result = Encoding.ASCII.GetString(_array, _pos, end - _pos).Trim();
+            _pos = limit;
+            return result;
         }
 
-        public void Seek(uint pos) 
+        public void Seek(uint pos)
         {
-            this._pos = pos;
+            if (pos > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pos));
+            }
+            _pos = (int)pos;
         }
 
-        public void Seek(int pos) 
+        public void Seek(int pos)
         {
-            this._pos = (uint)pos;
+            if (pos < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(pos));
+            }
+            _pos = pos;
         }
 
-        public ushort ReadUShort() 
+        public ushort ReadUShort()
         {
+            EnsureReadable(2);
+            int p = _pos;
             _pos += 2;
-            return (ushort)(_array[_pos - 2 + _origin] | _array[_pos - 1 + _origin] << 8);
+            return (ushort)(_array[p] | (_array[p + 1] << 8));
         }
 
-        public new byte ReadByte() 
+        public new byte ReadByte()
         {
-            return _array[_origin + _pos++];
+            EnsureReadable(1);
+            return _array[_pos++];
         }
 
-        public byte[] ReadBytes(int l) 
+        public byte[] ReadBytes(int l)
         {
+            if (l < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(l));
+            }
+            EnsureReadable(l);
             byte[] arr = new byte[l];
-            Read(arr);
+            Buffer.BlockCopy(_array, _pos, arr, 0, l);
+            _pos += l;
             return arr;
         }
 
         public float ReadFloat()
         {
-            byte[] flt = ReadBytes(4);
-            return BitConverter.ToSingle(flt, 0);
+            EnsureReadable(4);
+            float value = BitConverter.ToSingle(_array, _pos);
+            _pos += 4;
+            return value;
         }
 
-        public uint ReadUInt() 
+        public uint ReadUInt()
         {
-            uint res = 0;
-            for (int i = 0; i < 4; i++) {
-                res |= (uint)ReadByte() << 8 * i;
+            EnsureReadable(4);
+            int p = _pos;
+            _pos += 4;
+            return (uint)(_array[p]
+                | (_array[p + 1] << 8)
+                | (_array[p + 2] << 16)
+                | (_array[p + 3] << 24));
+        }
+
+        public int ReadInt()
+        {
+            return unchecked((int)ReadUInt());
+        }
+
+        public void Read(byte[] dest)
+        {
+            if (dest == null)
+            {
+                throw new ArgumentNullException(nameof(dest));
             }
-            return res; 
+            EnsureReadable(dest.Length);
+            Buffer.BlockCopy(_array, _pos, dest, 0, dest.Length);
+            _pos += dest.Length;
         }
 
-        public int ReadInt() 
+        public bool LengthAvailable(int len)
         {
-            uint res = 0;
-            for (int i = 0; i < 4; i++) {
-                res |= (uint)ReadByte() << 8 * i;
+            return len >= 0 && Available >= len;
+        }
+
+        public void WriteString(string str, int length)
+        {
+            if (length < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(length));
             }
-            return (int)res;
+            if (length == 0)
+            {
+                return;
+            }
+
+            byte[] buffer = new byte[length];
+            if (!string.IsNullOrEmpty(str))
+            {
+                byte[] encoded = Encoding.ASCII.GetBytes(str);
+                int count = Math.Min(encoded.Length, length);
+                Buffer.BlockCopy(encoded, 0, buffer, 0, count);
+            }
+            Write(buffer, 0, length);
         }
 
-        public void Read(byte[] dest) 
+        public void Write(byte[] data)
         {
-            Array.Copy(_array, _pos + _origin, dest, 0, dest.Length);
-            _pos += (uint)(dest.Length);
-        }
-
-        public bool LengthAvailable(int len) 
-        {
-            return Available >= len;
-        }
-
-        public void WriteString(string str, int length) 
-        {
-            byte[] buffer = Encoding.ASCII.GetBytes(str.PadRight(length, '\0'));
-            Write(buffer, 0, buffer.Length);
-        }
-
-        public void Write(byte[] data) 
-        {
+            if (data == null)
+            {
+                throw new ArgumentNullException(nameof(data));
+            }
             Write(data, 0, data.Length);
         }
 
-        public override void WriteByte(byte b) 
+        private void ZeroGapBeforeWrite()
         {
-            Write(new byte[1] { b }, 0, 1);
+            if (_pos > _length)
+            {
+                EnsureCapacity(_pos);
+                Array.Clear(_array, _length, _pos - _length);
+            }
+        }
+
+        private void EnsureWriteRange(int byteCount)
+        {
+            long required = (long)_pos + byteCount;
+            if (required > int.MaxValue)
+            {
+                throw new IOException("Stream length exceeded maximum capacity.");
+            }
+            EnsureCapacity((int)required);
+            if (_pos > _length)
+            {
+                Array.Clear(_array, _length, _pos - _length);
+            }
+        }
+
+        public override void WriteByte(byte b)
+        {
+            EnsureWriteRange(1);
+            _array[_pos++] = b;
+            if (_pos > _length)
+            {
+                _length = _pos;
+            }
         }
 
         public void WriteFloat(float f)
         {
             byte[] res = BitConverter.GetBytes(f);
-            Write(res);
+            Write(res, 0, 4);
         }
 
-        public void WriteUShort(ushort u) 
+        public void WriteUShort(ushort u)
         {
-            WriteByte((byte)u);
-            WriteByte((byte)(u >> 8));
+            EnsureWriteRange(2);
+            _array[_pos++] = (byte)u;
+            _array[_pos++] = (byte)(u >> 8);
+            if (_pos > _length)
+            {
+                _length = _pos;
+            }
         }
 
-        public void writeUInt(uint u) 
+        public void writeUInt(uint u)
         {
-            WriteByte((byte)u);
-            WriteByte((byte)(u >> 8));
-            WriteByte((byte)(u >> 16));
-            WriteByte((byte)(u >> 24));
+            EnsureWriteRange(4);
+            _array[_pos++] = (byte)u;
+            _array[_pos++] = (byte)(u >> 8);
+            _array[_pos++] = (byte)(u >> 16);
+            _array[_pos++] = (byte)(u >> 24);
+            if (_pos > _length)
+            {
+                _length = _pos;
+            }
         }
 
-        public void writeInt(int i) 
+        public void writeInt(int i)
         {
-            writeUInt((uint)i);
-
+            writeUInt(unchecked((uint)i));
         }
 
-        public void writeLong(long u) 
+        public void writeLong(long u)
         {
-            WriteByte((byte)u);
-            WriteByte((byte)(u >> 8));
-            WriteByte((byte)(u >> 16));
-            WriteByte((byte)(u >> 24));
-            WriteByte((byte)(u >> 32));
-            WriteByte((byte)(u >> 40));
-            WriteByte((byte)(u >> 48));
-            WriteByte((byte)(u >> 56));
+            EnsureWriteRange(8);
+            _array[_pos++] = (byte)u;
+            _array[_pos++] = (byte)(u >> 8);
+            _array[_pos++] = (byte)(u >> 16);
+            _array[_pos++] = (byte)(u >> 24);
+            _array[_pos++] = (byte)(u >> 32);
+            _array[_pos++] = (byte)(u >> 40);
+            _array[_pos++] = (byte)(u >> 48);
+            _array[_pos++] = (byte)(u >> 56);
+            if (_pos > _length)
+            {
+                _length = _pos;
+            }
         }
 
         #region stream overrrided functions
 
-        public override long Seek(long offset, System.IO.SeekOrigin origin) 
+        public override long Seek(long offset, SeekOrigin origin)
         {
-            switch (origin) {
-                case System.IO.SeekOrigin.Begin:
-                _pos = this._origin + (uint)offset;
-                break;
-                case System.IO.SeekOrigin.Current:
-                _pos += (uint)offset;
-                break;
-                case System.IO.SeekOrigin.End:
-                _pos = (uint)_array.Length - this._origin - (uint)offset;
-                break;
+            long target;
+            switch (origin)
+            {
+                case SeekOrigin.Begin:
+                    target = offset;
+                    break;
+                case SeekOrigin.Current:
+                    target = _pos + offset;
+                    break;
+                case SeekOrigin.End:
+                    target = _length + offset;
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(origin));
             }
+
+            if (target < 0 || target > int.MaxValue)
+            {
+                throw new IOException("Attempted to seek before the beginning or past the maximum size of the stream.");
+            }
+
+            _pos = (int)target;
             return _pos;
         }
 
-        public override int Read(byte[] buffer, int offset, int count) 
+        public override int Read(byte[] buffer, int offset, int count)
         {
-            Array.Copy(_array, _pos + _origin, buffer, offset, count);
-            _pos += (uint)count;
-            return count;
-        }
-
-        public override void Write(byte[] buffer, int offset, int count) 
-        {
-            if (!LengthAvailable(count)) {
-                SetLength(_pos + count);
+            if (buffer == null)
+            {
+                throw new ArgumentNullException(nameof(buffer));
             }
-            Array.Copy(buffer, offset, _array, _pos + _origin, count);
-            _pos += (uint)count;
+            if (offset < 0 || count < 0 || offset > buffer.Length || count > buffer.Length - offset)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+
+            int available = Available;
+            int toCopy = Math.Min(count, available);
+            if (toCopy <= 0)
+            {
+                return 0;
+            }
+
+            Buffer.BlockCopy(_array, _pos, buffer, offset, toCopy);
+            _pos += toCopy;
+            return toCopy;
         }
 
-        public override void SetLength(long value) 
+        public override void Write(byte[] buffer, int offset, int count)
         {
-            Array.Resize<byte>(ref _array, (int)value + (int)_origin);
+            if (buffer == null)
+            {
+                throw new ArgumentNullException(nameof(buffer));
+            }
+            if (offset < 0 || count < 0 || offset > buffer.Length || count > buffer.Length - offset)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count));
+            }
+            if (count == 0)
+            {
+                return;
+            }
+
+            EnsureWriteRange(count);
+            Buffer.BlockCopy(buffer, offset, _array, _pos, count);
+            _pos += count;
+            if (_pos > _length)
+            {
+                _length = _pos;
+            }
         }
 
-        public override void Flush() 
+        public override void SetLength(long value)
+        {
+            if (value < 0 || value > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+            int newLength = (int)value;
+            EnsureCapacity(newLength);
+            if (newLength > _length)
+            {
+                Array.Clear(_array, _length, newLength - _length);
+            }
+            else if (newLength < _length)
+            {
+                Array.Clear(_array, newLength, _length - newLength);
+            }
+            _length = newLength;
+            if (_pos > _length)
+            {
+                _pos = _length;
+            }
+        }
+
+        public override void Flush()
         {
         }
 
         #endregion // stream overrrided functions
 
-        private byte[] _array = new byte[0];
+        private void EnsureReadable(int count)
+        {
+            if (count < 0 || count > Available)
+            {
+                throw new EndOfStreamException();
+            }
+        }
 
-        private uint _pos = 0, _origin = 0;
+        private void EnsureCapacity(int required)
+        {
+            if (required <= _array.Length)
+            {
+                return;
+            }
 
+            long newCapacity = Math.Max(256L, (long)_array.Length * 2L);
+            if (newCapacity < required)
+            {
+                newCapacity = required;
+            }
+            if (newCapacity > int.MaxValue)
+            {
+                newCapacity = int.MaxValue;
+            }
+            Array.Resize(ref _array, (int)newCapacity);
+        }
+
+        private byte[] _array;
+        private int _length;
+        private int _pos;
     }
-
 }

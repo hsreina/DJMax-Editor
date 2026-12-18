@@ -1,5 +1,6 @@
 using DJMaxEditor.Controls.Editor.Renderers.Events;
 using DJMaxEditor.DJMax;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 
@@ -56,8 +57,9 @@ namespace DJMaxEditor.Controls.Editor.Renderers
 
     }
 
-    internal class EventsRenderer
+    internal class EventsRenderer : IDisposable
     {
+        private bool _disposed;
         public const int VirtualTrackheight = 120;
 
         public IEventRenderer Theme
@@ -73,7 +75,10 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                     return;
                 }
                 m_theme = value;
-                (value as EventRenderer).EventDisplayMode = EventDisplayMode;
+                if (value is EventRenderer eventRenderer)
+                {
+                    eventRenderer.EventDisplayMode = m_eventDisplayMode;
+                }
             }
         }
 
@@ -81,11 +86,17 @@ namespace DJMaxEditor.Controls.Editor.Renderers
         {
             get
             {
-                return (m_theme as EventRenderer).EventDisplayMode;
+                return m_theme is EventRenderer eventRenderer
+                    ? eventRenderer.EventDisplayMode
+                    : m_eventDisplayMode;
             }
             set
             {
-                (m_theme as EventRenderer).EventDisplayMode = value;
+                m_eventDisplayMode = value;
+                if (m_theme is EventRenderer eventRenderer)
+                {
+                    eventRenderer.EventDisplayMode = value;
+                }
             }
         }
 
@@ -99,7 +110,43 @@ namespace DJMaxEditor.Controls.Editor.Renderers
             Themes.Add(new TechnikaThemeRenderer());
             Themes.Add(new TrilogyThemeRenderer());
             Themes.Add(new CyclonThemeRenderer());
+
+            IList<Preview.TechnikaSpriteStyle> technikaStyles = Preview.TechnikaSpriteCatalog.BuildEditorSkinStyles();
+            for (int i = 0; i < technikaStyles.Count; i++)
+            {
+                Themes.Add(new TechnikaSpriteEventRenderer(technikaStyles[i]));
+            }
+
+            Preview.RespectVSkinCatalog skinCatalog = Preview.RespectVSkinCatalog.Build();
+            for (int i = 0; i < skinCatalog.Notes.Count; i++)
+            {
+                Preview.RespectVSkinDescriptor desc = skinCatalog.Notes[i];
+                if (desc != null && desc.HasAssetDirectory)
+                {
+                    Themes.Add(new RespectVNoteEventRenderer(desc));
+                }
+            }
+
             Theme = nullTheme;
+        }
+
+        public void SetTrackRoleMap(HorizontalTrackRoleMap roleMap)
+        {
+            for (int i = 0; i < Themes.Count; i++)
+            {
+                if (Themes[i] is NullThemeRenderer nullRenderer)
+                {
+                    nullRenderer.RoleMap = roleMap;
+                }
+                else if (Themes[i] is TrilogyThemeRenderer trilogyRenderer)
+                {
+                    trilogyRenderer.RoleMap = roleMap;
+                }
+                else if (Themes[i] is RespectVNoteEventRenderer rvRenderer)
+                {
+                    rvRenderer.RoleMap = roleMap;
+                }
+            }
         }
 
         public Rectangle GetTrackRectangle(TrackData trackData, int virtualMaxTick)
@@ -163,19 +210,32 @@ namespace DJMaxEditor.Controls.Editor.Renderers
                 return;
             }
 
-            Point eventPosition = GetEventPosition(eventData);
+            Point eventPosition = GetEventPosition(eventData, trackY);
 
             this.RenderEventDataAtInRect(g, eventData, eventRectangle, eventPosition.X, eventPosition.Y);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            for (int i = 0; i < Themes.Count; i++)
+            {
+                if (Themes[i] is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+            }
         }
 
         public const int VirtualNoteWidth = 120;
 
         private const int virtualNoteHeight = 120;
 
-        private int RoundUp(int num, int factor)
-        {
-            return num + factor - 1 - (num - 1) % factor;
-        }
+        private EventDisplayMode m_eventDisplayMode;
 
         private IEventRenderer m_theme;
     }

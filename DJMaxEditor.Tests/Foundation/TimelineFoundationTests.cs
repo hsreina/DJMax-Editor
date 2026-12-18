@@ -8,15 +8,15 @@ namespace DJMaxEditor.Tests
     {
         private static void RunTimelineFoundationTests()
         {
-            Test("TimelineFlag_MissingOrInvalid_FallsBackToLegacy", () =>
+            Test("EditorSurfaceKind_OnlyExposesHorizontalAndVerticalVsrg", () =>
             {
-                AssertTrue(!FeatureFlags.ParseUseTimelineV2(null), "missing setting must select legacy");
-                AssertTrue(!FeatureFlags.ParseUseTimelineV2(string.Empty), "empty setting must select legacy");
-                AssertTrue(!FeatureFlags.ParseUseTimelineV2("not-a-bool"), "invalid setting must select legacy");
-                AssertTrue(!FeatureFlags.ParseUseTimelineV2("false"), "false must select legacy");
+                var values = (EditorSurfaceKind[])System.Enum.GetValues(typeof(EditorSurfaceKind));
+                AssertTrue(values.Length == 2, $"expected exactly 2 editor surfaces, got {values.Length}");
+                AssertTrue(values[0] == EditorSurfaceKind.Horizontal && values[1] == EditorSurfaceKind.VerticalVsrg,
+                    "editor surfaces must be Horizontal and VerticalVsrg only");
             });
 
-            Test("TimelineFlag_True_SelectsV2_WithoutMutatingModel", () =>
+            Test("EditorSurface_BindingDoesNotMutateModelMetadata", () =>
             {
                 var model = new PlayerData
                 {
@@ -29,10 +29,10 @@ namespace DJMaxEditor.Tests
                 var beforeReadOnly = model.IsReadOnly;
                 var beforeEncrypted = model.Encrypted;
 
-                AssertTrue(FeatureFlags.ParseUseTimelineV2("true"), "true must select Timeline V2");
-                AssertTrue(model.SourceFormat == beforeFormat, "surface selection changed source format");
-                AssertTrue(model.IsReadOnly == beforeReadOnly, "surface selection changed read-only state");
-                AssertTrue(model.Encrypted == beforeEncrypted, "surface selection changed encryption state");
+                var context = new EditorDocumentContext(model, "chart.pt");
+                AssertTrue(context.Model.SourceFormat == beforeFormat, "surface binding changed source format");
+                AssertTrue(context.Model.IsReadOnly == beforeReadOnly, "surface binding changed read-only state");
+                AssertTrue(context.Model.Encrypted == beforeEncrypted, "surface binding changed encryption state");
             });
 
             Test("Capabilities_RespectV_IsEditableForConversion", () =>

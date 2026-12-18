@@ -13,6 +13,7 @@ namespace DJMaxEditor.Undo.Action
             if (trackData == null)
             {
                 Cancel = true;
+                return;
             }
 
             m_trackData = trackData;
@@ -22,11 +23,20 @@ namespace DJMaxEditor.Undo.Action
 
         public override bool CanMerge(UndoRedoAction action)
         {
-            return m_trackData.TrackName == m_newTrackName;
+            var other = action as RenameTrackAction;
+            return other != null && ReferenceEquals(other.m_trackData, m_trackData);
         }
 
         public override void Merge(UndoRedoAction action)
         {
+            var other = action as RenameTrackAction;
+            if (other == null)
+            {
+                return;
+            }
+
+            m_newTrackName = other.m_newTrackName;
+            m_trackData.TrackName = m_newTrackName;
         }
 
         public override void Redo()
@@ -41,7 +51,7 @@ namespace DJMaxEditor.Undo.Action
 
         private readonly TrackData m_trackData;
 
-        private readonly string m_newTrackName;
+        private string m_newTrackName;
 
         private readonly string m_oldTrackName;
     }

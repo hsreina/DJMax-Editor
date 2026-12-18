@@ -23,11 +23,22 @@ namespace DJMaxEditor.Files.bytes
             return "Technika Q pattern";
         }
 
-        private OpenSettingsDialog m_settingsDialog = new OpenSettingsDialog();
+        private bool _renameInst;
 
         public Form GetSettingsForm()
         {
-            return m_settingsDialog;
+            var dialog = new OpenSettingsDialog
+            {
+                RenameInst = _renameInst
+            };
+            dialog.FormClosed += (sender, args) =>
+            {
+                if (dialog.DialogResult == DialogResult.OK)
+                {
+                    _renameInst = dialog.RenameInst;
+                }
+            };
+            return dialog;
         }
 
         /// <summary>Statistics from the most recent successful open (for diagnostics / UX reporting).</summary>
@@ -44,15 +55,15 @@ namespace DJMaxEditor.Files.bytes
 
             // Bounds-checked, UI-free parse. Typed ChartLoadExceptions propagate to the caller, which
             // turns them into specific diagnostics. Reading never mutates the source file.
-            byte[] data = File.ReadAllBytes(filename);
+            byte[] data = SafeChartPath.ReadFileBytesBounded(filename);
             TrailerReadResult stats;
-            playerData = TrailerChartReader.Read(data, m_settingsDialog.RenameInst, out stats);
+            playerData = TrailerChartReader.Read(data, _renameInst, out stats);
             LastReadResult = stats;
 
             DJMaxEditor.Diagnostics.DiagnosticLog.Write("open.trailer",
                 $"{System.IO.Path.GetFileName(filename)}: instruments={stats.InstrumentsRead}, tracks={stats.TracksRead}, " +
                 $"events={stats.EventsRead}, wav->ogg remapped={stats.AudioRemappedWavToOgg}, " +
-                $"renameOption={(m_settingsDialog.RenameInst ? "on" : "off")}, readOnly={playerData.IsReadOnly}");
+                $"renameOption={(_renameInst ? "on" : "off")}, readOnly={playerData.IsReadOnly}");
 
             return true;
         }

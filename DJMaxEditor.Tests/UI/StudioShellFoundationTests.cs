@@ -235,32 +235,81 @@ namespace DJMaxEditor.Tests
                 }
             });
 
-            Test("StudioDocumentRail_SeparatesDocumentSurfaceAndCapabilityState", () =>
+            Test("CommandPalette_LocalizesChineseAndSupportsBilingualSearch", () =>
+            {
+                StudioLanguage previous = StudioLocale.Current;
+                try
+                {
+                    var registry = new StudioCommandRegistry();
+                    registry.Register(new StudioCommand(
+                        "document.save", "Save chart", "Document", Keys.Control | Keys.S,
+                        StudioCommandContext.Global, () => true, () => string.Empty, () => { },
+                        "保存谱面", "文档"));
+                    registry.Register(new StudioCommand(
+                        "panel.bga-preview", "Show BGA preview", "Panels", Keys.None,
+                        StudioCommandContext.Global, () => true, () => string.Empty, () => { },
+                        "显示 BGA 预览", "面板"));
+
+                    StudioLocale.SetLanguage(StudioLanguage.Chinese, persist: false);
+                    using (var palette = new StudioCommandPaletteForm(
+                        registry, () => StudioCommandContext.Global))
+                    {
+                        AssertTrue(palette.Text.Contains("命令面板"),
+                            "Command Palette title did not localize to Chinese");
+
+                        // Search by Chinese name and English keyword both match.
+                        palette.SearchText = "保存";
+                        var zhMatch = palette.VisibleEntries.Single();
+                        AssertTrue(zhMatch.Id == "document.save" && zhMatch.DisplayName == "保存谱面" && zhMatch.Category == "文档",
+                            "Chinese search did not return localized command entry");
+
+                        palette.SearchText = "save";
+                        AssertTrue(palette.VisibleEntries.Single().Id == "document.save",
+                            "English keyword search stopped working in Chinese mode");
+
+                        palette.SearchText = string.Empty;
+                        var grid = palette.Controls.OfType<DataGridView>().Single();
+                        AssertTrue(grid.Columns[0].HeaderText == "命令" &&
+                            grid.Columns[1].HeaderText == "分类" &&
+                            grid.Columns[2].HeaderText == "快捷键" &&
+                            grid.Columns[3].HeaderText == "状态",
+                            "Command Palette column headers were not localized to Chinese");
+
+                        var bgaRow = grid.Rows.Cast<DataGridViewRow>()
+                            .Single(r => (r.Tag as StudioCommandPaletteEntry)?.Id == "panel.bga-preview");
+                        AssertTrue(Convert.ToString(bgaRow.Cells[2].Value) == "未分配" &&
+                            Convert.ToString(bgaRow.Cells[3].Value) == "就绪",
+                            "Unassigned shortcut or ready status did not localize to Chinese");
+
+                        // Live language switch updates open dialog immediately.
+                        StudioLocale.SetLanguage(StudioLanguage.English, persist: false);
+                        AssertTrue(palette.Text == "Command Palette / Shortcut Center" &&
+                            grid.Columns[0].HeaderText == "COMMAND",
+                            "Command Palette did not refresh live when switching back to English");
+                    }
+                }
+                finally
+                {
+                    StudioLocale.SetLanguage(previous, persist: false);
+                }
+            });
+
+            Test("StudioDocumentRail_SeparatesDocumentAndSurfaceState", () =>
             {
                 using (var rail = new StudioDocumentRail())
                 {
-                    rail.ShowDocument(
-                        "sonof_pop_3.pt",
-                        "TIMELINE V2",
-                        "PTFF ENCRYPTED",
-                        "EDITABLE",
-                        false);
+                    rail.ShowDocument("sonof_pop_3.pt", "VERTICAL VSRG");
 
                     AssertTrue(rail.DocumentName == "sonof_pop_3.pt",
                         "document rail lost the chart name");
-                    AssertTrue(rail.SurfaceName == "TIMELINE V2",
+                    AssertTrue(rail.SurfaceName == "VERTICAL VSRG",
                         "document rail lost the active surface");
-                    AssertTrue(rail.CapabilityText == "EDITABLE",
-                        "document rail lost the capability state");
-                    AssertTrue(!rail.IsLocked, "editable document rail appears locked");
 
-                    rail.ShowDocument(
-                        "locked.pt",
-                        "TIMELINE V1",
-                        "RESPECT V",
-                        "READ ONLY",
-                        true);
-                    AssertTrue(rail.IsLocked, "read-only document rail did not expose its lock");
+                    rail.ShowDocument("locked.pt", "HORIZONTAL");
+                    AssertTrue(rail.DocumentName == "locked.pt",
+                        "document rail did not update chart name");
+                    AssertTrue(rail.SurfaceName == "HORIZONTAL",
+                        "document rail did not switch surface state");
                 }
             });
 
@@ -288,15 +337,14 @@ namespace DJMaxEditor.Tests
                     AssertTrue(rail.WorkspacePresets.SequenceEqual(new[]
                     {
                         StudioWorkspacePreset.Editing,
-                        StudioWorkspacePreset.Preview,
                         StudioWorkspacePreset.Compact
-                    }), "workspace rail is missing a production preset");
+                    }), "workspace rail presets did not match Editing/Compact");
 
                     StudioWorkspacePreset? requested = null;
                     rail.WorkspaceRequested += (sender, args) =>
                         requested = args.Preset;
-                    rail.RequestWorkspace(StudioWorkspacePreset.Preview);
-                    AssertTrue(requested == StudioWorkspacePreset.Preview,
+                    rail.RequestWorkspace(StudioWorkspacePreset.Compact);
+                    AssertTrue(requested == StudioWorkspacePreset.Compact,
                         "workspace request was not routed to the shell");
                 }
             });

@@ -26,6 +26,17 @@ namespace DJMaxEditor.Panels
 
         private int _lastPreviewSize = -1;
 
+        internal void SetEventsRenderer(EventsRenderer eventsRenderer)
+        {
+            if (eventsRenderer == null || object.ReferenceEquals(m_eventsRenderer, eventsRenderer))
+            {
+                return;
+            }
+            m_eventsRenderer = eventsRenderer;
+            _lastPreviewSize = -1;
+            RebuildNotes();
+        }
+
         private NoteListContent CreateNoteFromEventData(string name, EventData eventData, int size)
         {
             NoteListContent basicNote = new NoteListContent();
@@ -34,14 +45,19 @@ namespace DJMaxEditor.Panels
 
             basicNote.NotePreview = new Bitmap(size, size);
 
-            var g = Graphics.FromImage(basicNote.NotePreview);
+            if (m_eventsRenderer != null)
+            {
+                using (var g = Graphics.FromImage(basicNote.NotePreview))
+                {
+                    var gw = m_gw;
+                    gw.UpdateGraphics(g);
 
-            var gw = m_gw;
-            gw.UpdateGraphics(g);
-
-            float scale = 0.5f * size / _SupportSize.Y;
-            g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
-            m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
+                    float scale = 0.5f * size / _SupportSize.Y;
+                    g.ScaleTransform(scale, scale, MatrixOrder.Prepend);
+                    m_eventsRenderer.RenderEventDataAtInRect(gw, eventData, new Rectangle(0, 0, 90, 90), 70, 70);
+                    gw.UpdateGraphics(null);
+                }
+            }
             basicNote.EventData = eventData;
 
             return basicNote;
@@ -78,6 +94,7 @@ namespace DJMaxEditor.Panels
             }
             _lastPreviewSize = size;
 
+            DisposeNotePreviews();
             m_notes.Clear();
 
             foreach (var keyvalue in m_templates)
@@ -90,6 +107,18 @@ namespace DJMaxEditor.Panels
             }
 
             AvailableNotesList.DataSource = m_notes;
+        }
+
+        private void DisposeNotePreviews()
+        {
+            for (int i = 0; i < m_notes.Count; i++)
+            {
+                if (m_notes[i]?.NotePreview != null)
+                {
+                    m_notes[i].NotePreview.Dispose();
+                    m_notes[i].NotePreview = null;
+                }
+            }
         }
 
         private int ComputePreviewSize(int count)
@@ -118,11 +147,48 @@ namespace DJMaxEditor.Panels
 
             m_eventsRenderer = eventsRenderer;
             AvailableNotesList.SizeChanged += delegate { RebuildNotes(); };
+            UI.StudioLocale.LanguageChanged += OnLocaleChanged;
+            ApplyLocale();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            UI.StudioLocale.LanguageChanged -= OnLocaleChanged;
+            base.OnFormClosed(e);
+        }
+
+        private void OnLocaleChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) ApplyLocale();
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            ApplyLocale();
+        }
+
+        private void ApplyLocale()
+        {
+            TabText = UI.StudioLocale.T("Notes", "音符模板");
+            Text = TabText;
         }
 
         public void SelectEvent(byte index) 
         {
-            AvailableNotesList.Rows[index].Selected = true; ;
+            if (index < AvailableNotesList.Rows.Count)
+            {
+                AvailableNotesList.Rows[index].Selected = true;
+            }
         }
 
         private Rectangle dragBoxFromMouseDown;
@@ -180,7 +246,9 @@ namespace DJMaxEditor.Panels
             if ((e.Button & MouseButtons.Left) == MouseButtons.Left) {
                 // If the mouse moves outside the rectangle, start the drag.
                 if (dragBoxFromMouseDown != Rectangle.Empty &&
-                !dragBoxFromMouseDown.Contains(e.X, e.Y)) {
+                !dragBoxFromMouseDown.Contains(e.X, e.Y) &&
+                rowIndexFromMouseDown >= 0 &&
+                rowIndexFromMouseDown < AvailableNotesList.Rows.Count) {
                     // Proceed with the drag and drop, passing in the list item.                    
                     DragDropEffects dropEffect = AvailableNotesList.DoDragDrop(
                           AvailableNotesList.Rows[rowIndexFromMouseDown],
@@ -214,7 +282,9 @@ namespace DJMaxEditor.Panels
 
         private void AvailableNotesList_DragOver(object sender, DragEventArgs e) 
         {
-            e.Effect = DragDropEffects.Move;
+            e.Effect = e.Data != null && e.Data.GetDataPresent(typeof(DataGridViewRow))
+                ? DragDropEffects.Move
+                : DragDropEffects.None;
         }
 
         private void AvailableNotesList_DragDrop(object sender, DragEventArgs e) 
@@ -226,11 +296,29 @@ namespace DJMaxEditor.Panels
             // Get the row index of the item the mouse is below. 
             rowIndexOfItemUnderMouseToDrop = AvailableNotesList.HitTest(clientPoint.X, clientPoint.Y).RowIndex;
 
-            // If the drag operation was a move then remove and insert the row.
-            if (e.Effect == DragDropEffects.Move) {
-                DataGridViewRow rowToMove = e.Data.GetData(typeof(DataGridViewRow)) as DataGridViewRow;
-                AvailableNotesList.Rows.RemoveAt(rowIndexFromMouseDown);
-                AvailableNotesList.Rows.Insert(rowIndexOfItemUnderMouseToDrop, rowToMove);
+            // If the drag operation was a move then reorder the bound data source safely.
+            if (e.Effect == DragDropEffects.Move &&
+                rowIndexFromMouseDown >= 0 && rowIndexFromMouseDown < m_notes.Count &&
+                rowIndexOfItemUnderMouseToDrop >= 0 && rowIndexOfItemUnderMouseToDrop < m_notes.Count &&
+                rowIndexFromMouseDown != rowIndexOfItemUnderMouseToDrop)
+            {
+                NoteListContent item = m_notes[rowIndexFromMouseDown];
+                m_notes.RemoveAt(rowIndexFromMouseDown);
+                m_notes.Insert(rowIndexOfItemUnderMouseToDrop, item);
+
+                if (rowIndexFromMouseDown < m_templates.Count &&
+                    rowIndexOfItemUnderMouseToDrop <= m_templates.Count)
+                {
+                    var template = m_templates[rowIndexFromMouseDown];
+                    m_templates.RemoveAt(rowIndexFromMouseDown);
+                    m_templates.Insert(Math.Min(rowIndexOfItemUnderMouseToDrop, m_templates.Count), template);
+                }
+
+                if (rowIndexOfItemUnderMouseToDrop < AvailableNotesList.Rows.Count)
+                {
+                    AvailableNotesList.ClearSelection();
+                    AvailableNotesList.Rows[rowIndexOfItemUnderMouseToDrop].Selected = true;
+                }
             }
         }
     }

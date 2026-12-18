@@ -25,13 +25,13 @@ namespace DJMaxEditor.Properties {
         
         [global::System.Configuration.UserScopedSettingAttribute()]
         [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
-        [global::System.Configuration.DefaultSettingValueAttribute("False")]
-        public bool UseTimelineV2 {
+        [global::System.Configuration.DefaultSettingValueAttribute("en")]
+        public string UiLanguage {
             get {
-                return ((bool)(this["UseTimelineV2"]));
+                return ((string)(this["UiLanguage"]));
             }
             set {
-                this["UseTimelineV2"] = value;
+                this["UiLanguage"] = value;
             }
         }
         
@@ -68,6 +68,90 @@ namespace DJMaxEditor.Properties {
             }
             set {
                 this["Technika3AssetPath"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("Technika3")]
+        public string PreviewTechnikaTheme {
+            get {
+                return ((string)(this["PreviewTechnikaTheme"]));
+            }
+            set {
+                this["PreviewTechnikaTheme"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("auto")]
+        public string PreviewVsrgGearSkin {
+            get {
+                return ((string)(this["PreviewVsrgGearSkin"]));
+            }
+            set {
+                this["PreviewVsrgGearSkin"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("auto")]
+        public string PreviewVsrgNoteSkin {
+            get {
+                return ((string)(this["PreviewVsrgNoteSkin"]));
+            }
+            set {
+                this["PreviewVsrgNoteSkin"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("auto")]
+        public string PreviewVsrgCoolbombSkin {
+            get {
+                return ((string)(this["PreviewVsrgCoolbombSkin"]));
+            }
+            set {
+                this["PreviewVsrgCoolbombSkin"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("auto")]
+        public string PreviewVsrgJudgementSkin {
+            get {
+                return ((string)(this["PreviewVsrgJudgementSkin"]));
+            }
+            set {
+                this["PreviewVsrgJudgementSkin"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("auto")]
+        public string PreviewVsrgComboSkin {
+            get {
+                return ((string)(this["PreviewVsrgComboSkin"]));
+            }
+            set {
+                this["PreviewVsrgComboSkin"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("")]
+        public string EditorNoteSkin {
+            get {
+                return ((string)(this["EditorNoteSkin"]));
+            }
+            set {
+                this["EditorNoteSkin"] = value;
             }
         }
     }

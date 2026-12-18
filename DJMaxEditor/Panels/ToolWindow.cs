@@ -11,8 +11,11 @@ namespace DJMaxEditor
 
         private void ToolWindow_FormClosing(object sender, FormClosingEventArgs e) 
         {
-            this.Hide();
-            e.Cancel = true; // this cancels the close event.
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                this.Hide();
+                e.Cancel = true; // hide tool window instead of destroying it when closed by user
+            }
         }
     }
 }

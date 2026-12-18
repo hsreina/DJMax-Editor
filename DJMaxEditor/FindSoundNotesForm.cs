@@ -21,6 +21,7 @@ namespace DJMaxEditor
         private readonly Func<int> _getCurrentVirtualTick;
         private readonly Action<EventData> _locateNote;
 
+        private readonly Label _searchLabel;
         private readonly StudioDropdown _search;
         private readonly DataGridView _results;
         private readonly Label _status;
@@ -30,6 +31,8 @@ namespace DJMaxEditor
 
         private List<EventData> _matches = new List<EventData>();
         private int _lastMatchIndex = -1;
+        private bool _suppressSearchTextChanged;
+        private readonly Timer _searchDebounceTimer;
 
         public FindSoundNotesForm(
             Func<PlayerData> getModel,
@@ -54,11 +57,11 @@ namespace DJMaxEditor
             StartPosition = FormStartPosition.CenterParent;
             Text = "Find Notes by Sound";
 
-            var searchLabel = new Label
+            _searchLabel = new Label
             {
                 AutoSize = true,
                 Location = new Point(0, 3),
-                Text = "Sound file name:"
+                Text = StudioLocale.T("Sound file name:", "音频文件名：")
             };
             _search = new StudioDropdown
             {
@@ -68,7 +71,7 @@ namespace DJMaxEditor
                 Width = 536
             };
             var searchHost = new Panel { Dock = DockStyle.Fill };
-            searchHost.Controls.Add(searchLabel);
+            searchHost.Controls.Add(_searchLabel);
             searchHost.Controls.Add(_search);
 
             _results = new DataGridView
@@ -156,7 +159,24 @@ namespace DJMaxEditor
             AcceptButton = _findNext;
             CancelButton = _closeButton;
 
-            _search.TextChanged += delegate { RefreshMatches(); };
+            _searchDebounceTimer = new Timer { Interval = 80 };
+            _searchDebounceTimer.Tick += delegate
+            {
+                _searchDebounceTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RefreshMatches(resetCursor: true);
+                }
+            };
+
+            _search.TextChanged += delegate
+            {
+                if (!_suppressSearchTextChanged)
+                {
+                    _searchDebounceTimer.Stop();
+                    _searchDebounceTimer.Start();
+                }
+            };
             _findNext.Click += delegate { FindNext(); };
             _findPrevious.Click += delegate { FindPrevious(); };
             _closeButton.Click += delegate { Close(); };
@@ -180,7 +200,7 @@ namespace DJMaxEditor
             Activated += delegate
             {
                 RefreshInstruments();
-                RefreshMatches();
+                RefreshMatches(resetCursor: false);
             };
             Shown += delegate
             {
@@ -189,8 +209,60 @@ namespace DJMaxEditor
             };
 
             StudioTheme.ApplyToForm(this);
+            StudioLocale.LanguageChanged += OnLanguageChanged;
+            ApplyLocalization();
             RefreshInstruments();
-            RefreshMatches();
+            RefreshMatches(resetCursor: true);
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (!IsDisposed) OnLanguageChanged(sender, e);
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            ApplyLocalization();
+            RefreshMatches(resetCursor: false);
+        }
+
+        private void ApplyLocalization()
+        {
+            Text = StudioLocale.T("Find Notes by Sound", "按音频查找音符");
+            _searchLabel.Text = StudioLocale.T("Sound file name:", "音频文件名：");
+            if (_results.Columns.Count >= 3)
+            {
+                _results.Columns[0].HeaderText = StudioLocale.T("Tick", "时刻 (Tick)");
+                _results.Columns[1].HeaderText = StudioLocale.T("Track", "轨道");
+                _results.Columns[2].HeaderText = StudioLocale.T("Sound", "音频");
+            }
+            _closeButton.Text = StudioLocale.T("Close", "关闭");
+            _findNext.Text = StudioLocale.T("Find Next", "查找下一个");
+            _findPrevious.Text = StudioLocale.T("Find Previous", "查找上一个");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StudioLocale.LanguageChanged -= OnLanguageChanged;
+                _searchDebounceTimer?.Stop();
+                _searchDebounceTimer?.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         private void RefreshInstruments()
@@ -199,51 +271,93 @@ namespace DJMaxEditor
             var names = model == null
                 ? new string[0]
                 : model.Instruments
-                    .Where(instrument => !string.IsNullOrEmpty(instrument.Name))
+                    .Where(instrument => instrument != null && !string.IsNullOrEmpty(instrument.Name))
                     .Select(instrument => instrument.Name)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
                     .ToArray();
 
             string current = _search.Text;
-            _search.BeginUpdate();
-            _search.Items.Clear();
-            _search.Items.AddRange(names);
-            _search.EndUpdate();
-            _search.Text = current;
+            _suppressSearchTextChanged = true;
+            try
+            {
+                _search.BeginUpdate();
+                _search.Items.Clear();
+                _search.Items.AddRange(names);
+                _search.EndUpdate();
+                _search.Text = current;
+            }
+            finally
+            {
+                _suppressSearchTextChanged = false;
+            }
         }
 
-        private void RefreshMatches()
+        private void RefreshMatches(bool resetCursor)
         {
+            EventData previousMatch = (!resetCursor && _lastMatchIndex >= 0 && _lastMatchIndex < _matches.Count)
+                ? _matches[_lastMatchIndex]
+                : null;
+
             _matches = SoundNoteSearch.FindNotesByInstrumentName(_getModel(), _search.Text);
-            _lastMatchIndex = -1;
+            _lastMatchIndex = previousMatch != null
+                ? _matches.FindIndex(ev => ReferenceEquals(ev, previousMatch))
+                : -1;
 
             var model = _getModel();
-            _results.Rows.Clear();
-            foreach (var ev in _matches)
+            _results.SuspendLayout();
+            try
             {
-                var track = model == null ? null : model.Tracks.GetTrackAtIndex(ev.TrackId);
-                string trackName = track == null ? ev.TrackId.ToString() : track.DisplayedTrackName;
-                _results.Rows.Add(ev.Tick.ToString(), trackName, ev.Instrument.Name);
+                _results.Rows.Clear();
+                if (_matches.Count > 0)
+                {
+                    var rows = new DataGridViewRow[_matches.Count];
+                    for (int i = 0; i < _matches.Count; i++)
+                    {
+                        var ev = _matches[i];
+                        var track = model == null ? null : model.Tracks.GetTrackAtIndex(ev.TrackId);
+                        string trackName = track == null ? ev.TrackId.ToString() : track.DisplayedTrackName;
+                        var row = new DataGridViewRow();
+                        row.CreateCells(_results, ev.Tick.ToString(), trackName, ev.Instrument?.Name ?? string.Empty);
+                        rows[i] = row;
+                    }
+                    _results.Rows.AddRange(rows);
+                }
+            }
+            finally
+            {
+                _results.ResumeLayout();
             }
 
             if (_matches.Count == 0)
             {
                 _status.Text = string.IsNullOrWhiteSpace(_search.Text)
-                    ? "Type a sound file name to search."
-                    : "No notes reference this sound.";
+                    ? StudioLocale.T("Type a sound file name to search.", "请输入音频文件名进行搜索。")
+                    : StudioLocale.T("No notes reference this sound.", "没有音符引用此音频。");
             }
             else
             {
-                _status.Text = _matches.Count + " matching note(s)";
+                _status.Text = StudioLocale.T(
+                    _matches.Count + " matching note(s)",
+                    "找到 " + _matches.Count + " 个匹配音符");
+            }
+        }
+
+        private void FlushPendingSearch()
+        {
+            if (_searchDebounceTimer != null && _searchDebounceTimer.Enabled)
+            {
+                _searchDebounceTimer.Stop();
+                RefreshMatches(resetCursor: true);
             }
         }
 
         private void FindNext()
         {
+            FlushPendingSearch();
             if (_matches.Count == 0)
             {
-                _status.Text = "No matches.";
+                _status.Text = StudioLocale.T("No matches.", "无匹配项。");
                 return;
             }
 
@@ -255,9 +369,10 @@ namespace DJMaxEditor
 
         private void FindPrevious()
         {
+            FlushPendingSearch();
             if (_matches.Count == 0)
             {
-                _status.Text = "No matches.";
+                _status.Text = StudioLocale.T("No matches.", "无匹配项。");
                 return;
             }
 
@@ -299,7 +414,7 @@ namespace DJMaxEditor
             }
 
             _status.Text = string.Format(
-                "Match {0} of {1} — tick {2}",
+                StudioLocale.T("Match {0} of {1} — tick {2}", "第 {0} / {1} 项 — Tick {2}"),
                 index + 1,
                 _matches.Count,
                 ev.Tick);

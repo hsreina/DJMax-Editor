@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # Port of DJMaxEditor Files/pt/PtCodec.cs (pt_tool pt_dec.c) for offline inspection.
-import struct, sys
+import os, struct, sys
 
 M32 = 0xFFFFFFFF
 MatrixA = 0x9908B0DF
@@ -38,6 +38,8 @@ def get_param2(header):  # byte sum
 
 class PtCodec:
     def __init__(self, data):
+        if len(data) < 28:
+            raise ValueError(f"PTFF data too short ({len(data)} bytes; need at least 28)")
         self.out = bytearray(data)
         self.header = bytearray(data[:24])
         self.body = bytearray(data[24:])
@@ -144,20 +146,24 @@ class PtCodec:
         return bytes(self.out), mode_decode
 
 def parse_instruments(data):
-    assert data[:4] == b'PTFF'
+    if len(data) < 0x18 or data[:4] != b'PTFF':
+        raise ValueError("Invalid PTFF header")
     version = data[4]
     ins_cnt = struct.unpack_from('<H', data, 0x16)[0]
     off = 0x18
     entries = []
-    for _ in range(ins_cnt):
+    entry_size = 0x44 if version == 1 else 0x42
+    for i in range(ins_cnt):
+        if off + entry_size > len(data):
+            raise ValueError(f"Truncated instrument table at index {i} (offset 0x{off:x}, len=0x{len(data):x})")
         if version == 1:
             insNo, u1, u2 = struct.unpack_from('<HBB', data, off)
             raw = data[off+4:off+0x44]
             off += 0x44
         else:
             insNo, u1 = struct.unpack_from('<BB', data, off)
-            raw = data[off+3:off+0x43]
-            off += 0x43
+            raw = data[off+2:off+0x42]
+            off += 0x42
         idx = raw.find(b'\x00')
         name = raw if idx < 0 else raw[:idx]
         tail = raw if idx < 0 else raw[idx+1:]
@@ -165,8 +171,12 @@ def parse_instruments(data):
     return version, entries
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        print("Usage: python pt_decrypt.py <file.pt> [more.pt ...]")
+        sys.exit(2)
     for fn in sys.argv[1:]:
-        data = open(fn, 'rb').read()
+        with open(fn, 'rb') as f:
+            data = f.read()
         dec, was_enc = PtCodec(data).run()
         tag = 'encrypted->decrypted' if was_enc else 'already-decrypted?!'
         print(f"=== {fn} ({tag}) ===")
@@ -178,4 +188,10 @@ if __name__ == '__main__':
                 print(f"  {insNo}: {name.decode('ascii', 'replace')}{flag}")
         except Exception as e:
             print(f"  parse error: {e}")
-            open(fn + '.dec', 'wb').write(dec)
+            out_path = fn + '.dec'
+            if os.path.exists(out_path):
+                print(f"  skip writing {out_path} (already exists)")
+            else:
+                with open(out_path, 'wb') as out_f:
+                    out_f.write(dec)
+                print(f"  wrote decrypted dump to {out_path}")

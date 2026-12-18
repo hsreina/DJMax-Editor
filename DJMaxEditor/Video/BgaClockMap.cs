@@ -19,6 +19,7 @@ namespace DJMaxEditor.Video
         private const uint BgaCueTrack = 17;
 
         private readonly List<Segment> _segments = new List<Segment>();
+        private Modes.TempoTimeMap _timeMap;
 
         private int _ticksPerMeasure;
         private int _videoStartVirtualTick;
@@ -71,9 +72,10 @@ namespace DJMaxEditor.Video
                 return;
             }
 
-            _ticksPerMeasure = playerData.TickPerMinute * EventData.VirtualTickSize;
+            _ticksPerMeasure = (playerData.TickPerMinute > 0 ? playerData.TickPerMinute : 192) * EventData.VirtualTickSize;
+            _timeMap = Modes.TempoTimeMap.Build(playerData);
 
-            double tempo = playerData.Tempo > 0.0f ? playerData.Tempo : DefaultTempo;
+            double tempo = SanitizeTempo(playerData.Tempo);
             _segments[0] = new Segment(0, MsPerVirtualTick(tempo), 0.0);
 
             EventData[] events = playerData.Tracks == null ? null : playerData.Tracks.Events;
@@ -89,7 +91,7 @@ namespace DJMaxEditor.Video
             foreach (EventData tempoEvent in tempoEvents)
             {
                 int tick = Math.Max(0, tempoEvent.VirtualTick);
-                double next = tempoEvent.Tempo > 0.0f ? tempoEvent.Tempo : tempo;
+                double next = IsValidTempo(tempoEvent.Tempo) ? SanitizeTempo(tempoEvent.Tempo) : tempo;
                 tempo = next;
 
                 Segment last = _segments[_segments.Count - 1];
@@ -297,6 +299,7 @@ namespace DJMaxEditor.Video
         {
             _segments.Clear();
             _segments.Add(new Segment(0, MsPerVirtualTick(DefaultTempo), 0.0));
+            _timeMap = null;
             _ticksPerMeasure = 192 * EventData.VirtualTickSize;
             _videoStartVirtualTick = 0;
             _videoStartMs = 0.0;
@@ -315,11 +318,24 @@ namespace DJMaxEditor.Video
                 virtualTick = 0;
             }
 
-            return TimeSpan.FromMilliseconds(MsForVirtualTick(virtualTick) - _videoStartMs) + Offset;
+            double ms = MsForVirtualTick(virtualTick) - _videoStartMs;
+            if (double.IsNaN(ms) || double.IsInfinity(ms))
+            {
+                return Offset;
+            }
+            const double maxSafeMs = 365.0 * 24.0 * 3600.0 * 1000.0; // +/- 1 year
+            double clamped = Math.Max(-maxSafeMs, Math.Min(maxSafeMs, ms));
+            double offsetMs = Offset.TotalMilliseconds;
+            double totalMs = Math.Max(-maxSafeMs, Math.Min(maxSafeMs, clamped + offsetMs));
+            return TimeSpan.FromMilliseconds(totalMs);
         }
 
         private double MsForVirtualTick(int virtualTick)
         {
+            if (_timeMap != null)
+            {
+                return _timeMap.TickToMs(virtualTick / (double)EventData.VirtualTickSize);
+            }
             Segment segment = _segments[IndexForTick(virtualTick)];
             return segment.StartMs +
                 ((virtualTick - segment.StartVirtualTick) * segment.MsPerVirtualTick);
@@ -327,7 +343,13 @@ namespace DJMaxEditor.Video
 
         public TimeSpan TimeForTick(int tick)
         {
-            return TimeForVirtualTick(tick * EventData.VirtualTickSize);
+            if (tick <= 0)
+            {
+                return TimeForVirtualTick(0);
+            }
+            long scaled = (long)tick * EventData.VirtualTickSize;
+            int clamped = scaled > int.MaxValue ? int.MaxValue : (int)scaled;
+            return TimeForVirtualTick(clamped);
         }
 
         private int IndexForTick(int virtualTick)
@@ -349,11 +371,29 @@ namespace DJMaxEditor.Video
             return low;
         }
 
+        private static bool IsValidTempo(float tempo)
+        {
+            return !float.IsNaN(tempo) && !float.IsInfinity(tempo) && tempo > 0.0f;
+        }
+
+        private static double SanitizeTempo(float tempo)
+        {
+            if (!IsValidTempo(tempo))
+            {
+                return DefaultTempo;
+            }
+            return Math.Max(1.0, Math.Min(100000.0, (double)tempo));
+        }
+
         private static double MsPerVirtualTick(double tempo)
         {
-            if (tempo <= 0.0)
+            if (double.IsNaN(tempo) || double.IsInfinity(tempo) || tempo <= 0.0)
             {
                 tempo = DefaultTempo;
+            }
+            else
+            {
+                tempo = Math.Max(1.0, Math.Min(100000.0, tempo));
             }
             return 60000.0 / (tempo * PlayerTicksPerBeat * EventData.VirtualTickSize);
         }

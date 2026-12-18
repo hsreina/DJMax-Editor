@@ -13,9 +13,10 @@ namespace DJMaxEditor.Undo.Action
     {
         public RemoveEventAction(PlayerData playerData, EventData[] eventsList) 
         {
-            if (eventsList == null || eventsList.Count() == 0 || playerData == null)
+            if (eventsList == null || eventsList.Length == 0 || playerData == null)
             {
                 Cancel = true;
+                return;
             }
 
             m_playerData = playerData;
@@ -25,20 +26,41 @@ namespace DJMaxEditor.Undo.Action
         public override void Undo() 
         {
             var playerDataTracks = m_playerData.Tracks;
-            foreach (var enventData in m_eventsList)
+            var byTrack = GroupByTrack(m_eventsList);
+            foreach (var kv in byTrack)
             {
-                var trackIndex = (int)enventData.TrackId;
-                playerDataTracks.GetTrackForEvent(enventData)?.AddEvent(enventData);
+                playerDataTracks.GetTrackAtIndex(kv.Key)?.AddEvents(kv.Value);
             }
         }
 
         public override void Redo() 
         {
             var playerDataTracks = m_playerData.Tracks;
-            foreach (var enventData in m_eventsList)
+            var byTrack = GroupByTrack(m_eventsList);
+            foreach (var kv in byTrack)
             {
-                playerDataTracks.GetTrackForEvent(enventData)?.RemoveEvent(enventData);
+                playerDataTracks.GetTrackAtIndex(kv.Key)?.RemoveEvents(kv.Value);
             }
+        }
+
+        private static Dictionary<uint, List<EventData>> GroupByTrack(EventData[] events)
+        {
+            var groups = new Dictionary<uint, List<EventData>>();
+            for (int i = 0; i < events.Length; i++)
+            {
+                EventData ev = events[i];
+                if (ev == null)
+                {
+                    continue;
+                }
+                if (!groups.TryGetValue(ev.TrackId, out var list))
+                {
+                    list = new List<EventData>();
+                    groups[ev.TrackId] = list;
+                }
+                list.Add(ev);
+            }
+            return groups;
         }
 
         private readonly EventData[] m_eventsList;

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using DJMaxEditor.DJMax;
@@ -15,7 +16,7 @@ namespace DJMaxEditor.Editor
         {
             public readonly List<EventData> Templates = new List<EventData>();
             public int BaseTick;
-            public EditorDocumentContext SourceDocument;
+            public WeakReference<EditorDocumentContext> SourceDocument;
         }
 
         private static readonly SharedClipboardStore _shared = new SharedClipboardStore();
@@ -41,7 +42,7 @@ namespace DJMaxEditor.Editor
 
             _shared.Templates.Clear();
             _shared.BaseTick = int.MaxValue;
-            _shared.SourceDocument = _document;
+            _shared.SourceDocument = new WeakReference<EditorDocumentContext>(_document);
             foreach (EventData selected in _document.Selection.Items)
             {
                 var clone = (EventData)selected.Clone();
@@ -56,44 +57,68 @@ namespace DJMaxEditor.Editor
 
         public bool CutSelection()
         {
+            if (_document.Selection.Count == 0 ||
+                !DocumentMutationGuard.CanMutate(_document.Model, true, out _))
+            {
+                return false;
+            }
             return CopySelection() && _document.Edits.DeleteSelection();
         }
 
         public IList<EventData> DuplicateSelection(int virtualTickOffset)
         {
-            if (_document.Selection.Count == 0 || virtualTickOffset <= 0)
+            if (_document.Selection.Count == 0 ||
+                virtualTickOffset <= 0 ||
+                !DocumentMutationGuard.CanMutate(_document.Model, true, out _) ||
+                _document.Model.Tracks == null ||
+                _document.Model.Tracks.Count == 0)
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
 
-            int earliestTick = int.MaxValue;
+            var clones = new List<EventData>(_document.Selection.Count);
             foreach (EventData selected in _document.Selection.Items)
             {
-                earliestTick = System.Math.Min(earliestTick, selected.VirtualTick);
+                if (selected == null) continue;
+                long tick = (long)selected.VirtualTick + virtualTickOffset;
+                if (tick < 0 || tick > int.MaxValue)
+                {
+                    return new ReadOnlyCollection<EventData>(new List<EventData>());
+                }
+                var clone = (EventData)selected.Clone();
+                clone.VirtualTick = (int)tick;
+                clones.Add(clone);
             }
 
-            if (!CopySelection())
+            if (clones.Count == 0 || !_document.Edits.AddEvents(clones))
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
-            return PasteAt(earliestTick + virtualTickOffset);
+            return new ReadOnlyCollection<EventData>(clones);
         }
 
         public IList<EventData> PasteAt(int destinationVirtualTick)
         {
-            if (!HasEvents || destinationVirtualTick < 0)
+            if (!HasEvents ||
+                destinationVirtualTick < 0 ||
+                !DocumentMutationGuard.CanMutate(_document.Model, true, out _) ||
+                _document.Model.Tracks == null ||
+                _document.Model.Tracks.Count == 0)
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
 
             long lastTrack = (long)_document.Model.Tracks.Count - 1;
+            EditorDocumentContext sourceDoc = null;
+            _shared.SourceDocument?.TryGetTarget(out sourceDoc);
             // Same-document paste lands at the requested tick; pasting into a
             // different document keeps the events at their original positions.
-            bool foreignDocument = !object.ReferenceEquals(_shared.SourceDocument, _document);
-            var events = new List<EventData>();
-            foreach (EventData template in _shared.Templates)
+            bool foreignDocument = !object.ReferenceEquals(sourceDoc, _document);
+
+            var targetTicks = new int[_shared.Templates.Count];
+            for (int i = 0; i < _shared.Templates.Count; i++)
             {
-                var clone = (EventData)template.Clone();
+                EventData template = _shared.Templates[i];
                 long tick = foreignDocument
                     ? template.VirtualTick
                     : (long)destinationVirtualTick + (template.VirtualTick - _shared.BaseTick);
@@ -101,16 +126,25 @@ namespace DJMaxEditor.Editor
                 {
                     return new ReadOnlyCollection<EventData>(new List<EventData>());
                 }
-                clone.VirtualTick = (int)tick;
-                if (lastTrack >= 0 && clone.TrackId > (uint)lastTrack)
+                targetTicks[i] = (int)tick;
+            }
+
+            var events = new List<EventData>(_shared.Templates.Count);
+            var addedInstruments = new List<InstrumentData>();
+            for (int i = 0; i < _shared.Templates.Count; i++)
+            {
+                EventData template = _shared.Templates[i];
+                var clone = (EventData)template.Clone();
+                clone.VirtualTick = targetTicks[i];
+                if (clone.TrackId > (uint)lastTrack)
                 {
                     clone.TrackId = (uint)lastTrack;
                 }
-                clone.Instrument = ResolveInstrument(template.Instrument);
+                clone.Instrument = ResolveInstrument(template.Instrument, addedInstruments);
                 events.Add(clone);
             }
 
-            if (!_document.Edits.AddEvents(events))
+            if (!_document.Edits.AddEvents(events, addedInstruments))
             {
                 return new ReadOnlyCollection<EventData>(new List<EventData>());
             }
@@ -118,8 +152,9 @@ namespace DJMaxEditor.Editor
         }
 
         // Pasted notes must reference instruments owned by the destination document:
-        // reuse the instrument with the same InsNum when it exists, otherwise add it.
-        private InstrumentData ResolveInstrument(InstrumentData source)
+        // prefer an exact non-placeholder Name match, otherwise reuse the instrument
+        // with the same InsNum when it exists, or stage a new one for undoable add.
+        private InstrumentData ResolveInstrument(InstrumentData source, List<InstrumentData> pendingAdditions)
         {
             if (source == null)
             {
@@ -127,6 +162,29 @@ namespace DJMaxEditor.Editor
             }
 
             var instruments = _document.Model.Instruments;
+            bool hasDistinctName = !string.IsNullOrWhiteSpace(source.Name) &&
+                !string.Equals(source.Name, "none", StringComparison.OrdinalIgnoreCase);
+
+            if (hasDistinctName)
+            {
+                for (int i = 0; i < instruments.Count; i++)
+                {
+                    InstrumentData existing = instruments[i];
+                    if (existing != null &&
+                        string.Equals(existing.Name, source.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return existing;
+                    }
+                }
+                for (int i = 0; i < pendingAdditions.Count; i++)
+                {
+                    if (string.Equals(pendingAdditions[i].Name, source.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return pendingAdditions[i];
+                    }
+                }
+            }
+
             for (int i = 0; i < instruments.Count; i++)
             {
                 InstrumentData existing = instruments[i];
@@ -136,8 +194,16 @@ namespace DJMaxEditor.Editor
                 }
             }
 
+            for (int i = 0; i < pendingAdditions.Count; i++)
+            {
+                if (pendingAdditions[i].InsNum == source.InsNum)
+                {
+                    return pendingAdditions[i];
+                }
+            }
+
             var created = new InstrumentData { InsNum = source.InsNum, Name = source.Name };
-            instruments.Add(created);
+            pendingAdditions.Add(created);
             return created;
         }
     }

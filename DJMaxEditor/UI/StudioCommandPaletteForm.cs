@@ -27,6 +27,8 @@ namespace DJMaxEditor.UI
     {
         private readonly StudioCommandRegistry _registry;
         private readonly Func<StudioCommandContext> _activeContext;
+        private readonly Label _eyebrow;
+        private readonly Label _title;
         private readonly TextBox _search;
         private readonly DataGridView _commandList;
         private readonly Label _summary;
@@ -36,6 +38,9 @@ namespace DJMaxEditor.UI
         private readonly Button _reassign;
         private readonly Button _reset;
         private readonly Button _resetAll;
+        private readonly Font _shortcutCellFont;
+        private readonly Font _shortcutTextCellFont;
+        private readonly Font _statusCellFont;
         private StudioCommandPaletteEntry[] _visibleEntries =
             new StudioCommandPaletteEntry[0];
         private bool _capturingShortcut;
@@ -49,6 +54,9 @@ namespace DJMaxEditor.UI
 
             _registry = registry;
             _activeContext = activeContext;
+            _shortcutCellFont = StudioDesignSystem.UtilityFont(8.5f);
+            _shortcutTextCellFont = StudioDesignSystem.BodyFont(8.5f);
+            _statusCellFont = StudioDesignSystem.BodyFont(8f, FontStyle.Bold);
 
             AutoScaleMode = AutoScaleMode.Dpi;
             BackColor = StudioDesignSystem.Void;
@@ -62,9 +70,8 @@ namespace DJMaxEditor.UI
             ShowIcon = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            Text = "Command Palette / Shortcut Center";
 
-            var header = BuildHeader();
+            var header = BuildHeader(out _eyebrow, out _title);
             var searchHost = BuildSearchHost(out _search);
             _commandList = BuildCommandList();
             var detailHost = BuildDetailHost(
@@ -89,13 +96,17 @@ namespace DJMaxEditor.UI
             _reset.Click += delegate
             {
                 ResetSelectedShortcut();
-                _captureHint.Text = "Default shortcut restored for this session.";
+                _captureHint.Text = StudioLocale.T(
+                    "Default shortcut restored for this session.",
+                    "已恢复该命令的默认快捷键。");
             };
             _resetAll.Click += delegate
             {
                 _registry.ResetShortcutsToDefaults();
                 RefreshEntries(false);
-                _captureHint.Text = "All shortcuts restored to registered defaults.";
+                _captureHint.Text = StudioLocale.T(
+                    "All shortcuts restored to registered defaults.",
+                    "已将全部快捷键恢复为默认值。");
             };
 
             Activated += delegate
@@ -104,6 +115,8 @@ namespace DJMaxEditor.UI
                 _search.Focus();
             };
 
+            StudioLocale.LanguageChanged += OnLanguageChanged;
+            ApplyLocalization(resetHint: true);
             RefreshEntries(true);
         }
 
@@ -147,14 +160,16 @@ namespace DJMaxEditor.UI
             StudioCommandPaletteEntry selected = SelectedEntry;
             if (selected == null)
             {
-                feedback = "Choose a command first.";
+                feedback = StudioLocale.T("Choose a command first.", "请先选择一条命令。");
                 return false;
             }
 
             StudioCommand command = _registry.Get(selected.Id);
             if (command == null)
             {
-                feedback = "The selected command is no longer registered.";
+                feedback = StudioLocale.T(
+                    "The selected command is no longer registered.",
+                    "所选命令已不存在。");
                 RefreshEntries(true);
                 return false;
             }
@@ -162,7 +177,9 @@ namespace DJMaxEditor.UI
             if (!selected.IsAvailable)
             {
                 feedback = string.IsNullOrWhiteSpace(selected.DisabledExplanation)
-                    ? "This command is currently unavailable."
+                    ? StudioLocale.T(
+                        "This command is currently unavailable.",
+                        "该命令当前不可用。")
                     : selected.DisabledExplanation;
                 _captureHint.Text = feedback;
                 return false;
@@ -172,7 +189,9 @@ namespace DJMaxEditor.UI
             if (!executed)
             {
                 _captureHint.Text = string.IsNullOrWhiteSpace(feedback)
-                    ? "This command is currently unavailable."
+                    ? StudioLocale.T(
+                        "This command is currently unavailable.",
+                        "该命令当前不可用。")
                     : feedback;
             }
             return executed;
@@ -183,13 +202,15 @@ namespace DJMaxEditor.UI
             StudioCommandPaletteEntry selected = SelectedEntry;
             if (selected == null)
             {
-                feedback = "Choose a command first.";
+                feedback = StudioLocale.T("Choose a command first.", "请先选择一条命令。");
                 return false;
             }
 
             if (!_registry.ReassignShortcut(selected.Id, shortcut))
             {
-                feedback = "The selected command is no longer registered.";
+                feedback = StudioLocale.T(
+                    "The selected command is no longer registered.",
+                    "所选命令已不存在。");
                 return false;
             }
 
@@ -199,7 +220,9 @@ namespace DJMaxEditor.UI
             StudioCommandPaletteEntry refreshed = SelectedEntry;
             feedback = refreshed != null && refreshed.HasShortcutConflict
                 ? refreshed.ConflictExplanation
-                : "Shortcut changed for this session.";
+                : StudioLocale.T(
+                    "Shortcut changed for this session.",
+                    "快捷键已更新（仅本次会话生效）。");
             return true;
         }
 
@@ -258,7 +281,7 @@ namespace DJMaxEditor.UI
             base.OnKeyDown(e);
         }
 
-        private Panel BuildHeader()
+        private static Panel BuildHeader(out Label eyebrow, out Label title)
         {
             var header = new Panel
             {
@@ -267,22 +290,20 @@ namespace DJMaxEditor.UI
                 Height = 76,
                 Padding = new Padding(22, 14, 22, 8)
             };
-            var eyebrow = new Label
+            eyebrow = new Label
             {
                 AutoSize = false,
                 Dock = DockStyle.Top,
-                Font = StudioDesignSystem.UtilityFont(7.5f),
+                Font = StudioDesignSystem.BodyFont(8.25f, FontStyle.Bold),
                 ForeColor = StudioDesignSystem.PulseCyan,
-                Height = 18,
-                Text = "DJMAX  //  WORKFLOW CONTROL"
+                Height = 18
             };
-            var title = new Label
+            title = new Label
             {
                 AutoSize = false,
                 Dock = DockStyle.Fill,
                 Font = StudioDesignSystem.DisplayFont(17f),
-                ForeColor = StudioDesignSystem.Frost,
-                Text = "COMMAND PALETTE  /  SHORTCUT CENTER"
+                ForeColor = StudioDesignSystem.Frost
             };
             header.Controls.Add(title);
             header.Controls.Add(eyebrow);
@@ -346,7 +367,7 @@ namespace DJMaxEditor.UI
             list.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
             {
                 BackColor = StudioDesignSystem.Deck,
-                Font = StudioDesignSystem.UtilityFont(8f),
+                Font = StudioDesignSystem.BodyFont(8.5f, FontStyle.Bold),
                 ForeColor = StudioDesignSystem.Muted,
                 Padding = new Padding(8, 0, 8, 0),
                 SelectionBackColor = StudioDesignSystem.Deck
@@ -409,7 +430,7 @@ namespace DJMaxEditor.UI
             {
                 AutoEllipsis = true,
                 Dock = DockStyle.Top,
-                Font = StudioDesignSystem.UtilityFont(8f),
+                Font = StudioDesignSystem.BodyFont(8.5f, FontStyle.Bold),
                 ForeColor = StudioDesignSystem.PulseCyan,
                 Height = 20
             };
@@ -425,10 +446,9 @@ namespace DJMaxEditor.UI
             {
                 AutoEllipsis = true,
                 Dock = DockStyle.Top,
-                Font = StudioDesignSystem.UtilityFont(7.5f),
+                Font = StudioDesignSystem.BodyFont(8.25f),
                 ForeColor = StudioDesignSystem.SignalAmber,
-                Height = 22,
-                Text = "ENTER runs  //  ESC closes  //  shortcut edits last for this session only"
+                Height = 22
             };
 
             var buttons = new FlowLayoutPanel
@@ -440,9 +460,9 @@ namespace DJMaxEditor.UI
                 WrapContents = false
             };
             run = CreateActionButton("RUN  Enter", 112, StudioDesignSystem.PulseCyan);
-            reassign = CreateActionButton("REASSIGN", 108, StudioDesignSystem.BeatViolet);
-            reset = CreateActionButton("RESET SELECTED", 128, StudioDesignSystem.Muted);
-            resetAll = CreateActionButton("RESET ALL", 96, StudioDesignSystem.Muted);
+            reassign = CreateActionButton("REASSIGN", 112, StudioDesignSystem.BeatViolet);
+            reset = CreateActionButton("RESET SELECTED", 140, StudioDesignSystem.Muted);
+            resetAll = CreateActionButton("RESET ALL", 104, StudioDesignSystem.Muted);
             buttons.Controls.Add(run);
             buttons.Controls.Add(reassign);
             buttons.Controls.Add(reset);
@@ -455,14 +475,65 @@ namespace DJMaxEditor.UI
             return host;
         }
 
-        private static Button CreateActionButton(string text, int width, Color foreground)
+        private static Button CreateActionButton(string text, int minWidth, Color foreground)
         {
             Button button = StudioDesignSystem.CreateDeckButton(text);
+            button.AutoSize = true;
+            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             button.ForeColor = foreground;
-            button.Height = 32;
+            button.MinimumSize = new Size(minWidth, 32);
+            button.Padding = new Padding(12, 0, 12, 0);
             button.Margin = new Padding(6, 4, 0, 4);
-            button.Width = width;
             return button;
+        }
+
+        private void OnLanguageChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => OnLanguageChanged(sender, e))); }
+                catch (ObjectDisposedException) { }
+                return;
+            }
+            ApplyLocalization(resetHint: !_capturingShortcut);
+            RefreshEntries(false);
+        }
+
+        private void ApplyLocalization(bool resetHint)
+        {
+            Text = StudioLocale.T("Command Palette / Shortcut Center", "命令面板 / 快捷键中心");
+            _eyebrow.Text = StudioLocale.T("DJMAX  //  WORKFLOW CONTROL", "DJMAX  //  工作流控制");
+            _title.Text = StudioLocale.T("COMMAND PALETTE  /  SHORTCUT CENTER", "命令面板  /  快捷键中心");
+
+            if (_commandList.Columns.Count >= 4)
+            {
+                _commandList.Columns[0].HeaderText = StudioLocale.T("COMMAND", "命令");
+                _commandList.Columns[1].HeaderText = StudioLocale.T("CATEGORY", "分类");
+                _commandList.Columns[2].HeaderText = StudioLocale.T("SHORTCUT", "快捷键");
+                _commandList.Columns[3].HeaderText = StudioLocale.T("STATUS", "状态");
+            }
+
+            _run.Text = StudioLocale.T("RUN  Enter", "执行  Enter");
+            _reassign.Text = StudioLocale.T("REASSIGN", "修改快捷键");
+            _reset.Text = StudioLocale.T("RESET SELECTED", "重置所选");
+            _resetAll.Text = StudioLocale.T("RESET ALL", "全部重置");
+
+            if (_capturingShortcut)
+            {
+                _captureHint.Text = StudioLocale.T(
+                    "PRESS A SHORTCUT  //  Backspace clears  //  Escape cancels",
+                    "请按下新的快捷键  //  Backspace 清除  //  Esc 取消");
+            }
+            else if (resetHint)
+            {
+                _captureHint.Text = StudioLocale.T(
+                    "ENTER runs  //  ESC closes  //  shortcut edits last for this session only",
+                    "Enter 执行  //  Esc 关闭  //  快捷键修改仅在本次会话生效");
+            }
         }
 
         private StudioCommandPaletteEntry SelectedEntry
@@ -492,19 +563,26 @@ namespace DJMaxEditor.UI
                 .ToArray();
 
             _commandList.Rows.Clear();
+            bool isZh = StudioLocale.IsChinese;
             foreach (StudioCommandPaletteEntry entry in _visibleEntries)
             {
+                string categoryCell = isZh ? entry.Category : entry.Category.ToUpperInvariant();
+                string statusCell = entry.HasShortcutConflict
+                    ? StudioLocale.T("CONFLICT", "冲突")
+                    : (entry.IsAvailable
+                        ? StudioLocale.T("READY", "就绪")
+                        : StudioLocale.T("UNAVAILABLE", "不可用"));
                 int index = _commandList.Rows.Add(
                     entry.DisplayName,
-                    entry.Category.ToUpperInvariant(),
+                    categoryCell,
                     FormatShortcut(entry.Shortcut),
-                    entry.HasShortcutConflict
-                        ? "CONFLICT"
-                        : (entry.IsAvailable ? "READY" : "UNAVAILABLE"));
+                    statusCell);
                 DataGridViewRow row = _commandList.Rows[index];
                 row.Tag = entry;
-                row.Cells[2].Style.Font = StudioDesignSystem.UtilityFont(8.5f);
-                row.Cells[3].Style.Font = StudioDesignSystem.UtilityFont(7.5f);
+                row.Cells[2].Style.Font = (entry.Shortcut == Keys.None && isZh)
+                    ? _shortcutTextCellFont
+                    : _shortcutCellFont;
+                row.Cells[3].Style.Font = _statusCellFont;
                 row.Cells[3].Style.ForeColor = entry.HasShortcutConflict
                     ? StudioDesignSystem.FaultRed
                     : (entry.IsAvailable
@@ -558,10 +636,14 @@ namespace DJMaxEditor.UI
                     ? string.Empty
                     : (!commandIsAvailable
                         ? command.DisabledExplanation
-                        : "Unavailable in the current editor context."),
+                        : StudioLocale.T(
+                            "Unavailable in the current editor context.",
+                            "在当前编辑上下文中不可用。")),
                 HasShortcutConflict = hasConflict,
                 ConflictExplanation = hasConflict
-                    ? "Shortcut conflict with " + string.Join(", ", otherIds) + "."
+                    ? StudioLocale.T(
+                        "Shortcut conflict with " + string.Join(", ", otherIds) + ".",
+                        "快捷键冲突：" + string.Join("、", otherIds) + "。")
                     : string.Empty
             };
         }
@@ -576,8 +658,10 @@ namespace DJMaxEditor.UI
 
             if (!hasSelection)
             {
-                _summary.Text = "NO MATCHING COMMANDS";
-                _detail.Text = "Try a command name, stable ID, or category.";
+                _summary.Text = StudioLocale.T("NO MATCHING COMMANDS", "没有匹配的命令");
+                _detail.Text = StudioLocale.T(
+                    "Try a command name, stable ID, or category.",
+                    "请尝试输入命令名称、命令 ID 或分类。");
                 return;
             }
 
@@ -592,14 +676,17 @@ namespace DJMaxEditor.UI
             {
                 _detail.ForeColor = StudioDesignSystem.SignalAmber;
                 _detail.Text = string.IsNullOrWhiteSpace(selected.DisabledExplanation)
-                    ? "This command is unavailable in the current editor state."
+                    ? StudioLocale.T(
+                        "This command is unavailable in the current editor state.",
+                        "该命令在当前编辑器状态下不可用。")
                     : selected.DisabledExplanation;
             }
             else
             {
                 _detail.ForeColor = StudioDesignSystem.Muted;
-                _detail.Text = selected.Category +
-                    " command is available in the current editor state.";
+                _detail.Text = StudioLocale.T(
+                    selected.Category + " command is available in the current editor state.",
+                    selected.Category + "命令在当前编辑器状态下可用。");
             }
         }
 
@@ -610,8 +697,9 @@ namespace DJMaxEditor.UI
                 return;
             }
             _capturingShortcut = true;
-            _captureHint.Text =
-                "PRESS A SHORTCUT  //  Backspace clears  //  Escape cancels";
+            _captureHint.Text = StudioLocale.T(
+                "PRESS A SHORTCUT  //  Backspace clears  //  Escape cancels",
+                "请按下新的快捷键  //  Backspace 清除  //  Esc 取消");
             _captureHint.ForeColor = StudioDesignSystem.PulseCyan;
         }
 
@@ -622,7 +710,9 @@ namespace DJMaxEditor.UI
 
             if (e.KeyCode == Keys.Escape)
             {
-                EndShortcutCapture("Shortcut change cancelled.");
+                EndShortcutCapture(StudioLocale.T(
+                    "Shortcut change cancelled.",
+                    "已取消快捷键修改。"));
                 return;
             }
 
@@ -657,11 +747,21 @@ namespace DJMaxEditor.UI
             }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StudioLocale.LanguageChanged -= OnLanguageChanged;
+                // _shortcutCellFont, _shortcutTextCellFont, and _statusCellFont are cached by StudioDesignSystem.
+            }
+            base.Dispose(disposing);
+        }
+
         private static string FormatShortcut(Keys shortcut)
         {
             if (shortcut == Keys.None)
             {
-                return "UNASSIGNED";
+                return StudioLocale.T("UNASSIGNED", "未分配");
             }
 
             var parts = new List<string>();

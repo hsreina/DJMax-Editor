@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 using System.Threading;
 using FMODEX;
 
@@ -7,8 +8,26 @@ class FmodLoadTest
 {
     static int Main(string[] args)
     {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (args == null || args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: FmodLoadTest.exe <audio_dir> <filelist_utf8.txt>");
+            return 2;
+        }
+
         string dir = args[0];
-        var files = File.ReadAllLines(args[1]); // list of ogg file names to test
+        if (!Directory.Exists(dir))
+        {
+            Console.Error.WriteLine("Audio directory not found: " + dir);
+            return 2;
+        }
+        if (!File.Exists(args[1]))
+        {
+            Console.Error.WriteLine("File list not found: " + args[1]);
+            return 2;
+        }
+
+        var files = File.ReadAllLines(args[1], Encoding.UTF8); // list of ogg file names to test
 
         FMODEX.System system = null;
         ERRCHECK(Factory.System_Create(ref system));
@@ -28,10 +47,35 @@ class FmodLoadTest
         system.setSoftwareFormat(44100, SOUND_FORMAT.PCMFLOAT, 0, 0, DSP_RESAMPLER.LINEAR);
         ERRCHECK(system.init(256, INITFLAGS.NORMAL, (IntPtr)null));
 
-        int fail = 0;
-        foreach (var f in files)
+        string baseDirFull = Path.GetFullPath(dir);
+        if (!baseDirFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
         {
-            string path = Path.Combine(dir, f.Trim());
+            baseDirFull += Path.DirectorySeparatorChar;
+        }
+
+        int fail = 0;
+        foreach (var rawLine in files)
+        {
+            string f = rawLine == null ? string.Empty : rawLine.Trim();
+            if (f.Length == 0)
+            {
+                continue;
+            }
+
+            if (Path.IsPathRooted(f))
+            {
+                Console.Error.WriteLine("Skipping rooted path outside audio directory: " + f);
+                fail++;
+                continue;
+            }
+
+            string path = Path.GetFullPath(Path.Combine(baseDirFull, f));
+            if (!path.StartsWith(baseDirFull, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine("Skipping path escaping audio directory: " + f);
+                fail++;
+                continue;
+            }
             FMODEX.Sound sound = null;
             RESULT r = system.createSound(
                 path,
@@ -52,25 +96,36 @@ class FmodLoadTest
             Console.WriteLine("{0,-18} {1} ({2})", f, status, len);
 
             // try actually playing it for real (decode path)
-            if (r == RESULT.OK)
+            if (r == RESULT.OK && sound != null)
             {
                 Channel chan = null;
-                RESULT pr = system.playSound(CHANNELINDEX.FREE, sound, false, ref chan);
-                if (pr != RESULT.OK)
+                try
                 {
-                    Console.WriteLine("   playSound FAIL: " + pr);
-                    fail++;
+                    RESULT pr = system.playSound(CHANNELINDEX.FREE, sound, false, ref chan);
+                    if (pr != RESULT.OK)
+                    {
+                        Console.WriteLine("   playSound FAIL: " + pr);
+                        fail++;
+                    }
+                    else
+                    {
+                        Thread.Sleep(120);
+                        bool playing = false;
+                        if (chan != null && chan.getPaused(ref playing) != RESULT.OK) { }
+                    }
                 }
-                else
+                finally
                 {
-                    Thread.Sleep(120);
-                    bool playing = false;
-                    if (chan.getPaused(ref playing) != RESULT.OK) { }
+                    if (chan != null)
+                    {
+                        chan.stop();
+                    }
+                    sound.release();
                 }
-                sound.release();
             }
         }
         system.update();
+        system.close();
         system.release();
         Console.WriteLine(fail == 0 ? "ALL OK" : fail + " FAILURES");
         return fail == 0 ? 0 : 1;

@@ -12,7 +12,17 @@ namespace DJMaxEditor.DJMax
         {
             get
             {
-                return m_trackData.Max(x => x.MaxTick);
+                TrackData[] snapshot = m_trackSnapshot;
+                int max = 0;
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    int trackMax = snapshot[i].MaxTick;
+                    if (trackMax > max)
+                    {
+                        max = trackMax;
+                    }
+                }
+                return max;
             }
         }
 
@@ -20,7 +30,7 @@ namespace DJMaxEditor.DJMax
         {
             get
             {
-                return (UInt16)m_trackData.Count;
+                return (UInt16)m_trackSnapshot.Length;
             }
         }
 
@@ -36,26 +46,38 @@ namespace DJMaxEditor.DJMax
 
         public IEnumerator<TrackData> GetEnumerator()
         {
-            return m_trackData.GetEnumerator();
+            return ((IEnumerable<TrackData>)m_trackSnapshot).GetEnumerator();
         }
 
         IEnumerator IEnumerable.GetEnumerator()
         {
-            return m_trackData.GetEnumerator();
+            return m_trackSnapshot.GetEnumerator();
         }
 
         #endregion // IEnumerable
 
         public void Clear()
         {
-            m_trackData.Clear();
+            lock (_sync)
+            {
+                for (int i = 0; i < m_trackData.Count; i++)
+                {
+                    m_trackData[i].EventAdded -= NoteAdded;
+                    m_trackData[i].EventRemoved -= NoteRemoved;
+                }
+                m_trackData.Clear();
+                m_trackSnapshot = Array.Empty<TrackData>();
+                m_events = Array.Empty<EventData>();
+                m_eventsDirty = false;
+            }
         }
 
         public TrackData GetTrackAtIndex(UInt32 trackIndex)
         {
-            if (trackIndex < m_trackData.Count)
+            TrackData[] snapshot = m_trackSnapshot;
+            if (trackIndex < (UInt32)snapshot.Length)
             {
-                return m_trackData[(int)trackIndex];
+                return snapshot[(int)trackIndex];
             }
 
             return null;
@@ -72,26 +94,100 @@ namespace DJMaxEditor.DJMax
 
         public void AddTrack(TrackData trackData)
         {
-            trackData.EventAdded += new EventHandler(NoteAdded);
-            trackData.EventRemoved += new EventHandler(NoteRemoved);
-            m_trackData.Add(trackData);
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
+            if (trackData == null)
+            {
+                return;
+            }
+            lock (_sync)
+            {
+                trackData.EventAdded += NoteAdded;
+                trackData.EventRemoved += NoteRemoved;
+                m_trackData.Add(trackData);
+                m_trackSnapshot = m_trackData.ToArray();
+                m_eventsDirty = true;
+            }
         }
 
-        private List<TrackData> m_trackData = new List<TrackData>();
+        internal void MarkEventsDirty()
+        {
+            lock (_sync)
+            {
+                m_eventsDirty = true;
+            }
+        }
 
-        public EventData[] Events;
+        private readonly object _sync = new object();
+
+        private readonly List<TrackData> m_trackData = new List<TrackData>();
+
+        private volatile TrackData[] m_trackSnapshot = Array.Empty<TrackData>();
+
+        private EventData[] m_events = Array.Empty<EventData>();
+
+        private bool m_eventsDirty;
+
+        private long m_verifiedTickVersion = -1;
+
+        public EventData[] Events
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    long tickVersion = EventData.TickMutationVersion;
+                    if (m_eventsDirty)
+                    {
+                        m_events = m_trackSnapshot
+                            .SelectMany(x => x.Events)
+                            .OrderBy(x => x.VirtualTick)
+                            .ToArray();
+                        m_eventsDirty = false;
+                        m_verifiedTickVersion = tickVersion;
+                    }
+                    else if (m_verifiedTickVersion != tickVersion)
+                    {
+                        if (!IsOrderedByVirtualTick(m_events))
+                        {
+                            m_events = m_trackSnapshot
+                                .SelectMany(x => x.Events)
+                                .OrderBy(x => x.VirtualTick)
+                                .ToArray();
+                        }
+                        m_verifiedTickVersion = tickVersion;
+                    }
+                    return m_events;
+                }
+            }
+        }
+
+        private static bool IsOrderedByVirtualTick(EventData[] events)
+        {
+            for (int i = 1; i < events.Length; i++)
+            {
+                if (events[i - 1].VirtualTick > events[i].VirtualTick)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         private void NoteAdded(object sender, EventArgs e)
         {
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
+            lock (_sync)
+            {
+                m_eventsDirty = true;
+            }
             TriggerEventAdded(null);
         }
 
         private void NoteRemoved(object sender, EventArgs e)
         {
-            Events = m_trackData.SelectMany(x => x.Events).OrderBy(x => x.Tick).ToArray();
-            TriggerEventAdded(null);
+            lock (_sync)
+            {
+                m_eventsDirty = true;
+            }
+            TriggerEventRemoved(null);
         }
 
         private void TriggerEventAdded(EventData eventData)

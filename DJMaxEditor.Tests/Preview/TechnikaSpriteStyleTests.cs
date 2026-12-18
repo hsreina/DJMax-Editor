@@ -29,10 +29,12 @@ namespace DJMaxEditor.Tests
                 {
                     // Deliberately unsorted and polluted: 10 must sort after 2 (arcade
                     // numbering, not string order), 7 lacks the tap sheet and abc is not
-                    // a number at all - neither may appear as a style.
+                    // a number at all - neither may appear as a style. 99 checks the
+                    // numbered fallback outside the 13 official Technika 3 sets.
                     WritePng(Path.Combine(root, "note", "star", "0", "Note_Basic.png"), 4, 4);
                     WritePng(Path.Combine(root, "note", "star", "10", "Note_Basic.png"), 4, 4);
                     WritePng(Path.Combine(root, "note", "star", "2", "Note_Basic.png"), 4, 4);
+                    WritePng(Path.Combine(root, "note", "star", "99", "Note_Basic.png"), 4, 4);
                     WritePng(Path.Combine(root, "note", "star", "7", "notegage.png"), 4, 4);
                     Directory.CreateDirectory(Path.Combine(root, "note", "star", "abc"));
                     WritePng(Path.Combine(root, "note", "pop", "3", "Note_Basic.png"), 4, 4);
@@ -40,18 +42,65 @@ namespace DJMaxEditor.Tests
                     IList<TechnikaSpriteStyle> styles = TechnikaSpriteCatalog.Build(root);
                     AssertStyleIds(styles,
                         "auto",
-                        "t3:star:0", "t3:star:2", "t3:star:10",
+                        "t3:star:0", "t3:star:2", "t3:star:10", "t3:star:99",
                         "t3:pop:3",
                         "packaged");
 
+                    TechnikaSpriteStyle star0 = FindStyle(styles, "t3:star:0");
+                    AssertTrue(star0.DisplayName == "T3 Star: Technika 3",
+                        $"expected official T3 Star: Technika 3 name, got {star0.DisplayName}");
                     TechnikaSpriteStyle star10 = FindStyle(styles, "t3:star:10");
-                    AssertTrue(star10.DisplayName == "T3 STAR #10",
-                        "display name should use zero-padded arcade numbering");
+                    AssertTrue(star10.DisplayName == "T3 Star: Technika 2",
+                        $"expected official T3 Star: Technika 2 name, got {star10.DisplayName}");
                     AssertTrue(star10.NoteRoot == Path.GetFullPath(
                             Path.Combine(root, "note", "star", "10")),
                         "style note root should be the absolute set folder");
-                    AssertTrue(FindStyle(styles, "t3:pop:3").DisplayName == "T3 POP #03",
-                        "pop display name should use zero-padded arcade numbering");
+                    AssertTrue(FindStyle(styles, "t3:pop:3").DisplayName == "T3 Pop: Radar",
+                        "pop #03 should display its official Radar name");
+                    AssertTrue(FindStyle(styles, "t3:star:99").DisplayName == "T3 STAR #99",
+                        "unknown custom set index should fall back to zero-padded arcade numbering");
+                }
+                finally
+                {
+                    RestoreAssetsVariable(previous);
+                    Directory.Delete(root, true);
+                }
+            });
+
+            Test("SpriteCatalog_EditorSkinStylesDeduplicatesAndNamesAll13OfficialSkins", () =>
+            {
+                string root = NewTempDir();
+                string previous = BlankAssetsVariable();
+                try
+                {
+                    for (int i = 0; i <= 12; i++)
+                    {
+                        WritePng(Path.Combine(root, "note", "star", i.ToString(), "Note_Basic.png"), 4, 4);
+                        WritePng(Path.Combine(root, "note", "pop", i.ToString(), "Note_Basic.png"), 4, 4);
+                    }
+
+                    IList<TechnikaSpriteStyle> allStyles = TechnikaSpriteCatalog.Build(root);
+                    IList<TechnikaSpriteStyle> editorSkins = TechnikaSpriteCatalog.BuildEditorSkinStyles(allStyles);
+                    string[] expectedNames =
+                    {
+                        "Technika 3", "Rainbow", "Speaker", "Radar", "LED", "Mirrorball",
+                        "Crystal", "NB Ranger", "Son of Sun", "Black", "Technika 2", "Hexagon", "Animal"
+                    };
+
+                    AssertTrue(editorSkins.Count == 13,
+                        $"expected 13 deduplicated Technika 3 editor skins, got {editorSkins.Count}");
+                    for (int i = 0; i < expectedNames.Length; i++)
+                    {
+                        AssertTrue(editorSkins[i].Id == "t3:pop:" + i,
+                            $"editor skin #{i} should prefer pop resolution, got {editorSkins[i].Id}");
+                        AssertTrue(editorSkins[i].SkinName == expectedNames[i],
+                            $"editor skin #{i} name mismatch: expected '{expectedNames[i]}', got '{editorSkins[i].SkinName}'");
+                        var renderer = new DJMaxEditor.Controls.Editor.Renderers.Events.TechnikaSpriteEventRenderer(editorSkins[i]);
+                        AssertTrue(renderer.GetName() == "Technika: " + expectedNames[i],
+                            $"renderer name mismatch: got '{renderer.GetName()}'");
+                        AssertTrue(renderer is DJMaxEditor.Controls.Editor.Renderers.Events.TechnikaThemeRenderer,
+                            "TechnikaSpriteEventRenderer must inherit TechnikaThemeRenderer");
+                    }
                 }
                 finally
                 {

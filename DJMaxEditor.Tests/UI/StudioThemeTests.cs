@@ -2,7 +2,6 @@ using System.Drawing;
 using System.Linq;
 using System.Reflection;
 using System.Windows.Forms;
-using DJMaxEditor.Controls.TimelineV2.Renderers;
 using DJMaxEditor.UI;
 
 namespace DJMaxEditor.Tests
@@ -76,19 +75,13 @@ namespace DJMaxEditor.Tests
 
             Test("Timelines_UseTheSharedStudioSemanticPalette", () =>
             {
-                AssertTrue(TimelineRenderTheme.Canvas == StudioDesignSystem.Void,
-                    "Timeline V2 canvas is outside the shared design system");
-                AssertTrue(TimelineRenderTheme.CanvasAlternate == StudioDesignSystem.Deck,
-                    "Timeline V2 alternating rows are outside the shared design system");
-                AssertTrue(TimelineRenderTheme.Header == StudioDesignSystem.Lift,
-                    "Timeline V2 header is outside the shared design system");
-                AssertTrue(TimelineRenderTheme.Playhead == StudioDesignSystem.PulseCyan,
-                    "Timeline V2 playhead is not using the timing signal");
-                AssertTrue(TimelineRenderTheme.Warning == StudioDesignSystem.SignalAmber,
-                    "Timeline V2 warning is not using the warning signal");
+                AssertTrue(StudioDesignSystem.Silver == Color.FromArgb(0xC6, 0xD4, 0xE6),
+                    "Silver design token changed");
+                AssertTrue(StudioDesignSystem.WithAlpha(StudioDesignSystem.PulseCyan, 128).A == 128,
+                    "WithAlpha helper did not apply requested alpha");
                 AssertTrue(ColorScheme.evenTrackColor == StudioDesignSystem.Void &&
                     ColorScheme.oddTrackColor == StudioDesignSystem.Deck,
-                    "Timeline V1 rows are outside the shared design system");
+                    "Horizontal editor rows are outside the shared design system");
 
                 using (var editor = new EditorControl())
                 {
@@ -96,7 +89,15 @@ namespace DJMaxEditor.Tests
                         .GetField("DrawingArea", BindingFlags.Instance | BindingFlags.NonPublic)
                         .GetValue(editor);
                     AssertTrue(canvas.BackColor == StudioDesignSystem.Void,
-                        "Timeline V1 canvas is outside the shared design system");
+                        "Horizontal editor canvas is outside the shared design system");
+                }
+
+                using (var bar = new StudioScrollBar { Minimum = 0, Maximum = 100, LargeChange = 20 })
+                {
+                    bar.Value = 250;
+                    AssertTrue(bar.Value <= bar.Maximum, "StudioScrollBar did not clamp overflow value");
+                    bar.Value = -10;
+                    AssertTrue(bar.Value == 0, "StudioScrollBar did not clamp negative value");
                 }
             });
         }

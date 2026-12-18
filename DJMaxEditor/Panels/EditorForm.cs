@@ -6,7 +6,7 @@ using System.Drawing;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
-using DJMaxEditor.Controls.TimelineV2;
+using DJMaxEditor.Controls.VerticalEditor;
 using DJMaxEditor.Editor;
 using DJMaxEditor.Panels;
 using DJMaxEditor.UI;
@@ -17,11 +17,11 @@ namespace DJMaxEditor
     public partial class EditorForm : DockContent 
     {
         private readonly Panel _surfaceHost;
-        private readonly Label _documentStatus;
         private readonly EmptyWorkspaceControl _emptyWorkspace;
         private readonly LegacyEditorSurfaceAdapter _legacySurface;
-        private readonly TimelineV2Control _timelineV2Surface;
+        private readonly VerticalChartSurface _verticalSurface;
         private EditorDocumentContext _document;
+        private string _documentStatusText = "NO DOCUMENT";
 
         public string Title {
             get {
@@ -33,11 +33,6 @@ namespace DJMaxEditor
         }
 
         public EditorForm()
-            : this(FeatureFlags.UseTimelineV2)
-        {
-        }
-
-        public EditorForm(bool useTimelineV2)
         {
             InitializeComponent();
 
@@ -47,17 +42,6 @@ namespace DJMaxEditor
                 Dock = DockStyle.Fill,
                 BackColor = StudioDesignSystem.Void
             };
-            _documentStatus = new Label
-            {
-                AutoEllipsis = true,
-                BackColor = StudioDesignSystem.Deck,
-                Dock = DockStyle.Bottom,
-                Font = StudioDesignSystem.UtilityFont(8f),
-                ForeColor = StudioDesignSystem.Frost,
-                Height = 24,
-                Padding = new Padding(8, 5, 8, 0),
-                Text = "NO DOCUMENT"
-            };
             _emptyWorkspace = new EmptyWorkspaceControl();
             _emptyWorkspace.OpenRequested += delegate
             {
@@ -65,22 +49,17 @@ namespace DJMaxEditor
             };
 
             _legacySurface = new LegacyEditorSurfaceAdapter(editorControl1);
-            _timelineV2Surface = new TimelineV2Control();
+            _verticalSurface = new VerticalChartSurface();
             editorControl1.ViewSettingsChanged += EditorControl_ViewSettingsChanged;
-            SyncTimelineV2Settings();
+            _verticalSurface.ZoomChanged += delegate { ActiveZoomChanged?.Invoke(this, EventArgs.Empty); };
+            SyncSurfaceSettings();
             PrepareSurface(_legacySurface);
-            PrepareSurface(_timelineV2Surface);
+            PrepareSurface(_verticalSurface);
 
-            // Z-order sets dock precedence: the status strip docks first and reserves
-            // the bottom edge so the surface host's horizontal scrollbar stays visible.
             Controls.Add(_emptyWorkspace);
             Controls.Add(_surfaceHost);
-            Controls.Add(_documentStatus);
 
-            ActiveSurface = EditorSurfaceSelection.Resolve(useTimelineV2) ==
-                EditorSurfaceKind.TimelineV2
-                    ? (IEditorSurface)_timelineV2Surface
-                    : _legacySurface;
+            ActiveSurface = _legacySurface;
             ShowActiveSurface();
         }
 
@@ -93,10 +72,36 @@ namespace DJMaxEditor
 
         public event EventHandler OpenRequested;
         public event EventHandler ActiveSurfaceChanged;
+        public event EventHandler ActiveZoomChanged;
+
+        public bool IsHorizontalSurfaceActive
+        {
+            get { return object.ReferenceEquals(ActiveSurface, _legacySurface); }
+        }
 
         public bool IsLegacySurfaceActive
         {
-            get { return object.ReferenceEquals(ActiveSurface, _legacySurface); }
+            get { return IsHorizontalSurfaceActive; }
+        }
+
+        public bool IsVerticalSurfaceActive
+        {
+            get { return object.ReferenceEquals(ActiveSurface, _verticalSurface); }
+        }
+
+        public EditorSurfaceKind ActiveSurfaceKind
+        {
+            get
+            {
+                return IsVerticalSurfaceActive
+                    ? EditorSurfaceKind.VerticalVsrg
+                    : EditorSurfaceKind.Horizontal;
+            }
+        }
+
+        public VerticalChartSurface VerticalSurface
+        {
+            get { return _verticalSurface; }
         }
 
         /// <summary>
@@ -106,29 +111,29 @@ namespace DJMaxEditor
         {
             get
             {
-                if (IsLegacySurfaceActive)
+                if (IsVerticalSurfaceActive)
                 {
-                    return editorControl1.GetZoom() / EditorControl.DefaultZoom;
+                    return (float)(_verticalSurface.TimeZoom / VerticalEditorLayout.DefaultPixelsPerVirtualTick);
                 }
-                return (float)(_timelineV2Surface.TimeZoom / TimelineViewport.DefaultPixelsPerTick);
+                return editorControl1.GetZoom() / EditorControl.DefaultZoom;
             }
         }
 
         public void ResetActiveZoom()
         {
-            if (IsLegacySurfaceActive)
+            if (IsVerticalSurfaceActive)
             {
-                editorControl1.SetZoom(EditorControl.DefaultZoom);
+                _verticalSurface.TrySetTimeZoom((float)VerticalEditorLayout.DefaultPixelsPerVirtualTick);
             }
             else
             {
-                _timelineV2Surface.TrySetTimeZoom((float)TimelineViewport.DefaultPixelsPerTick);
+                editorControl1.SetZoom(EditorControl.DefaultZoom);
             }
         }
 
         public string DocumentStatusText
         {
-            get { return _documentStatus.Text; }
+            get { return _documentStatusText; }
         }
 
         public EditorControl Editor 
@@ -224,12 +229,11 @@ namespace DJMaxEditor
             UpdateDocumentStatus();
         }
 
-        public void SwitchSurface(bool useTimelineV2)
+        public void SwitchSurface(EditorSurfaceKind kind)
         {
-            IEditorSurface requested = EditorSurfaceSelection.Resolve(useTimelineV2) ==
-                EditorSurfaceKind.TimelineV2
-                    ? (IEditorSurface)_timelineV2Surface
-                    : _legacySurface;
+            IEditorSurface requested = kind == EditorSurfaceKind.VerticalVsrg
+                ? (IEditorSurface)_verticalSurface
+                : _legacySurface;
             if (object.ReferenceEquals(ActiveSurface, requested))
             {
                 return;
@@ -242,6 +246,7 @@ namespace DJMaxEditor
                 ActiveSurface.Bind(_document);
                 ActiveSurface.RestoreViewState(state);
             }
+            SyncSurfaceSettings();
             ShowActiveSurface();
             UpdateDocumentStatus();
             if (ActiveSurfaceChanged != null) ActiveSurfaceChanged(this, EventArgs.Empty);
@@ -257,19 +262,18 @@ namespace DJMaxEditor
 
         private void EditorControl_ViewSettingsChanged(object sender, EventArgs e)
         {
-            SyncTimelineV2Settings();
+            SyncSurfaceSettings();
+            ActiveZoomChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        private void SyncTimelineV2Settings()
+        private void SyncSurfaceSettings()
         {
-            _timelineV2Surface.QuantizeDivision = editorControl1.NoteValue;
-            _timelineV2Surface.EventTheme = editorControl1.CurrentEventsTheme;
-            _timelineV2Surface.ZoneTheme = editorControl1.CurrentZonesTheme;
-            _timelineV2Surface.EventDisplayMode = editorControl1.EventDisplayMode;
-            _timelineV2Surface.FollowPlayback =
+            _verticalSurface.QuantizeDivision = editorControl1.NoteValue;
+            _verticalSurface.EventTheme = editorControl1.CurrentEventsTheme;
+            _verticalSurface.FollowPlayback =
                 editorControl1.FollowTracksProgressWhilePlaying;
-            _timelineV2Surface.IsPlaybackActive = editorControl1.IsPlayerPlaying;
-            _timelineV2Surface.InvalidateView();
+            _verticalSurface.IsPlaybackActive = editorControl1.IsPlayerPlaying;
+            _verticalSurface.InvalidateView();
         }
 
         public void SelectAll()
@@ -277,6 +281,10 @@ namespace DJMaxEditor
             if (IsLegacySurfaceActive)
             {
                 editorControl1.SelectAll();
+            }
+            else if (IsVerticalSurfaceActive)
+            {
+                _verticalSurface.SelectAll();
             }
         }
 
@@ -286,6 +294,10 @@ namespace DJMaxEditor
             {
                 editorControl1.Deselect();
             }
+            else if (IsVerticalSurfaceActive)
+            {
+                _verticalSurface.Deselect();
+            }
         }
 
         public void InverseSelection()
@@ -293,6 +305,10 @@ namespace DJMaxEditor
             if (IsLegacySurfaceActive)
             {
                 editorControl1.InverseSelection();
+            }
+            else if (IsVerticalSurfaceActive)
+            {
+                _verticalSurface.InverseSelection();
             }
         }
 
@@ -305,8 +321,8 @@ namespace DJMaxEditor
 
         private void ShowActiveSurface()
         {
-            _legacySurface.View.Visible = IsLegacySurfaceActive;
-            _timelineV2Surface.View.Visible = !IsLegacySurfaceActive;
+            _legacySurface.View.Visible = IsHorizontalSurfaceActive;
+            _verticalSurface.View.Visible = IsVerticalSurfaceActive;
             ActiveSurface.View.BringToFront();
         }
 
@@ -314,26 +330,21 @@ namespace DJMaxEditor
         {
             if (_document == null)
             {
-                _documentStatus.Text = "NO DOCUMENT";
+                _documentStatusText = "NO DOCUMENT";
                 return;
             }
 
-            string source = _document.Capabilities.SourceFormat.HasValue
-                ? _document.Capabilities.SourceFormat.Value.ToString()
-                : "Unknown format";
+            string source = !string.IsNullOrWhiteSpace(_document.Capabilities.GameDisplayName)
+                ? _document.Capabilities.GameDisplayName
+                : (_document.Capabilities.SourceFormat.HasValue
+                    ? _document.Capabilities.SourceFormat.Value.ToString()
+                    : "Unknown format");
             string encryption = _document.Capabilities.IsEncrypted
                 ? " | encrypted source, decrypted in memory"
                 : string.Empty;
-            string surface = IsLegacySurfaceActive
-                ? "TIMELINE V1"
-                : (ActiveSurface.SupportsEditing ? "TIMELINE V2" : "TIMELINE V2 - EDITING ROLLOUT");
-            _documentStatus.Text = source + encryption + " | " + surface + " | " +
+            string surface = IsVerticalSurfaceActive ? "VERTICAL" : "HORIZONTAL";
+            _documentStatusText = source + encryption + " | " + surface + " | " +
                 _document.Capabilities.StatusLabel;
-
-            bool locked = _document.Capabilities.IsReadOnly || !ActiveSurface.SupportsEditing;
-            _documentStatus.BackColor = locked
-                ? StudioDesignSystem.Lift
-                : StudioDesignSystem.Deck;
         }
     }
 }

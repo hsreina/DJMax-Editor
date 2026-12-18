@@ -12,6 +12,7 @@ namespace DJMaxEditor.Controls.Editor
     static class DisplayRefreshRate
     {
         private const int ENUM_CURRENT_SETTINGS = -1;
+        private const int DefaultRefreshRateHz = 60;
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
@@ -45,6 +46,14 @@ namespace DJMaxEditor.Controls.Editor
             public int dmPelsHeight;
             public int dmDisplayFlags;
             public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
         }
 
         public static int GetFor(Control anchor)
@@ -82,7 +91,7 @@ namespace DJMaxEditor.Controls.Editor
             {
                 // fall through to default
             }
-            return RenderPacer.DefaultRefreshRateHz;
+            return DefaultRefreshRateHz;
         }
     }
 }

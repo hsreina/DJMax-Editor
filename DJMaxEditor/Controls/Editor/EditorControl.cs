@@ -13,6 +13,8 @@ using DJMaxEditor.Controls.Editor.Renderers.Zones;
 using DJMaxEditor.Controls.Editor;
 using DJMaxEditor.Controls.Editor.Handlers;
 using DJMaxEditor.Editor;
+using DJMaxEditor.Modes;
+using System.Globalization;
 
 namespace DJMaxEditor 
 {
@@ -32,6 +34,8 @@ namespace DJMaxEditor
         /// spot when the transport is already running.
         /// </summary>
         public event EventHandler<int> PlayheadSeekRequested;
+
+        public event EventHandler<string> StatusFeedbackRequested;
 
         public UndoManager UndoManager = UndoManager.GetInstance();
 
@@ -105,7 +109,7 @@ namespace DJMaxEditor
                 }
                 else
                 {
-                    RememberPlayheadStrip(_viewablePixels.X, _zoom);
+                    _playheadStripValid = false;
                 }
                 return;
             }
@@ -123,17 +127,16 @@ namespace DJMaxEditor
                 }
                 else
                 {
-                    RememberPlayheadStrip(originX, zoom);
+                    _playheadStripValid = false;
                 }
                 return;
             }
 
             if (!PlaybackPaintGateOpen())
             {
-                // Gated: no new paint this tick, but the position moved - keep the
-                // tracked strip origin in step so the next allowed paint erases the
-                // line where it actually was.
-                RememberPlayheadStrip(originX, zoom);
+                // Gated: do NOT advance _playheadStripLastVirtualX because no paint was
+                // issued for this position; keeping the last actually-painted X ensures the
+                // next allowed paint erases the visible playhead cleanly without ghost trails.
                 return;
             }
 
@@ -148,7 +151,11 @@ namespace DJMaxEditor
                 0,
                 (int)Math.Ceiling(right - left),
                 DrawingArea.Height);
-            DrawingArea.Invalidate(strip);
+            if (strip.Right >= 0 && strip.Left <= DrawingArea.Width)
+            {
+                DrawingArea.Invalidate(strip);
+            }
+            InvalidateRulerPlayheadStrip(oldX, newX);
 
             RememberPlayheadStrip(originX, zoom);
         }
@@ -174,8 +181,8 @@ namespace DJMaxEditor
                 _playbackPaintIntervalMs = 1000.0 / Math.Max(30, hz);
             }
             double nowMs = _debugClock.Elapsed.TotalMilliseconds;
-            if (DebugLastPaintAtMs > 0 &&
-                nowMs - DebugLastPaintAtMs < _playbackPaintIntervalMs * 0.9)
+            if (_lastPaintStartAtMs > 0 &&
+                nowMs - _lastPaintStartAtMs < _playbackPaintIntervalMs * 0.70)
             {
                 return false;
             }
@@ -183,11 +190,21 @@ namespace DJMaxEditor
         }
 
         private double _playbackPaintIntervalMs;
+        private double _lastPaintStartAtMs;
 
         private void InvalidatePlayheadStripFull()
         {
-            Redraw();
-            RememberPlayheadStrip(_viewablePixels.X, _zoom);
+            // Keep the cached scrolling scene intact during follow-scroll playback so
+            // DrawingArea_Paint can incrementally scroll-blit instead of repainting all notes.
+            DrawingArea.Invalidate();
+            // When following playback, BeginFrameMetrics updates _viewablePixels.X,
+            // invalidates the ruler (using the prior _playheadStripLastVirtualX), and
+            // then calls RememberPlayheadStrip so ruler playhead triangles leave no ghost trail.
+            if (!IsFollowing)
+            {
+                InvalidateRuler();
+                RememberPlayheadStrip(_viewablePixels.X, _zoom);
+            }
         }
 
         private void RememberPlayheadStrip(int originX, float zoom)
@@ -286,7 +303,7 @@ namespace DJMaxEditor
 
             set
             {
-                _noteValue = value;
+                _noteValue = Math.Max(1, value);
                 UpdateBlockSize();
                 RaiseViewSettingsChanged();
             }
@@ -317,24 +334,57 @@ namespace DJMaxEditor
 
             InitializeComponent();
             InitializeSplitScrollbars();
+            InitializeStudioHeaders();
 
             DrawingArea.BackColor = UI.StudioDesignSystem.Void;
             MouseWheel += DrawingArea_MouseWheel;
             DrawingArea.MouseWheel += DrawingArea_MouseWheel;
+            DrawingArea.MouseCaptureChanged += DrawingArea_MouseCaptureChanged;
+            DrawingArea.LostFocus += DrawingArea_LostFocus;
+            LostFocus += DrawingArea_LostFocus;
 
             _autoScrollTimer = new Timer { Interval = 40 };
             _autoScrollTimer.Tick += AutoScrollTimer_Tick;
-            Disposed += delegate { _autoScrollTimer.Dispose(); };
 
             SetStyle(ControlStyles.Selectable, true);
         }
 
+        private void DisposeOwnedResources()
+        {
+            UnbindCurrentDocument();
+            DisposeStudioHeaders();
+            _ready = false;
+            _autoScrollTimer?.Stop();
+            _autoScrollTimer?.Dispose();
+            if (_selectMode != null)
+            {
+                _selectMode.OnSelectEvents -= selectMode_OnSelect;
+                _selectMode.OnChangeEventPosition -= selectMode_OnChangePosition;
+                _selectMode.OnDeleteEvent -= SelectMode_OnDeleteEvent;
+                _selectMode.Dispose();
+                _selectMode = null;
+            }
+            _progress?.Dispose();
+            TracksRenderer?.Dispose();
+            EventsRenderer?.Dispose();
+            _sceneBuffer?.Dispose();
+            _backBuffer?.Dispose();
+            _dividerBrush?.Dispose();
+            if (ContextMenu != null)
+            {
+                ContextMenu.Popup -= MenuContextPopup;
+                ContextMenu.Dispose();
+                ContextMenu = null;
+            }
+        }
+
         private void InitializeSplitScrollbars()
         {
-            _vScrollBarUpper = new VScrollBar
+            _vScrollBarUpper = new UI.StudioScrollBar
             {
+                Orientation = Orientation.Vertical,
                 Dock = DockStyle.Fill,
-                Width = 15,
+                Margin = Padding.Empty,
                 LargeChange = 16,
                 SmallChange = 16
             };
@@ -342,12 +392,13 @@ namespace DJMaxEditor
 
             _scrollPanel = new TableLayoutPanel
             {
+                BackColor = UI.StudioDesignSystem.Void,
                 Dock = DockStyle.Fill,
                 Margin = new Padding(0),
                 ColumnCount = 1,
                 RowCount = 2
             };
-            _scrollPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 15F));
+            _scrollPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ScrollBarThickness));
             _scrollPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
             _scrollPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
 
@@ -355,10 +406,10 @@ namespace DJMaxEditor
             vScrollBar.Dock = DockStyle.Fill;
             _scrollPanel.Controls.Add(_vScrollBarUpper, 0, 0);
             _scrollPanel.Controls.Add(vScrollBar, 0, 1);
-            tableLayoutPanel1.Controls.Add(_scrollPanel, 1, 0);
+            tableLayoutPanel1.Controls.Add(_scrollPanel, 2, 1);
 
-            tableLayoutPanel1.ColumnStyles[1].SizeType = SizeType.Absolute;
-            tableLayoutPanel1.ColumnStyles[1].Width = 15F;
+            tableLayoutPanel1.ColumnStyles[2].SizeType = SizeType.Absolute;
+            tableLayoutPanel1.ColumnStyles[2].Width = ScrollBarThickness;
 
             ApplySplitLayout();
         }
@@ -374,14 +425,45 @@ namespace DJMaxEditor
             _scrollPanel.RowStyles[1].Height = _splitView ? 50F : 100F;
         }
 
-        private void vScrollBarUpper_ValueChanged(object sender, EventArgs e)
+        internal void FlushPendingPaint()
         {
-            if (IsFollowing)
+            if (IsDisposed || !IsHandleCreated)
             {
                 return;
             }
-            UpdateScrollbars();
+            if (DrawingArea != null && DrawingArea.IsHandleCreated)
+            {
+                DrawingArea.Update();
+            }
+            if (_trackHeaderPanel != null && _trackHeaderPanel.IsHandleCreated)
+            {
+                _trackHeaderPanel.Update();
+            }
+            if (_rulerPanel != null && _rulerPanel.IsHandleCreated)
+            {
+                _rulerPanel.Update();
+            }
+        }
+
+        private void FlushDragPaintIfStarved(UI.StudioScrollBar bar)
+        {
+            if (bar == null || !bar.IsDragging || IsPlayerPlaying)
+            {
+                return;
+            }
+            double nowMs = _debugClock.Elapsed.TotalMilliseconds;
+            if (_lastPaintStartAtMs <= 0 || nowMs - _lastPaintStartAtMs >= 6.0)
+            {
+                bar.FlushIfStarved(6.0);
+                FlushPendingPaint();
+            }
+        }
+
+        private void vScrollBarUpper_ValueChanged(object sender, EventArgs e)
+        {
             DrawingArea.Invalidate();
+            _trackHeaderPanel?.Invalidate();
+            FlushDragPaintIfStarved(_vScrollBarUpper);
         }
 
         public void SelectAll()
@@ -412,8 +494,38 @@ namespace DJMaxEditor
 
         public void InverseSelection()
         {
+            if (_selectMode == null)
+            {
+                return;
+            }
             _selectMode.InvertSelection();
             Redraw();
+        }
+
+        private bool _isCommittingTrackRename;
+
+        private void CommitTrackRename()
+        {
+            if (_isCommittingTrackRename || !_mTextBox.Visible)
+            {
+                return;
+            }
+
+            _isCommittingTrackRename = true;
+            try
+            {
+                _mTextBox.Visible = false;
+                if (CanMutateDocument && _mSelectedTrack != null &&
+                    !string.Equals(_mSelectedTrack.TrackName, _mTextBox.Text, StringComparison.Ordinal))
+                {
+                    UndoManager.ExecAction(new RenameTrackAction(_mSelectedTrack, _mTextBox.Text));
+                    _trackHeaderPanel?.Invalidate();
+                }
+            }
+            finally
+            {
+                _isCommittingTrackRename = false;
+            }
         }
 
         private void TextBoxKeyPressed(object sender, KeyPressEventArgs e)
@@ -426,20 +538,21 @@ namespace DJMaxEditor
 
             if (e.KeyChar == Convert.ToChar(Keys.Enter))
             {
+                CommitTrackRename();
                 ActiveControl = null;
-                UndoManager.ExecAction(new RenameTrackAction(_mSelectedTrack, _mTextBox.Text));
+                e.Handled = true;
+            }
+            else if (e.KeyChar == Convert.ToChar(Keys.Escape))
+            {
+                _mTextBox.Visible = false;
+                ActiveControl = null;
                 e.Handled = true;
             }
         }
 
         private void TextBoxLostFocus(object sender, EventArgs e)
         {
-            if (!CanMutateDocument)
-            {
-                return;
-            }
-
-            UndoManager.ExecAction(new RenameTrackAction(_mSelectedTrack, _mTextBox.Text));
+            CommitTrackRename();
         }
 
         private void TextBoxTextChanged(object sender, EventArgs e)
@@ -470,7 +583,8 @@ namespace DJMaxEditor
             }
 
             var screenPoint = Cursor.Position;
-            var pictureBoxPoint = contextMenu.SourceControl.PointToClient(screenPoint);
+            Control sourceControl = contextMenu.SourceControl ?? DrawingArea;
+            var pictureBoxPoint = sourceControl.PointToClient(screenPoint);
 
 
             var eventData = _selectMode.GetEventAtPos(
@@ -486,24 +600,27 @@ namespace DJMaxEditor
                     {
                         _documentContext.Selection.Replace(new[] { eventData });
                     }
-                    contextMenu.MenuItems.Add("Cu&t", delegate
+                    contextMenu.MenuItems.Add(UI.StudioLocale.T("Cu&t", "剪切(&T)"), delegate
                     {
                         _documentContext.Clipboard.CutSelection();
                     });
-                    contextMenu.MenuItems.Add("&Copy", delegate
+                    contextMenu.MenuItems.Add(UI.StudioLocale.T("&Copy", "复制(&C)"), delegate
                     {
                         _documentContext.Clipboard.CopySelection();
                     });
-                    contextMenu.MenuItems.Add("&Duplicate", delegate
+                    contextMenu.MenuItems.Add(UI.StudioLocale.T("&Duplicate\tCtrl+D", "原地复制(&D)\tCtrl+D"), delegate
                     {
-                        _documentContext.Clipboard.DuplicateSelection(QuantizeVirtualStep);
+                        if (_documentContext.Clipboard.DuplicateSelection(QuantizeVirtualStep).Count > 0)
+                        {
+                            Redraw();
+                        }
                     });
                     contextMenu.MenuItems.Add("-");
-                    contextMenu.MenuItems.Add("&Delete", delegate
+                    contextMenu.MenuItems.Add(UI.StudioLocale.T("&Delete", "删除(&D)"), delegate
                     {
                         _documentContext.Edits.DeleteSelection();
                     });
-                    contextMenu.MenuItems.Add("Reveal in &Inspector", delegate
+                    contextMenu.MenuItems.Add(UI.StudioLocale.T("Reveal in &Inspector", "在属性栏查看(&I)"), delegate
                     {
                         OnSelectItem?.Invoke(this, _documentContext.Selection.Items.ToArray());
                     });
@@ -524,9 +641,10 @@ namespace DJMaxEditor
             _mSelectedTrack = trackData;
 
             _mTextBox.Text = trackData.TrackName;
-            _mTextBox.Left = pictureBoxPoint.X;
-            _mTextBox.Top = pictureBoxPoint.Y;
-            contextMenu.MenuItems.Add("&Rename track", new EventHandler(OpenTrackRename));
+            _mTextBox.Left = TrackHeaderWidth + pictureBoxPoint.X;
+            _mTextBox.Top = RulerHeight + pictureBoxPoint.Y;
+            _mTextBox.BringToFront();
+            contextMenu.MenuItems.Add(UI.StudioLocale.T("&Rename track", "重命名轨道(&R)"), new EventHandler(OpenTrackRename));
         }
 
         private void OpenTrackRename(object sender, EventArgs e)
@@ -578,6 +696,7 @@ namespace DJMaxEditor
             {
                 _playerData.Tracks.EventAdded -= NoteAddedOrRemoved;
                 _playerData.Tracks.EventRemoved -= NoteAddedOrRemoved;
+                _playerData.TrackMixer.Changed -= TrackMixer_Changed;
             }
             if (UndoManager != null)
             {
@@ -599,6 +718,10 @@ namespace DJMaxEditor
             DrawingArea.Width = Math.Max((int)playerData.MaxTick, _drawableZone.Width);
 
             _playerData = playerData;
+            _roleMap = HorizontalTrackRoleMap.Build(playerData);
+            EventsRenderer.SetTrackRoleMap(_roleMap);
+            TracksRenderer.TrackMixer = playerData.TrackMixer;
+            playerData.TrackMixer.Changed += TrackMixer_Changed;
 
             var tracks = playerData.Tracks;
             tracks.EventAdded += NoteAddedOrRemoved;
@@ -628,21 +751,29 @@ namespace DJMaxEditor
 
         public void SetZoom(float nZoom) 
         {
+            if (float.IsNaN(nZoom) || float.IsInfinity(nZoom) || nZoom < 0.01f)
+            {
+                nZoom = 0.01f;
+            }
+
+            float prevZoom = _zoom > 0f ? _zoom : DefaultZoom;
             // Make the top corner stay the same between zooms
-            hScrollBar.Value = Math.Max(hScrollBar.Minimum, Math.Min(hScrollBar.Maximum, (int)(hScrollBar.Value * (nZoom / _zoom))));
-            vScrollBar.Value = Math.Max(vScrollBar.Minimum, Math.Min(vScrollBar.Maximum, (int)(vScrollBar.Value * (nZoom / _zoom))));
+            hScrollBar.Value = Math.Max(hScrollBar.Minimum, Math.Min(hScrollBar.Maximum, (int)(hScrollBar.Value * (nZoom / prevZoom))));
+            vScrollBar.Value = Math.Max(vScrollBar.Minimum, Math.Min(vScrollBar.Maximum, (int)(vScrollBar.Value * (nZoom / prevZoom))));
             if (_vScrollBarUpper != null)
             {
-                _vScrollBarUpper.Value = Math.Max(_vScrollBarUpper.Minimum, Math.Min(_vScrollBarUpper.Maximum, (int)(_vScrollBarUpper.Value * (nZoom / _zoom))));
+                _vScrollBarUpper.Value = Math.Max(_vScrollBarUpper.Minimum, Math.Min(_vScrollBarUpper.Maximum, (int)(_vScrollBarUpper.Value * (nZoom / prevZoom))));
             }
 
             this._zoom = nZoom;
+            _playheadStripValid = false;
 
             UpdateScrollbars();
 
             UpdateBlockSize();
 
             this.Redraw();
+            RaiseViewSettingsChanged();
         }
 
         public float GetZoom()
@@ -682,7 +813,9 @@ namespace DJMaxEditor
 
         public void Repaint() 
         {
+            _sceneValid = false;
             DrawingArea.Invalidate();
+            InvalidateHeaders();
         }
 
         public void ScrollTo(int x, int y) 
@@ -694,6 +827,42 @@ namespace DJMaxEditor
             if (y > -1) {
                 vScrollBar.Value = Math.Max(vScrollBar.Minimum, Math.Min(vScrollBar.Maximum, y));
             }
+        }
+
+        public void ScrollToTrack(int x, int trackIndex)
+        {
+            if (x > -1)
+            {
+                hScrollBar.Value = Math.Max(hScrollBar.Minimum, Math.Min(hScrollBar.Maximum, x));
+            }
+
+            if (trackIndex < 0)
+            {
+                return;
+            }
+
+            int laneHeight = EventsRenderer.VirtualTrackheight;
+            int splitCount = SplitTrackCount;
+            if (_splitView && splitCount > 0)
+            {
+                if (trackIndex < splitCount)
+                {
+                    if (_vScrollBarUpper != null)
+                    {
+                        int upperY = (int)(Math.Max(0, (trackIndex - 1) * laneHeight) * _zoom);
+                        SetBarValue(_vScrollBarUpper, upperY);
+                    }
+                    return;
+                }
+
+                int lowerTrack = trackIndex - splitCount;
+                int lowerY = (int)(Math.Max(0, (lowerTrack - 1) * laneHeight) * _zoom);
+                SetBarValue(vScrollBar, lowerY);
+                return;
+            }
+
+            int targetY = (int)(Math.Max(0, (trackIndex - 1) * laneHeight) * _zoom);
+            SetBarValue(vScrollBar, targetY);
         }
 
         public void Redraw() 
@@ -711,7 +880,7 @@ namespace DJMaxEditor
 
         private Rectangle _viewablePixels = new Rectangle();
 
-        private VScrollBar _vScrollBarUpper;
+        private UI.StudioScrollBar _vScrollBarUpper;
 
         private TableLayoutPanel _scrollPanel;
 
@@ -775,7 +944,7 @@ namespace DJMaxEditor
             return (int)((screenY - UpperPaneHeight) / _zoom) + LowerPaneVirtualTop + LowerViewY;
         }
 
-        private static void SetBarValue(ScrollBar bar, int value)
+        private static void SetBarValue(UI.StudioScrollBar bar, int value)
         {
             bar.Value = Math.Max(bar.Minimum, Math.Min(bar.Maximum, value));
         }
@@ -912,34 +1081,73 @@ namespace DJMaxEditor
 
         private void DrawingArea_MouseWheel(object sender, MouseEventArgs e)
         {
-            switch (Control.ModifierKeys)
+            if (e is HandledMouseEventArgs handledArgs)
             {
-                case Keys.Alt:
-                    float nextZoom = NextZoomStep(_zoom, e.Delta);
-                    if (nextZoom != _zoom)
-                    {
-                        SetZoom(nextZoom);
-                    }
-                    break;
-                case Keys.Control:
-                    ScrollEditorPixel(hScrollBar.Value - e.Delta / 4, null);
-                    break;
-                default:
-                    if (DrawingArea.PointToClient(Cursor.Position).Y < UpperPaneHeight)
-                    {
-                        SetBarValue(_vScrollBarUpper, _vScrollBarUpper.Value - e.Delta / 4);
-                    }
-                    else
-                    {
-                        SetBarValue(vScrollBar, vScrollBar.Value - e.Delta / 4);
-                    }
-                    break;
+                if (handledArgs.Handled)
+                {
+                    return;
+                }
+                handledArgs.Handled = true;
+            }
+
+            HandleMouseWheelInput(e.Delta, Control.ModifierKeys, DrawingArea.PointToClient(Cursor.Position).Y);
+        }
+
+        internal void HandleMouseWheelInput(int delta, Keys modifiers, int pointerY)
+        {
+            if ((modifiers & (Keys.Control | Keys.Alt)) != 0)
+            {
+                float nextZoom = NextZoomStep(_zoom, delta);
+                if (nextZoom != _zoom)
+                {
+                    SetZoom(nextZoom);
+                }
+            }
+            else if ((modifiers & Keys.Shift) != 0)
+            {
+                ScrollEditorPixel(hScrollBar.Value - delta / 4, null);
+            }
+            else
+            {
+                if (pointerY < UpperPaneHeight)
+                {
+                    SetBarValue(_vScrollBarUpper, _vScrollBarUpper.Value - delta / 4);
+                }
+                else
+                {
+                    SetBarValue(vScrollBar, vScrollBar.Value - delta / 4);
+                }
             }
         }
 
         private GraphicsWrapper m_gw = new GraphicsWrapper();
 
-        private bool IsFollowing => FollowTracksProgressWhilePlaying && IsPlayerPlaying && (_playerData.CurrentTick < _playerData.MaxTick);
+        private readonly DibBackBuffer _sceneBuffer = new DibBackBuffer();
+
+        private readonly DibBackBuffer _backBuffer = new DibBackBuffer();
+
+        private readonly SolidBrush _dividerBrush = new SolidBrush(UI.StudioDesignSystem.Border);
+
+        private bool _sceneValid;
+        private int _sceneWidth;
+        private int _sceneHeight;
+        private float _sceneZoom;
+        private bool _sceneSplitView;
+        private int _sceneUpperViewY;
+        private int _sceneLowerViewY;
+        private int _sceneOriginVirtualX;
+        private double _sceneOriginVirtualExactX;
+        private double _sceneOriginVirtualExactY;
+        private int _sceneNoteValue;
+        private Rectangle _sceneDrawableZone;
+        private EventData[] _sceneEventsRef;
+        private IEventRenderer _sceneEventsTheme;
+        private IZoneRenderer _sceneZonesTheme;
+        private EventDisplayMode _sceneDisplayMode;
+
+        private double EffectiveOriginVirtualX => _sceneValid ? _sceneOriginVirtualExactX : _viewablePixels.X;
+
+        private bool IsFollowing => FollowTracksProgressWhilePlaying && IsPlayerPlaying && _playerData != null && (_playerData.CurrentTick < _playerData.MaxTick);
 
         // Paint-phase diagnostics (see DebugEventsMs); reset per frame.
         private double _diagScrollMs;
@@ -948,14 +1156,48 @@ namespace DJMaxEditor
         private double _diagSelectMs;
         private double _diagEventsMs;
 
+        // Single-signature entry point preserved for reflection-based tests.
         private void DrawToBuffer(Graphics g)
+        {
+            DrawToBufferDirect(g, new Rectangle(0, 0, DrawingArea.Width, DrawingArea.Height));
+        }
+
+        private static double ElapsedMsSince(long startTimestamp)
+        {
+            return (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
+        }
+
+        private void DrawToBufferDirect(Graphics g, Rectangle clipRect)
         {
             if (!_ready) { return; }
 
-            var frameWatch = Stopwatch.StartNew();
+            long frameStart = Stopwatch.GetTimestamp();
+            BeginFrameMetrics(frameStart);
+            if (_playerData == null) { return; }
+
+            ConfigureFastGraphics(g);
             var gw = m_gw;
             gw.UpdateGraphics(g);
 
+            var beatSize = Math.Max(1, EventData.VirtualTickSize * Math.Max(1, (int)_playerData.TickPerMinute));
+            var blockSize = Math.Max(1, beatSize / Math.Max(1, _noteValue));
+
+            int upperHeight = UpperPaneHeight;
+            if (_splitView)
+            {
+                DrawPaneDirect(g, gw, 0, upperHeight, 0, UpperViewY, beatSize, blockSize, clipRect);
+                DrawPaneDirect(g, gw, upperHeight, DrawingArea.Height - upperHeight, LowerPaneVirtualTop, LowerViewY, beatSize, blockSize, clipRect);
+                DrawPaneDivider(g, upperHeight);
+            }
+            else
+            {
+                DrawPaneDirect(g, gw, 0, DrawingArea.Height, 0, LowerViewY, beatSize, blockSize, clipRect);
+            }
+            _diagPanesMs = ElapsedMsSince(frameStart) - _diagScrollMs;
+        }
+
+        private void BeginFrameMetrics(long frameStart)
+        {
             GraphicsWrapper.DebugDrawImageCalls = 0;
             GraphicsWrapper.DebugUncachedDraws = 0;
             TracksRenderer.BeginFrameDiagnostics();
@@ -965,95 +1207,391 @@ namespace DJMaxEditor
             _diagSelectMs = 0;
             _diagEventsMs = 0;
 
-            // If checked, follow playing track progression
-            if (IsFollowing) {
-
+            if (IsFollowing)
+            {
+                int prevOriginX = _viewablePixels.X;
                 const double spacing = 150;
                 var pos = _smoothVirtualTick > spacing ? _smoothVirtualTick - spacing : _smoothVirtualTick;
-
-                ScrollTo((int)Math.Round(pos * _zoom), -1);
-                UpdateScrollbars();
+                int maxH = Math.Max(hScrollBar.Minimum, hScrollBar.Maximum - hScrollBar.LargeChange);
+                int targetH = Math.Max(hScrollBar.Minimum, Math.Min(maxH, (int)Math.Round(pos * _zoom)));
+                if (hScrollBar.Value != targetH)
+                {
+                    hScrollBar.Value = targetH;
+                }
+                _viewablePixels.X = (int)(hScrollBar.Value / _zoom) - VirtualLeftMargin;
+                _viewablePixels.Width = (int)Math.Ceiling((float)DrawingArea.Width / _zoom);
+                _viewablePixels.Height = (int)Math.Ceiling((float)DrawingArea.Height / _zoom);
+                if (_viewablePixels.X != prevOriginX)
+                {
+                    InvalidateRuler();
+                }
+                else
+                {
+                    float oldPx = (float)(_playheadStripLastVirtualX - EffectiveOriginVirtualX) * _zoom;
+                    float newPx = (float)(_smoothVirtualTick - EffectiveOriginVirtualX) * _zoom;
+                    InvalidateRulerPlayheadStrip(oldPx, newPx);
+                }
+                RememberPlayheadStrip(_viewablePixels.X, _zoom);
             }
 
-            _diagScrollMs = frameWatch.Elapsed.TotalMilliseconds;
+            _diagScrollMs = ElapsedMsSince(frameStart);
+        }
 
-            if (_playerData == null) {
-                return;
+        private static void ConfigureFastGraphics(Graphics g)
+        {
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.SmoothingMode = SmoothingMode.None;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+        }
+
+        private void DrawCachedFrame(int width, int height, Rectangle clipRect)
+        {
+            if (!_ready) { return; }
+
+            long frameStart = Stopwatch.GetTimestamp();
+            BeginFrameMetrics(frameStart);
+            if (_playerData == null) { return; }
+
+            var beatSize = Math.Max(1, EventData.VirtualTickSize * Math.Max(1, (int)_playerData.TickPerMinute));
+            var blockSize = Math.Max(1, beatSize / Math.Max(1, _noteValue));
+            EventData[] currentEventsRef = _playerData.Tracks.Events;
+
+            bool baseStructuralMatch = _sceneValid &&
+                _sceneWidth == width &&
+                _sceneHeight == height &&
+                _sceneZoom == _zoom &&
+                _sceneSplitView == _splitView &&
+                _sceneUpperViewY == UpperViewY &&
+                (!_splitView || _sceneLowerViewY == LowerViewY) &&
+                _sceneNoteValue == _noteValue &&
+                _sceneDrawableZone == _drawableZone &&
+                ReferenceEquals(_sceneEventsRef, currentEventsRef) &&
+                ReferenceEquals(_sceneEventsTheme, EventsRenderer.Theme) &&
+                ReferenceEquals(_sceneZonesTheme, ZonesRenderer.Theme) &&
+                _sceneDisplayMode == EventsRenderer.EventDisplayMode;
+
+            double exactShiftX = baseStructuralMatch
+                ? (_viewablePixels.X - _sceneOriginVirtualExactX) * (double)_zoom
+                : 0.0;
+            int shiftPxX = baseStructuralMatch ? (int)Math.Round(exactShiftX) : 0;
+
+            double exactShiftY = (baseStructuralMatch && !_splitView)
+                ? (LowerViewY - _sceneOriginVirtualExactY) * (double)_zoom
+                : 0.0;
+            int shiftPxY = (baseStructuralMatch && !_splitView) ? (int)Math.Round(exactShiftY) : 0;
+
+            bool canIncrementalScroll = baseStructuralMatch &&
+                (shiftPxX != 0 || shiftPxY != 0) &&
+                Math.Abs(shiftPxX) < width / 2 &&
+                Math.Abs(shiftPxY) < height / 2;
+
+            bool sceneModified = false;
+            if (baseStructuralMatch && shiftPxX == 0 && shiftPxY == 0)
+            {
+                // Static viewport (or sub-half-pixel follow tick):
+                // reuse cached _sceneBuffer with zero background/note redraws.
+            }
+            else if (canIncrementalScroll)
+            {
+                // Smooth horizontal and/or vertical scroll at ANY zoom level: shift cached scene
+                // pixels with memmove BitBlt and advance the pixel-locked virtual origin by
+                // shiftPx / _zoom so newly exposed strips join seamlessly with zero drift.
+                if (shiftPxX != 0)
+                {
+                    _sceneOriginVirtualExactX += shiftPxX / (double)_zoom;
+                    _sceneOriginVirtualX = _viewablePixels.X;
+                }
+                if (shiftPxY != 0)
+                {
+                    _sceneOriginVirtualExactY += shiftPxY / (double)_zoom;
+                    _sceneLowerViewY = LowerViewY;
+                }
+                Rectangle exposedH = shiftPxX != 0 ? _sceneBuffer.ScrollHorizontal(shiftPxX) : Rectangle.Empty;
+                Rectangle exposedV = shiftPxY != 0 ? _sceneBuffer.ScrollVertical(shiftPxY) : Rectangle.Empty;
+                if (!exposedH.IsEmpty)
+                {
+                    RenderSceneRegion(_sceneBuffer.Graphics, beatSize, blockSize, exposedH);
+                }
+                if (!exposedV.IsEmpty)
+                {
+                    if (!exposedH.IsEmpty)
+                    {
+                        if (exposedH.Left == 0)
+                        {
+                            exposedV = new Rectangle(
+                                exposedH.Right,
+                                exposedV.Top,
+                                Math.Max(0, exposedV.Right - exposedH.Right),
+                                exposedV.Height);
+                        }
+                        else if (exposedH.Right >= width)
+                        {
+                            exposedV = new Rectangle(
+                                exposedV.Left,
+                                exposedV.Top,
+                                Math.Max(0, exposedH.Left - exposedV.Left),
+                                exposedV.Height);
+                        }
+                    }
+                    if (exposedV.Width > 0 && exposedV.Height > 0)
+                    {
+                        RenderSceneRegion(_sceneBuffer.Graphics, beatSize, blockSize, exposedV);
+                    }
+                }
+                sceneModified = true;
+            }
+            else
+            {
+                // Full scene rebuild into _sceneBuffer.
+                _sceneOriginVirtualExactX = _viewablePixels.X;
+                _sceneOriginVirtualExactY = LowerViewY;
+                _sceneOriginVirtualX = _viewablePixels.X;
+                var fullRect = new Rectangle(0, 0, width, height);
+                RenderSceneRegion(_sceneBuffer.Graphics, beatSize, blockSize, fullRect);
+                _sceneValid = true;
+                _sceneWidth = width;
+                _sceneHeight = height;
+                _sceneZoom = _zoom;
+                _sceneSplitView = _splitView;
+                _sceneUpperViewY = UpperViewY;
+                _sceneLowerViewY = LowerViewY;
+                _sceneNoteValue = _noteValue;
+                _sceneDrawableZone = _drawableZone;
+                _sceneEventsRef = currentEventsRef;
+                _sceneEventsTheme = EventsRenderer.Theme;
+                _sceneZonesTheme = ZonesRenderer.Theme;
+                _sceneDisplayMode = EventsRenderer.EventDisplayMode;
+                sceneModified = true;
             }
 
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            // Bicubic buys nothing visible when zoomed out (the common playback
-            // case) but costs several times more per scaled sprite; reserve it
-            // for zoomed-in editing.
-            g.InterpolationMode = _zoom >= 1.0f
-                ? InterpolationMode.HighQualityBicubic
-                : InterpolationMode.HighQualityBilinear;
-            g.PixelOffsetMode = PixelOffsetMode.Half;
+            // Composite cached scene + lightweight overlays (chrome, playhead, selection, divider).
+            _backBuffer.CopyFrom(_sceneBuffer, clipRect, flushSource: sceneModified);
+            RenderOverlayRegion(_backBuffer.Graphics, clipRect);
+            _diagPanesMs = ElapsedMsSince(frameStart) - _diagScrollMs;
+        }
 
-            var beatSize = EventData.VirtualTickSize * _playerData.TickPerMinute;
-            var blockSize = beatSize / _noteValue;
+        private void RenderSceneRegion(Graphics g, int beatSize, int blockSize, Rectangle region)
+        {
+            if (region.Width <= 0 || region.Height <= 0) { return; }
+            ConfigureFastGraphics(g);
+            var gw = m_gw;
+            gw.UpdateGraphics(g);
 
             int upperHeight = UpperPaneHeight;
             if (_splitView)
             {
-                DrawPane(g, gw, 0, upperHeight, 0, UpperViewY, beatSize, blockSize);
-                DrawPane(g, gw, upperHeight, DrawingArea.Height - upperHeight, LowerPaneVirtualTop, LowerViewY, beatSize, blockSize);
-                DrawPaneDivider(g, upperHeight);
+                RenderScenePane(g, gw, 0, upperHeight, UpperViewY, beatSize, blockSize, region);
+                RenderScenePane(g, gw, upperHeight, DrawingArea.Height - upperHeight, LowerPaneVirtualTop + LowerViewY, beatSize, blockSize, region);
             }
             else
             {
-                DrawPane(g, gw, 0, DrawingArea.Height, 0, LowerViewY, beatSize, blockSize);
+                RenderScenePane(g, gw, 0, DrawingArea.Height, _sceneOriginVirtualExactY, beatSize, blockSize, region);
             }
-            _diagPanesMs = frameWatch.Elapsed.TotalMilliseconds - _diagScrollMs;
         }
 
-        private void DrawPane(Graphics g, GraphicsWrapper gw, int screenTop, int screenHeight, int virtualTop, int viewY, int beatSize, int blockSize)
+        private void RenderScenePane(
+            Graphics g,
+            GraphicsWrapper gw,
+            int screenTop,
+            int screenHeight,
+            double originY,
+            int beatSize,
+            int blockSize,
+            Rectangle clipRect)
         {
             if (screenHeight <= 0) { return; }
+            var paneScreenRect = new Rectangle(0, screenTop, DrawingArea.Width, screenHeight);
+            Rectangle visibleScreen = Rectangle.Intersect(paneScreenRect, clipRect);
+            if (visibleScreen.IsEmpty) { return; }
 
-            int boundsY = virtualTop + viewY;
-            float translateY = -(boundsY - screenTop / _zoom);
-            var bounds = new Rectangle(
-                _viewablePixels.X,
-                boundsY,
-                _viewablePixels.Width,
-                (int)Math.Ceiling(screenHeight / _zoom));
+            double originX = _sceneOriginVirtualExactX;
+            int originFloorX = (int)Math.Floor(originX);
+            int originFloorY = (int)Math.Floor(originY);
+            float translateY = (float)(-(originY - screenTop / (double)_zoom));
+            int padVirtual = Math.Max(2, (int)Math.Ceiling(2.0 / Math.Max(0.01, _zoom)));
+            int paneVirtualHeight = (int)Math.Ceiling(screenHeight / (double)_zoom) + padVirtual;
+            int paneVirtualWidth = (int)Math.Ceiling(DrawingArea.Width / (double)_zoom) + padVirtual;
+            var fullBounds = new Rectangle(originFloorX, originFloorY, paneVirtualWidth, paneVirtualHeight);
 
-            var phaseWatch = Stopwatch.StartNew();
+            int virtualClipLeft = (int)Math.Floor(originX + visibleScreen.Left / (double)_zoom) - padVirtual;
+            int virtualClipRight = (int)Math.Ceiling(originX + visibleScreen.Right / (double)_zoom) + padVirtual;
+            int cullLeft = Math.Max(originFloorX, virtualClipLeft);
+            int cullWidth = Math.Max(1, Math.Min(fullBounds.Right, virtualClipRight) - cullLeft);
+
+            int virtualClipTop = (int)Math.Floor(originY + (visibleScreen.Top - screenTop) / (double)_zoom) - padVirtual;
+            int virtualClipBottom = (int)Math.Ceiling(originY + (visibleScreen.Bottom - screenTop) / (double)_zoom) + padVirtual;
+            int cullTop = Math.Max(originFloorY, virtualClipTop);
+            int cullHeight = Math.Max(1, Math.Min(fullBounds.Bottom, virtualClipBottom) - cullTop);
+            var dirtyBounds = new Rectangle(cullLeft, cullTop, cullWidth, cullHeight);
+
+            long phaseStart = Stopwatch.GetTimestamp();
             GraphicsState state = g.Save();
             try
             {
                 g.ResetTransform();
-                // Intersect - not replace - so a strip invalidate from the playback
-                // pump keeps WM_PAINT's dirty-region clip instead of having it widened
-                // back to the whole pane.
-                g.SetClip(new Rectangle(0, screenTop, DrawingArea.Width, screenHeight), CombineMode.Intersect);
-                g.ScaleTransform(_zoom, _zoom, MatrixOrder.Prepend);
-                g.TranslateTransform(-_viewablePixels.X, translateY);
+                g.SetClip(visibleScreen, CombineMode.Replace);
+                g.Clear(ColorScheme.evenTrackColor);
+                gw.BeginDeviceSpace(_zoom, _zoom, (float)(-originX * _zoom), translateY * _zoom);
 
-                TracksRenderer.RenderTracskList(gw, _playerData.Tracks, bounds, beatSize, blockSize, _playerData.VirtualMaxTick, _drawableZone);
-                double afterTracks = phaseWatch.Elapsed.TotalMilliseconds;
+                TracksRenderer.RenderTrackBackgroundAndGrid(gw, _playerData.Tracks, fullBounds, beatSize, blockSize, _playerData.VirtualMaxTick, _drawableZone, dirtyBounds);
+                double afterBg = ElapsedMsSince(phaseStart);
+
+                TracksRenderer.RenderTrackEvents(gw, _playerData.Tracks, dirtyBounds, _drawableZone);
+                gw.EndDeviceSpace();
+                _diagEventsMs += ElapsedMsSince(phaseStart) - afterBg;
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+        }
+
+        private void RenderOverlayRegion(Graphics g, Rectangle clipRect)
+        {
+            ConfigureFastGraphics(g);
+            var gw = m_gw;
+            gw.UpdateGraphics(g);
+
+            int upperHeight = UpperPaneHeight;
+            if (_splitView)
+            {
+                RenderOverlayPane(g, gw, 0, upperHeight, UpperViewY, clipRect);
+                RenderOverlayPane(g, gw, upperHeight, DrawingArea.Height - upperHeight, LowerPaneVirtualTop + LowerViewY, clipRect);
+                g.ResetClip();
+                DrawPaneDivider(g, upperHeight);
+            }
+            else
+            {
+                RenderOverlayPane(g, gw, 0, DrawingArea.Height, _sceneOriginVirtualExactY, clipRect);
+            }
+        }
+
+        private void RenderOverlayPane(
+            Graphics g,
+            GraphicsWrapper gw,
+            int screenTop,
+            int screenHeight,
+            double originY,
+            Rectangle clipRect)
+        {
+            if (screenHeight <= 0) { return; }
+            var paneScreenRect = new Rectangle(0, screenTop, DrawingArea.Width, screenHeight);
+            Rectangle visibleScreen = Rectangle.Intersect(paneScreenRect, clipRect);
+            if (visibleScreen.IsEmpty) { return; }
+
+            double originX = _sceneOriginVirtualExactX;
+            int originFloorX = (int)Math.Floor(originX);
+            int originFloorY = (int)Math.Floor(originY);
+            float translateY = (float)(-(originY - screenTop / (double)_zoom));
+            int padVirtual = Math.Max(2, (int)Math.Ceiling(2.0 / Math.Max(0.01, _zoom)));
+            int paneVirtualHeight = (int)Math.Ceiling(screenHeight / (double)_zoom) + padVirtual;
+            int paneVirtualWidth = (int)Math.Ceiling(DrawingArea.Width / (double)_zoom) + padVirtual;
+            var fullBounds = new Rectangle(originFloorX, originFloorY, paneVirtualWidth, paneVirtualHeight);
+
+            int virtualClipLeft = (int)Math.Floor(originX + visibleScreen.Left / (double)_zoom) - padVirtual;
+            int virtualClipRight = (int)Math.Ceiling(originX + visibleScreen.Right / (double)_zoom) + padVirtual;
+            int cullLeft = Math.Max(originFloorX, virtualClipLeft);
+            int cullWidth = Math.Max(1, Math.Min(fullBounds.Right, virtualClipRight) - cullLeft);
+
+            int virtualClipTop = (int)Math.Floor(originY + (visibleScreen.Top - screenTop) / (double)_zoom) - padVirtual;
+            int virtualClipBottom = (int)Math.Ceiling(originY + (visibleScreen.Bottom - screenTop) / (double)_zoom) + padVirtual;
+            int cullTop = Math.Max(originFloorY, virtualClipTop);
+            int cullHeight = Math.Max(1, Math.Min(fullBounds.Bottom, virtualClipBottom) - cullTop);
+            var dirtyBounds = new Rectangle(cullLeft, cullTop, cullWidth, cullHeight);
+
+            long phaseStart = Stopwatch.GetTimestamp();
+            GraphicsState state = g.Save();
+            try
+            {
+                g.ResetTransform();
+                g.SetClip(visibleScreen, CombineMode.Replace);
+                gw.BeginDeviceSpace(_zoom, _zoom, (float)(-originX * _zoom), translateY * _zoom);
+
+                TracksRenderer.RenderTrackChrome(gw, _playerData.Tracks, fullBounds, _drawableZone, dirtyBounds);
+                double afterChrome = ElapsedMsSince(phaseStart);
 
                 _progress.Position = _smoothVirtualTick;
-                _progress.Render(gw, bounds);
-                double afterProgress = phaseWatch.Elapsed.TotalMilliseconds;
+                _progress.Render(gw, fullBounds);
+                double afterProgress = ElapsedMsSince(phaseStart);
+                _diagProgressMs += afterProgress - afterChrome;
+
+                _selectMode?.Render(gw, dirtyBounds);
+                _diagSelectMs += ElapsedMsSince(phaseStart) - afterProgress;
+
+                gw.EndDeviceSpace();
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+        }
+
+        private void DrawPaneDirect(
+            Graphics g,
+            GraphicsWrapper gw,
+            int screenTop,
+            int screenHeight,
+            int virtualTop,
+            int viewY,
+            int beatSize,
+            int blockSize,
+            Rectangle clipRect)
+        {
+            if (screenHeight <= 0) { return; }
+
+            var paneScreenRect = new Rectangle(0, screenTop, DrawingArea.Width, screenHeight);
+            Rectangle visibleScreen = clipRect.IsEmpty
+                ? paneScreenRect
+                : Rectangle.Intersect(paneScreenRect, clipRect);
+            if (visibleScreen.IsEmpty)
+            {
+                return;
+            }
+
+            int boundsY = virtualTop + viewY;
+            float translateY = -(boundsY - screenTop / _zoom);
+            int paneVirtualHeight = (int)Math.Ceiling(screenHeight / _zoom);
+            var fullBounds = new Rectangle(
+                _viewablePixels.X,
+                boundsY,
+                _viewablePixels.Width,
+                paneVirtualHeight);
+
+            int virtualClipLeft = _viewablePixels.X + (int)Math.Floor(visibleScreen.Left / _zoom);
+            int virtualClipRight = _viewablePixels.X + (int)Math.Ceiling(visibleScreen.Right / _zoom);
+            int cullLeft = Math.Max(_viewablePixels.X, virtualClipLeft);
+            int cullWidth = Math.Max(1, Math.Min(_viewablePixels.Right, virtualClipRight) - cullLeft);
+
+            var dirtyBounds = new Rectangle(
+                cullLeft,
+                boundsY,
+                cullWidth,
+                paneVirtualHeight);
+
+            long phaseStart = Stopwatch.GetTimestamp();
+            GraphicsState state = g.Save();
+            try
+            {
+                g.ResetTransform();
+                g.SetClip(visibleScreen, CombineMode.Replace);
+                gw.BeginDeviceSpace(_zoom, _zoom, -_viewablePixels.X * _zoom, translateY * _zoom);
+
+                TracksRenderer.RenderTracskList(gw, _playerData.Tracks, fullBounds, beatSize, blockSize, _playerData.VirtualMaxTick, _drawableZone, dirtyBounds);
+                double afterTracks = ElapsedMsSince(phaseStart);
+
+                _progress.Position = _smoothVirtualTick;
+                _progress.Render(gw, fullBounds);
+                double afterProgress = ElapsedMsSince(phaseStart);
                 _diagProgressMs += afterProgress - afterTracks;
 
-                _selectMode?.Render(gw);
-                double afterSelect = phaseWatch.Elapsed.TotalMilliseconds;
+                _selectMode?.Render(gw, dirtyBounds);
+                double afterSelect = ElapsedMsSince(phaseStart);
                 _diagSelectMs += afterSelect - afterProgress;
 
-                // Events in device space: capture the virtual-to-device mapping,
-                // drop the world transform, and let every note go out as a plain
-                // integer blit (see GraphicsWrapper.BeginDeviceSpace).
-                using (var deviceTransform = g.Transform)
-                {
-                    gw.BeginDeviceSpace(deviceTransform);
-                    g.ResetTransform();
-                    TracksRenderer.RenderTrackEvents(gw, _playerData.Tracks, bounds, _drawableZone);
-                    gw.EndDeviceSpace();
-                }
-                _diagEventsMs += phaseWatch.Elapsed.TotalMilliseconds - afterSelect;
+                TracksRenderer.RenderTrackEvents(gw, _playerData.Tracks, dirtyBounds, _drawableZone);
+                gw.EndDeviceSpace();
+                _diagEventsMs += ElapsedMsSince(phaseStart) - afterSelect;
             }
             finally
             {
@@ -1063,10 +1601,7 @@ namespace DJMaxEditor
 
         private void DrawPaneDivider(Graphics g, int y)
         {
-            using (var brush = new SolidBrush(UI.StudioDesignSystem.Border))
-            {
-                g.FillRectangle(brush, 0, y - 1, DrawingArea.Width, 3);
-            }
+            g.FillRectangle(_dividerBrush, 0, y - 1, DrawingArea.Width, 3);
         }
 
         private void EditorControl_KeyPress(object sender, KeyPressEventArgs e) 
@@ -1082,7 +1617,7 @@ namespace DJMaxEditor
 
         private void DrawingArea_DoubleClick(object sender, EventArgs e) 
         {
-            if (!(e is MouseEventArgs mouseEvent)) { return; }
+            if (!(e is MouseEventArgs mouseEvent) || _selectMode == null) { return; }
 
             _selectMode.MouseDoubleClick(
                 (int)(mouseEvent.X / _zoom) + _viewablePixels.X,
@@ -1105,16 +1640,30 @@ namespace DJMaxEditor
 
         private void DrawingArea_Paint(object sender, PaintEventArgs e)
         {
-            var paintWatch = Stopwatch.StartNew();
+            _lastPaintStartAtMs = _debugClock.Elapsed.TotalMilliseconds;
+            long paintStart = Stopwatch.GetTimestamp();
             try
             {
-                DrawToBuffer(e.Graphics);
+                int width = DrawingArea.Width;
+                int height = DrawingArea.Height;
+                Rectangle clip = e.ClipRectangle.IsEmpty
+                    ? new Rectangle(0, 0, width, height)
+                    : e.ClipRectangle;
+
+                if (_sceneBuffer.EnsureSize(width, height) && _backBuffer.EnsureSize(width, height))
+                {
+                    DrawCachedFrame(width, height, clip);
+                    _backBuffer.Present(e.Graphics, clip);
+                }
+                else
+                {
+                    DrawToBufferDirect(e.Graphics, clip);
+                }
             }
             finally
             {
-                paintWatch.Stop();
                 DebugPaintCount++;
-                DebugPaintMilliseconds = paintWatch.Elapsed.TotalMilliseconds;
+                DebugPaintMilliseconds = ElapsedMsSince(paintStart);
                 double nowMs = _debugClock.Elapsed.TotalMilliseconds;
                 DebugLastPaintDeltaMs = DebugLastPaintAtMs > 0 ? nowMs - DebugLastPaintAtMs : 0;
                 DebugLastPaintAtMs = nowMs;
@@ -1123,40 +1672,62 @@ namespace DJMaxEditor
 
         public void UpdateScrollbars() 
         {
-            hScrollBar.Maximum = (int)Math.Floor((_drawableZone.Width + VirtualLeftMargin) * _zoom);
-            hScrollBar.LargeChange = DrawingArea.Width;
-            hScrollBar.Value = Math.Min(hScrollBar.Value, Math.Max(hScrollBar.Minimum, hScrollBar.Maximum - hScrollBar.LargeChange));
-            hScrollBar.Enabled = hScrollBar.Maximum > hScrollBar.LargeChange;
+            ApplyScrollBarBounds(
+                hScrollBar,
+                (int)Math.Floor((_drawableZone.Width + VirtualLeftMargin) * _zoom),
+                DrawingArea.Width);
 
             int upperPaneHeight = UpperPaneHeight;
             int lowerPaneHeight = Math.Max(1, DrawingArea.Height - upperPaneHeight);
 
             if (_vScrollBarUpper != null)
             {
-                _vScrollBarUpper.Maximum = (int)Math.Floor(SplitTrackCount * EventsRenderer.VirtualTrackheight * _zoom);
-                _vScrollBarUpper.LargeChange = Math.Max(1, upperPaneHeight);
-                _vScrollBarUpper.Value = Math.Min(_vScrollBarUpper.Value, Math.Max(_vScrollBarUpper.Minimum, _vScrollBarUpper.Maximum - _vScrollBarUpper.LargeChange));
-                _vScrollBarUpper.Enabled = _vScrollBarUpper.Maximum > _vScrollBarUpper.LargeChange;
+                ApplyScrollBarBounds(
+                    _vScrollBarUpper,
+                    (int)Math.Floor(SplitTrackCount * EventsRenderer.VirtualTrackheight * _zoom),
+                    Math.Max(1, upperPaneHeight));
             }
 
-            vScrollBar.Maximum = (int)Math.Floor(Math.Max(0, _drawableZone.Height - SplitTrackCount * EventsRenderer.VirtualTrackheight) * _zoom);
-            vScrollBar.LargeChange = lowerPaneHeight;
-            vScrollBar.Value = Math.Min(vScrollBar.Value, Math.Max(vScrollBar.Minimum, vScrollBar.Maximum - vScrollBar.LargeChange));
-            vScrollBar.Enabled = vScrollBar.Maximum > vScrollBar.LargeChange;
+            ApplyScrollBarBounds(
+                vScrollBar,
+                (int)Math.Floor(Math.Max(0, _drawableZone.Height - SplitTrackCount * EventsRenderer.VirtualTrackheight) * _zoom),
+                lowerPaneHeight);
 
             _viewablePixels.X = (int)(hScrollBar.Value / _zoom) - VirtualLeftMargin;
             _viewablePixels.Width = (int)Math.Ceiling((float)DrawingArea.Width / _zoom);
             _viewablePixels.Height = (int)Math.Ceiling((float)DrawingArea.Height / _zoom);
         }
 
+        private static void ApplyScrollBarBounds(UI.StudioScrollBar bar, int max, int largeChange)
+        {
+            int clampedMax = Math.Max(bar.Minimum, max);
+            int clampedLarge = Math.Max(1, largeChange);
+            if (bar.Maximum != clampedMax)
+            {
+                bar.Maximum = clampedMax;
+            }
+            if (bar.LargeChange != clampedLarge)
+            {
+                bar.LargeChange = clampedLarge;
+            }
+            int maxValue = Math.Max(bar.Minimum, clampedMax - clampedLarge);
+            int clampedValue = Math.Min(bar.Value, maxValue);
+            if (bar.Value != clampedValue)
+            {
+                bar.Value = clampedValue;
+            }
+            bool shouldEnable = clampedMax > clampedLarge;
+            if (bar.Enabled != shouldEnable)
+            {
+                bar.Enabled = shouldEnable;
+            }
+        }
+
         private void vScrollBar_ValueChanged(object sender, EventArgs e) 
         {
-            if (IsFollowing)
-            {
-                return;
-            }
-            UpdateScrollbars();
             DrawingArea.Invalidate();
+            _trackHeaderPanel?.Invalidate();
+            FlushDragPaintIfStarved(vScrollBar);
         }
 
         private void hScrollBar_ValueChanged(object sender, EventArgs e)
@@ -1166,8 +1737,10 @@ namespace DJMaxEditor
                 return;
             }
 
-            UpdateScrollbars();
+            _viewablePixels.X = (int)(hScrollBar.Value / _zoom) - VirtualLeftMargin;
             DrawingArea.Invalidate();
+            _rulerPanel?.Invalidate();
+            FlushDragPaintIfStarved(hScrollBar);
         }
 
         private void DrawingArea_MouseDown(object sender, MouseEventArgs e) 
@@ -1315,7 +1888,7 @@ namespace DJMaxEditor
 
         private void CreateEventAt(int virtualX, int virtualY)
         {
-            if (!CanMutateDocument || TemplateEvent == null)
+            if (!CanMutateDocument || TemplateEvent == null || _selectMode == null)
             {
                 return;
             }
@@ -1420,7 +1993,8 @@ namespace DJMaxEditor
             else
             {
                 if (_documentContext != null &&
-                    _documentContext.Interaction.Tool == TimelineTool.Resize)
+                    _documentContext.Interaction.Tool == TimelineTool.Resize &&
+                    _selectMode != null)
                 {
                     EventData hover = _selectMode.GetEventAtPos(xx, yy);
                     Cursor = hover != null && hover.EventType == EventType.Note
@@ -1434,6 +2008,48 @@ namespace DJMaxEditor
             }
 
             if (shouldReDraw && !IsPlayerPlaying)
+            {
+                Redraw();
+            }
+        }
+
+        private void DrawingArea_MouseCaptureChanged(object sender, EventArgs e)
+        {
+            if (DrawingArea != null && !DrawingArea.Capture)
+            {
+                CancelActivePointerInteraction();
+            }
+        }
+
+        private void DrawingArea_LostFocus(object sender, EventArgs e)
+        {
+            CancelActivePointerInteraction();
+        }
+
+        private void CancelActivePointerInteraction()
+        {
+            bool hadActive = _drag.Active ||
+                _autoScrollTimer.Enabled ||
+                _activeMoveUndoGroup != null ||
+                _activeResizeUndoGroup != null ||
+                (_selectMode != null && _selectMode.IsBoxSelecting);
+
+            if (!hadActive)
+            {
+                return;
+            }
+
+            _drag.Stop();
+            _autoScrollTimer.Stop();
+            _selectMode?.MouseUp();
+            _activeMoveUndoGroup = null;
+            _activeResizeUndoGroup = null;
+            if (_documentContext != null)
+            {
+                _documentContext.Interaction.Complete();
+            }
+
+            if (!IsPlayerPlaying)
             {
                 Redraw();
             }
@@ -1518,7 +2134,7 @@ namespace DJMaxEditor
             }
             if (dy != 0)
             {
-                ScrollBar bar = _splitView && y < UpperPaneHeight ? (ScrollBar)_vScrollBarUpper : vScrollBar;
+                UI.StudioScrollBar bar = _splitView && y < UpperPaneHeight ? _vScrollBarUpper : vScrollBar;
                 SetBarValue(bar, bar.Value + dy);
             }
 
@@ -1531,13 +2147,56 @@ namespace DJMaxEditor
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData) 
         {
+            if (_mTextBox != null && _mTextBox.Focused)
+            {
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
+
+            if (HandleEditorShortcut(keyData))
+            {
+                return true;
+            }
+
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        internal bool HandleEditorShortcut(Keys keyData)
+        {
+            Keys keyCode = keyData & Keys.KeyCode;
+            bool ctrl = (keyData & Keys.Control) != 0;
+            bool shift = (keyData & Keys.Shift) != 0;
+            bool alt = (keyData & Keys.Alt) != 0;
+
+            if (!ctrl && !shift && !alt)
+            {
+                if (keyCode == Keys.Home)
+                {
+                    SetBarValue(hScrollBar, hScrollBar.Minimum);
+                    return true;
+                }
+                if (keyCode == Keys.End)
+                {
+                    int maxH = Math.Max(hScrollBar.Minimum, hScrollBar.Maximum - hScrollBar.LargeChange);
+                    SetBarValue(hScrollBar, maxH);
+                    return true;
+                }
+                if (keyCode == Keys.PageUp || keyCode == Keys.PageDown)
+                {
+                    int pagePx = Math.Max(32, (int)(DrawingArea.Width * 0.8));
+                    int delta = keyCode == Keys.PageUp ? -pagePx : pagePx;
+                    int maxH = Math.Max(hScrollBar.Minimum, hScrollBar.Maximum - hScrollBar.LargeChange);
+                    SetBarValue(hScrollBar, Math.Min(maxH, hScrollBar.Value + delta));
+                    return true;
+                }
+            }
+
             if (_documentContext == null)
             {
-                if (keyData != Keys.Delete)
+                if (keyData != Keys.Delete && keyData != Keys.Back)
                 {
-                    return base.ProcessCmdKey(ref msg, keyData);
+                    return false;
                 }
-                if (CanMutateDocument)
+                if (CanMutateDocument && _selectMode != null)
                 {
                     _selectMode.DeleteSelection();
                 }
@@ -1553,7 +2212,10 @@ namespace DJMaxEditor
             }
             if (keyData == Keys.Delete || keyData == Keys.Back)
             {
-                _documentContext.Edits.DeleteSelection();
+                if (CanMutateDocument)
+                {
+                    _documentContext.Edits.DeleteSelection();
+                }
                 return true;
             }
             if (keyData == (Keys.Control | Keys.A))
@@ -1568,33 +2230,191 @@ namespace DJMaxEditor
             }
             if (keyData == (Keys.Control | Keys.X))
             {
-                _documentContext.Clipboard.CutSelection();
+                if (CanMutateDocument)
+                {
+                    _documentContext.Clipboard.CutSelection();
+                }
                 return true;
             }
             if (keyData == (Keys.Control | Keys.V))
             {
-                _documentContext.Clipboard.PasteAt(_documentContext.Model.VirtualCurrentTick);
+                if (CanMutateDocument)
+                {
+                    _documentContext.Clipboard.PasteAt(_documentContext.Model.VirtualCurrentTick);
+                }
                 return true;
+            }
+            if (keyData == (Keys.Control | Keys.D))
+            {
+                if (CanMutateDocument)
+                {
+                    var duplicated = _documentContext.Clipboard.DuplicateSelection(QuantizeVirtualStep);
+                    if (duplicated.Count > 0)
+                    {
+                        Redraw();
+                        StatusFeedbackRequested?.Invoke(this, string.Format(
+                            CultureInfo.InvariantCulture,
+                            UI.StudioLocale.T("Duplicated {0} notes · Ctrl+Z to undo", "已原地复制 {0} 个音符 · Ctrl+Z 可撤销"),
+                            duplicated.Count));
+                    }
+                }
+                return true;
+            }
+            if (ctrl && !alt)
+            {
+                if (!shift && keyCode == Keys.M)
+                {
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildMirror(targets, profile),
+                        UI.StudioLocale.T("Mirrored notes", "已镜像音符"),
+                        UI.StudioLocale.T("Mirror: no mirrorable VSRG notes", "镜像：当前没有可翻转的 VSRG 音符"));
+                    return true;
+                }
+                if (shift && keyCode == Keys.L)
+                {
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildMirrorHalf(targets, profile, rightHalf: false),
+                        UI.StudioLocale.T("Mirrored left half", "已镜像左半区"),
+                        UI.StudioLocale.T("Half mirror: no mirrorable notes in left half", "半区镜像：左半区没有可翻转的音符"));
+                    return true;
+                }
+                if (shift && keyCode == Keys.R)
+                {
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildMirrorHalf(targets, profile, rightHalf: true),
+                        UI.StudioLocale.T("Mirrored right half", "已镜像右半区"),
+                        UI.StudioLocale.T("Half mirror: no mirrorable notes in right half", "半区镜像：右半区没有可翻转的音符"));
+                    return true;
+                }
+                if (!shift && keyCode == Keys.OemOpenBrackets)
+                {
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildRotateLanes(targets, profile, -1),
+                        UI.StudioLocale.T("Rotated lanes left", "轨道已向左轮换"),
+                        UI.StudioLocale.T("Rotate lanes: no movable VSRG notes", "轨道轮换：没有可移动的 VSRG 音符"));
+                    return true;
+                }
+                if (!shift && keyCode == Keys.OemCloseBrackets)
+                {
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildRotateLanes(targets, profile, 1),
+                        UI.StudioLocale.T("Rotated lanes right", "轨道已向右轮换"),
+                        UI.StudioLocale.T("Rotate lanes: no movable VSRG notes", "轨道轮换：没有可移动的 VSRG 音符"));
+                    return true;
+                }
+                if (!shift && keyCode == Keys.Q)
+                {
+                    int measureTicks = (_playerData != null && _playerData.TickPerMinute > 0)
+                        ? (int)_playerData.TickPerMinute * EventData.VirtualTickSize
+                        : 192 * EventData.VirtualTickSize;
+                    string gridLabel = "1/" + Math.Max(1, _noteValue);
+                    ApplyHorizontalVsrgTransform(
+                        (targets, profile) => VsrgPatternTransforms.BuildQuantize(targets, profile, _noteValue, measureTicks),
+                        string.Format(CultureInfo.InvariantCulture, UI.StudioLocale.T("Quantized to {0} grid", "已对齐到 {0} 网格"), gridLabel),
+                        string.Format(CultureInfo.InvariantCulture, UI.StudioLocale.T("Quantize: already aligned to {0} grid", "对齐网格：音符已在 {0} 网格上，无需改动"), gridLabel));
+                    return true;
+                }
             }
 
-            int multiplier = (keyData & Keys.Shift) == Keys.Shift ? 4 : 1;
-            Keys keyCode = keyData & Keys.KeyCode;
-            if (keyCode == Keys.Left || keyCode == Keys.Right)
+            if (!ctrl && !alt && CanMutateDocument && _documentContext.Selection.Count > 0)
             {
-                int direction = keyCode == Keys.Left ? -1 : 1;
-                _documentContext.Edits.MoveSelection(
-                    0,
-                    direction * QuantizeVirtualStep * multiplier);
-                return true;
-            }
-            if (keyCode == Keys.Up || keyCode == Keys.Down)
-            {
-                int direction = keyCode == Keys.Up ? -1 : 1;
-                _documentContext.Edits.MoveSelection(direction * multiplier, 0);
-                return true;
+                int multiplier = shift ? 4 : 1;
+                if (keyCode == Keys.Left || keyCode == Keys.Right)
+                {
+                    int direction = keyCode == Keys.Left ? -1 : 1;
+                    _documentContext.Edits.MoveSelection(
+                        0,
+                        direction * QuantizeVirtualStep * multiplier);
+                    return true;
+                }
+                if (keyCode == Keys.Up || keyCode == Keys.Down)
+                {
+                    int direction = keyCode == Keys.Up ? -1 : 1;
+                    _documentContext.Edits.MoveSelection(direction * multiplier, 0);
+                    return true;
+                }
             }
 
-            return base.ProcessCmdKey(ref msg, keyData);
+            return false;
+        }
+
+        private bool ApplyHorizontalVsrgTransform(
+            Func<IEnumerable<EventData>, VsrgModeProfile, VsrgTransformBatch> builder,
+            string successTitle,
+            string noOpMessage)
+        {
+            if (_documentContext == null || _playerData == null || builder == null)
+            {
+                return false;
+            }
+            if (!CanMutateDocument)
+            {
+                StatusFeedbackRequested?.Invoke(this, UI.StudioLocale.T(
+                    "Read-only chart — transform unavailable",
+                    "当前谱面为只读，无法执行变换"));
+                return false;
+            }
+            if (_roleMap != null && !_roleMap.IsVsrgChart)
+            {
+                StatusFeedbackRequested?.Invoke(this, UI.StudioLocale.T(
+                    "VSRG lane transforms are not available for this chart mode",
+                    "当前谱面模式不支持 VSRG 轨道变换"));
+                return false;
+            }
+
+            VsrgModeProfile profile = _roleMap?.VsrgProfile ?? VsrgModeResolver.Resolve(_playerData);
+            if (profile == null)
+            {
+                return false;
+            }
+
+            IEnumerable<EventData> targets;
+            if (_documentContext.Selection.Count > 0)
+            {
+                targets = _documentContext.Selection.Items;
+            }
+            else
+            {
+                var playable = new List<EventData>();
+                foreach (TrackData tr in _playerData.Tracks)
+                {
+                    if (tr == null || !profile.TryGetLaneByTrack(tr.Idx, out _)) continue;
+                    foreach (EventData ev in tr.Events)
+                    {
+                        if (ev != null && ev.EventType == EventType.Note)
+                        {
+                            playable.Add(ev);
+                        }
+                    }
+                }
+                targets = playable;
+            }
+
+            VsrgTransformBatch batch = builder(targets, profile);
+            if (batch == null || !batch.HasChanges)
+            {
+                if (!string.IsNullOrEmpty(noOpMessage))
+                {
+                    StatusFeedbackRequested?.Invoke(this, noOpMessage);
+                }
+                return false;
+            }
+
+            bool ok = _documentContext.Edits.TransformEventsExplicit(batch.Moves, batch.Resizes);
+            if (ok)
+            {
+                Redraw();
+                int affected = Math.Max(batch.Moves.Count, batch.Resizes.Count);
+                if (!string.IsNullOrEmpty(successTitle))
+                {
+                    StatusFeedbackRequested?.Invoke(this, string.Format(
+                        CultureInfo.InvariantCulture,
+                        UI.StudioLocale.T("{0} ({1} notes) · Ctrl+Z to undo", "{0}（{1} 个音符）· Ctrl+Z 可撤销"),
+                        successTitle,
+                        affected));
+                }
+            }
+            return ok;
         }
 
         #endregion // private defs
@@ -1603,11 +2423,18 @@ namespace DJMaxEditor
         {
             UpdateScrollbars();
             DrawingArea.Invalidate();
+            InvalidateHeaders();
         }
 
         private void NoteAddedOrRemoved(object sender, EventArgs e)
         {
+            int prevWidth = _drawableZone.Width;
+            int prevHeight = _drawableZone.Height;
             UpdateDrawableZone();
+            if (IsHandleCreated && (_drawableZone.Width != prevWidth || _drawableZone.Height != prevHeight))
+            {
+                UpdateScrollbars();
+            }
         }
 
         private void tableLayoutPanel1_Paint(object sender, PaintEventArgs e)
